@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+signing_identity="${MOCHIMOUNT_SIGNING_IDENTITY:-${KCLOUD_SIGNING_IDENTITY:--}}"
+cd "$(dirname "$0")/.."
+
+name="MochiMount"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+version_dir="dist/v$version"
+archive="$name-v$version-arm64.zip"
+for asset in Resources/AppIcon.icns Resources/MochiMark.png Resources/MochiMenuTemplate.pdf; do
+    if [[ ! -s "$asset" ]]; then
+        echo "缺少发行图标资源：$asset" >&2
+        exit 1
+    fi
+done
+
+swift build -c release --arch arm64 --product "$name"
+binary_dir="$(swift build -c release --arch arm64 --show-bin-path)"
+mkdir -p "$version_dir"
+stage_dir="$(mktemp -d 'dist/.mochimount-package.XXXXXXXX')"
+stage_dir="$(cd "$stage_dir" && pwd)"
+trap 'rm -rf "$stage_dir"' EXIT
+app="$stage_dir/$name.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary_dir/$name" "$app/Contents/MacOS/$name"
+cp Resources/Info.plist "$app/Contents/Info.plist"
+cp Resources/{AppIcon.icns,MochiMark.png,MochiMenuTemplate.pdf,VolumeFolder.png,container-migration.plist} "$app/Contents/Resources/"
+bash Scripts/embed-native-provider.sh "$app"
+codesign --force --sign "$signing_identity" --timestamp=none --entitlements Resources/KCloudPlus.entitlements "$app"
+codesign --verify --deep --strict "$app"
+for executable in "$app/Contents/MacOS/$name" \
+                  "$app/Contents/Library/LoginItems/123云盘.app/Contents/MacOS/KCloudDomainBroker" \
+                  "$app/Contents/Library/LoginItems/123云盘.app/Contents/PlugIns/KCloudProvider.appex/Contents/MacOS/KCloudProvider"; do
+    test "$(lipo -archs "$executable")" = arm64
+done
+ditto -c -k --sequesterRsrc --keepParent "$app" "$stage_dir/$archive"
+unzip -tq "$stage_dir/$archive" >/dev/null
+
+version_app="$version_dir/$name.app"
+if [[ -d "$version_app" ]]; then
+    if /usr/sbin/lsof -t +D "$version_app" >/dev/null 2>&1; then
+        echo "此版本仍在使用，请退出该版本后重新打包。" >&2
+        exit 1
+    fi
+    mv "$version_app" "$stage_dir/previous-version.app"
+fi
+if ! mv "$app" "$version_app"; then
+    if [[ -d "$stage_dir/previous-version.app" ]]; then mv "$stage_dir/previous-version.app" "$version_app"; fi
+    exit 1
+fi
+mv -f "$stage_dir/$archive" "dist/$archive"
+echo "$version_app"
+echo "dist/$archive"

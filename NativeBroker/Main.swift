@@ -1,0 +1,81 @@
+import AppKit
+import Foundation
+import Security
+
+struct CloudFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+@main enum NativeBroker {
+    // The broker is an implementation detail. Even another app run by this user
+    // cannot configure, remove, or inspect a domain by spawning this executable.
+    static func authorizedParent() -> Bool {
+        var outer = Bundle.main.bundleURL
+        for _ in 0..<4 { outer.deleteLastPathComponent() }
+        var expected: SecStaticCode?
+        var requirement: SecRequirement?
+        var client: SecCode?
+        var clientStatic: SecStaticCode?
+        var path: CFURL?
+        let attributes = [kSecGuestAttributePid as String: NSNumber(value: getppid())]
+        guard outer.pathExtension == "app",
+              SecStaticCodeCreateWithPath(outer as CFURL, [], &expected) == errSecSuccess, let expected,
+              SecCodeCopyDesignatedRequirement(expected, [], &requirement) == errSecSuccess, let requirement,
+              SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &client) == errSecSuccess, let client,
+              SecCodeCheckValidity(client, [], requirement) == errSecSuccess,
+              SecCodeCopyStaticCode(client, [], &clientStatic) == errSecSuccess, let clientStatic,
+              SecCodeCopyPath(clientStatic, [], &path) == errSecSuccess, let path else { return false }
+        return (path as URL).resolvingSymlinksInPath().path == outer.resolvingSymlinksInPath().path
+    }
+
+    @MainActor static func execute(_ request: NativeBrokerRequest) async throws -> NativeBrokerReply {
+        var response = NativeBrokerReply()
+        let account = request.account
+        guard !account.isEmpty else { throw CloudFailure("缺少访达账号标识。") }
+        switch request.operation {
+        case .state:
+            let state = try await DomainManager.state(account: account)
+            response.root = state.root
+            response.flag = state.enabled
+        case .enable:
+            guard let endpoint = request.endpoint else { throw CloudFailure("缺少云盘地址。") }
+            response.root = try await DomainManager.enable(account: account, endpoint: endpoint)
+        case .configure:
+            guard let username = request.username, let password = request.password else { throw CloudFailure("缺少应用密码。") }
+            try await DomainManager.configure(account: account, username: username, password: password, readOnly: request.readOnly)
+        case .configured: response.flag = try await DomainManager.configured(account: account)
+        case .disable: try await DomainManager.disable(account: account)
+        case .refresh: try await DomainManager.refresh(account: account)
+        case .prune: try await DomainManager.prune(account: account, maxAgeHours: FinderCacheRetention.validated(request.maxAgeHours))
+        case .activity: response.activity = try await DomainManager.activity(account: account)
+        case .open:
+            let state = try await DomainManager.state(account: account)
+            guard let root = state.root,
+                  let finder = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
+                throw CloudFailure("访达无法打开这个位置。")
+            }
+            let scoped = root.startAccessingSecurityScopedResource()
+            defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+            _ = try await NSWorkspace.shared.open([root], withApplicationAt: finder, configuration: .init())
+        }
+        return response
+    }
+
+    static func main() async {
+        guard authorizedParent() else { exit(77) }
+        let response: NativeBrokerReply
+        do {
+            let input = try FileHandle.standardInput.readToEnd() ?? Data()
+            guard input.count <= 1_048_576 else { throw CloudFailure("访达配置请求过长。") }
+            let request = try JSONDecoder().decode(NativeBrokerRequest.self, from: input)
+            response = try await execute(request)
+        } catch {
+            response = NativeBrokerReply(error: error.localizedDescription)
+        }
+        if let data = try? JSONEncoder().encode(response) {
+            _ = fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1)
+            try? FileHandle.standardOutput.write(contentsOf: data)
+        }
+    }
+}

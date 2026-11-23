@@ -1,0 +1,43 @@
+import Foundation
+import FileProvider
+
+final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListenerDelegate, NativeProviderBootstrap {
+    let domain: NSFileProviderDomain
+    private let listener = NSXPCListener.anonymous()
+    // FileProvider exposes this management channel only to processes authorized to manage this domain.
+    let isRestricted = true
+    let serviceName = ProviderBridge.service
+
+    init(_ domain: NSFileProviderDomain) {
+        self.domain = domain
+        super.init()
+        listener.delegate = self
+        listener.resume()
+    }
+    func makeListenerEndpoint() throws -> NSXPCListenerEndpoint { listener.endpoint }
+    func invalidate() { listener.invalidate() }
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        guard connection.effectiveUserIdentifier == geteuid() else { return false }
+        connection.exportedInterface = NSXPCInterface(with: NativeProviderBootstrap.self)
+        connection.exportedObject = self
+        connection.resume()
+        return true
+    }
+    func checkConfiguration(reply: @escaping (String?) -> Void) {
+        do { _ = try NativeProviderVault.read(domain: domain.identifier.rawValue); reply(nil) }
+        catch { reply(error.localizedDescription) }
+    }
+    func configure(endpoint: String, username: String, password: String, readOnly: Bool, reply: @escaping (String?) -> Void) {
+        do {
+            guard let url = URL(string:endpoint), !username.isEmpty, !password.isEmpty else { throw DAVProbeError.invalidCredentials }
+            try DAVProbe.validateEndpoint(url)
+            try NativeProviderVault.write(.init(endpoint:url, username:username, password:password, readOnly:readOnly),
+                                          domain:domain.identifier.rawValue)
+            reply(nil)
+        } catch { reply("无法保存访达位置的钥匙串凭据。\((error as NSError).code)") }
+    }
+    func revoke(reply: @escaping (String?) -> Void) {
+        do { try NativeProviderVault.remove(domain:domain.identifier.rawValue); reply(nil) }
+        catch { reply("无法撤销访达位置的钥匙串授权。\((error as NSError).code)") }
+    }
+}

@@ -1,0 +1,482 @@
+import AppKit
+import SwiftUI
+
+private extension CloudRemoteEntry {
+    var sortSize: Int64 { size ?? -1 }
+    var sortModified: Date { modified ?? .distantPast }
+    var sortCreated: Date { created ?? .distantPast }
+}
+
+@MainActor
+private final class FileBrowserState: ObservableObject {
+    @Published var selectedID: CloudRemoteEntry.ID?
+    @Published var filter = ""
+    @Published var sortOrder = [KeyPathComparator(\CloudRemoteEntry.name, comparator: .localizedStandard)]
+    @Published var rows: [CloudRemoteEntry] = []
+    @Published var folderName = ""
+    @Published var isCreatingFolder = false
+    @Published var pendingDelete: CloudRemoteEntry?
+    @Published var info: CloudRemoteEntry?
+    @Published var dropTarget = false
+    @Published var showingAccountCapacity = false
+    @Published var inspectorOverride: Bool?
+    @Published var evict: DAVEntry?
+
+    func updateRows(_ entries: [CloudRemoteEntry]) {
+        let filtered = filter.isEmpty ? entries : entries.filter { $0.name.localizedCaseInsensitiveContains(filter) }
+        let sorted = filtered.sorted(using: sortOrder)
+        rows = sorted.filter(\.isDirectory) + sorted.filter { !$0.isDirectory }
+        if let selectedID, !rows.contains(where: { $0.id == selectedID }) { self.selectedID = nil }
+    }
+}
+
+enum WorkspaceFormat {
+    static func bytes(_ value: Int64?) -> String {
+        guard let value, value >= 0 else { return "—" }
+        return value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+
+    static func date(_ value: Date?) -> String {
+        value?.formatted(date: .numeric, time: .shortened) ?? "—"
+    }
+
+    static func tableDate(_ value: Date?) -> String {
+        guard let value else { return "—" }
+        if Calendar.current.isDate(value, equalTo: Date(), toGranularity: .year) {
+            return value.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+        }
+        return value.formatted(date: .numeric, time: .omitted)
+    }
+}
+
+@MainActor
+struct RemoteFilesPane: View {
+    @ObservedObject var model: CloudModel
+    @ObservedObject var workspace: WorkspaceModel
+    @ObservedObject var cache: CacheShelf
+    let configure: () -> Void
+    let showTransfers: () -> Void
+    @StateObject private var browser = FileBrowserState()
+
+    private var canWrite: Bool { model.isConfigured && !model.savedReadOnly && !workspace.busy }
+    private var selected: CloudRemoteEntry? {
+        guard let id = browser.selectedID else { return nil }
+        return workspace.entries.first { $0.id == id }
+    }
+
+    var body: some View {
+        Group {
+            if model.isConfigured {
+                browserContent
+            } else {
+                WorkspacePlaceholder(symbol: "folder.badge.person.crop", title: "连接 123 云盘",
+                                     detail: "保存 WebDAV 账号后，即可在这里浏览授权目录。") {
+                    Button("设置连接", action: configure).buttonStyle(.borderedProminent).tint(Workbench.buttonFill)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Workbench.background)
+            }
+        }
+        .task(id: model.savedConnectionID) {
+            if model.isConfigured { workspace.refresh(); await cache.reload(model) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("KCloudOfflineFilesChanged"))) { _ in
+            Task { await cache.reload(model) }
+        }
+        .alert("释放本地副本？", isPresented: Binding(get: { browser.evict != nil }, set: { if !$0 { browser.evict = nil } }), presenting: browser.evict) { entry in
+            Button("取消", role: .cancel) {}
+            Button("释放", role: .destructive) { cache.perform(.evict, entry: entry, model: model) }
+        } message: { entry in Text("将移除“\(entry.name)”的本地副本。云端文件会保留。") }
+        .onReceive(workspace.$entries) { browser.updateRows($0) }
+        .onChange(of: browser.filter) { _, _ in browser.updateRows(workspace.entries) }
+        .onChange(of: browser.sortOrder) { _, _ in browser.updateRows(workspace.entries) }
+        .onChange(of: workspace.breadcrumbs.last?.id) { _, _ in
+            browser.filter = ""
+            browser.selectedID = nil
+        }
+        .sheet(isPresented: $browser.showingAccountCapacity) {
+            AccountCapacitySheet(workspace: workspace, close: { browser.showingAccountCapacity = false })
+        }
+        .sheet(isPresented: $browser.isCreatingFolder) { folderSheet }
+        .sheet(item: $browser.info) { entry in informationSheet(entry) }
+        .alert("删除“\(browser.pendingDelete?.name ?? "")”？",
+               isPresented: Binding(get: { browser.pendingDelete != nil },
+                                    set: { if !$0 { browser.pendingDelete = nil } }),
+               presenting: browser.pendingDelete) { entry in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { workspace.delete(entry) }
+        } message: { entry in
+            Text(entry.isDirectory ? "将从云端删除此文件夹及其中的内容。此操作会影响所有设备。" : "将从云端删除此文件。此操作会影响所有设备。")
+        }
+    }
+
+    private var browserContent: some View {
+        GeometryReader { geometry in
+            let inspectorVisible = browser.inspectorOverride ?? (geometry.size.width >= 730)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 9) {
+                    Button {
+                        let crumbs = workspace.breadcrumbs
+                        if crumbs.count > 1 { workspace.go(to: crumbs[crumbs.count - 2]) }
+                    } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(.borderless).disabled(workspace.breadcrumbs.count < 2 || workspace.busy)
+                    .accessibilityLabel("上一级目录").help("上一级目录")
+                    breadcrumbs
+                    if workspace.isListing { ProgressView().controlSize(.small) }
+                    Spacer(minLength: 4)
+                    Button(action: chooseUploads) { Label("上传", systemImage: "arrow.up") }
+                        .disabled(!canWrite).help("上传到当前目录。同名文件会被拒绝。")
+                    Button {
+                        browser.folderName = ""
+                        browser.isCreatingFolder = true
+                    } label: { Image(systemName: "folder.badge.plus") }
+                    .disabled(!canWrite).accessibilityLabel("新建文件夹").help("新建文件夹")
+                    Menu {
+                        if let selected { fileCommands(selected) }
+                        else { Text("请先选择文件或文件夹") }
+                    } label: { Image(systemName: "ellipsis").frame(width: 14, height: 14) }
+                    .menuIndicator(.hidden).fixedSize().help("所选项目的操作").accessibilityLabel("文件操作")
+                    filterField
+                    Button { workspace.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.borderless).disabled(workspace.busy).help("刷新目录").accessibilityLabel("刷新目录").keyboardShortcut("r")
+                    Button { browser.inspectorOverride = !inspectorVisible } label: {
+                        Image(systemName: "sidebar.right").foregroundStyle(inspectorVisible ? Workbench.accent : .secondary)
+                    }.buttonStyle(.borderless).help("显示或隐藏检查器").accessibilityLabel("显示或隐藏检查器")
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 13).frame(height: 40).background(.bar)
+                Divider()
+                HSplitView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ZStack {
+                            table
+                            if browser.rows.isEmpty { emptyDirectory }
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .overlay {
+                            if browser.dropTarget && canWrite {
+                                Rectangle().strokeBorder(Workbench.accent, style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false)
+                            }
+                        }
+                        .dropDestination(for: URL.self) { urls, _ in
+                            let files = urls.filter(\.isFileURL)
+                            guard canWrite, !files.isEmpty else { return false }
+                            workspace.upload(files)
+                            return true
+                        } isTargeted: { browser.dropTarget = $0 }
+                    }
+                    .frame(minWidth: 300)
+                    if inspectorVisible {
+                        inspector.frame(minWidth: 165, idealWidth: 200, maxWidth: 250)
+                            .background(.bar)
+                    }
+                }
+                if !workspace.listingMessage.isEmpty {
+                    Divider()
+                    Label(workspace.listingMessage, systemImage: "info.circle").font(.callout).textSelection(.enabled)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                }
+                CacheOperationBar(cache: cache)
+                Divider()
+                HStack(spacing: 8) {
+                    Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "\(browser.rows.count) / \(workspace.entries.count) 个项目")
+                    if model.savedReadOnly { Label("只读", systemImage: "lock") }
+                    Spacer()
+                    Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.buttonStyle(.link)
+                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 13).padding(.vertical, 7)
+            }
+        }
+    }
+
+    @ViewBuilder private func fileCommands(_ entry: CloudRemoteEntry) -> some View {
+        if entry.isDirectory {
+            Button("打开文件夹") { workspace.enter(entry) }.disabled(workspace.busy)
+        } else {
+            Button("打开应用副本") { cache.perform(.open, entry: entry.remote, model: model) }.disabled(cache.workingURL != nil)
+            let status = cache.status(for: entry.remote)
+            Button(status?.isPinned == true ? "取消应用长期保留" : "保留到应用离线库") {
+                cache.perform(status?.isPinned == true ? .unpin : .pin, entry: entry.remote, model: model)
+            }.disabled(cache.workingURL != nil)
+            if status != nil {
+                Button("释放应用缓存…") { browser.evict = entry.remote }.disabled(cache.workingURL != nil)
+            }
+        }
+        Button("显示简介") { browser.info = entry }
+        Divider()
+        Button("删除云端项目…", role: .destructive) { browser.pendingDelete = entry }.disabled(!canWrite)
+    }
+
+    private var inspector: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                WorkbenchHeading(text: selected == nil ? "目录信息" : "项目简介")
+                if let entry = selected {
+                    VStack(spacing: 5) {
+                        FileGlyph(name: entry.name, directory: entry.isDirectory, side: 54)
+                            .padding(.bottom, 3)
+                        Text(entry.name).font(.headline).textSelection(.enabled).multilineTextAlignment(.center).lineLimit(3)
+                        Text(entry.isDirectory ? "文件夹" : entry.name.components(separatedBy: ".").count > 1
+                             ? "\((entry.name as NSString).pathExtension.uppercased()) 文件" : "文件")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 8)
+                    Divider()
+                    WorkbenchDatum(title: "大小", value: WorkspaceFormat.bytes(entry.isDirectory ? nil : entry.size))
+                    WorkbenchDatum(title: "修改时间", value: WorkspaceFormat.date(entry.modified))
+                    WorkbenchDatum(title: "创建时间", value: WorkspaceFormat.date(entry.created))
+                    if !entry.isDirectory {
+                        Divider()
+                        let stored = cache.status(for: entry.remote)
+                        WorkbenchDatum(title: "MochiMount 本地副本", value: stored.map { $0.isPinned ? "长期保留" : "临时缓存" } ?? "应用尚未缓存")
+                        Button("打开应用副本") { cache.perform(.open, entry: entry.remote, model: model) }.disabled(cache.workingURL != nil)
+                        Button(stored?.isPinned == true ? "取消应用长期保留" : "保留到应用离线库") {
+                            cache.perform(stored?.isPinned == true ? .unpin : .pin, entry: entry.remote, model: model)
+                        }.disabled(cache.workingURL != nil)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        FileGlyph(name: "", directory: true, side: 39)
+                        Text(workspace.breadcrumbs.last?.name ?? "授权目录").font(.headline).lineLimit(2)
+                    }
+                    Divider()
+                    WorkbenchDatum(title: "服务器", value: URL(string: model.savedEndpoint)?.host ?? "—")
+                    WorkbenchDatum(title: "访问协议", value: "WebDAV")
+                    WorkbenchDatum(title: "项目", value: "\(workspace.entries.count) 个")
+                }
+                Divider()
+                WorkbenchHeading(text: "存储空间")
+                if workspace.usedBytes == nil && workspace.availableBytes == nil {
+                    Text("服务端未提供容量").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    if let total = totalQuota, total > 0, let used = workspace.usedBytes {
+                        ProgressView(value: min(1, Double(used) / Double(total))).progressViewStyle(.linear)
+                    }
+                    WorkbenchDatum(title: "已用 / 总计", value: WorkspaceFormat.bytes(workspace.usedBytes) + " / " + WorkspaceFormat.bytes(totalQuota))
+                    WorkbenchDatum(title: "可用", value: WorkspaceFormat.bytes(workspace.availableBytes))
+                }
+                Button("查询 123 账号容量…") { browser.showingAccountCapacity = true }.buttonStyle(.link)
+            }.padding(.horizontal, 15).padding(.vertical, 14).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxHeight: .infinity)
+    }
+
+    private var filterField: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("筛选文件", text: $browser.filter).textFieldStyle(.plain)
+                .accessibilityLabel("按名称筛选当前目录")
+            if !browser.filter.isEmpty {
+                Button { browser.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除筛选")
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .frame(minWidth: 74, idealWidth: 100, maxWidth: 118)
+        .background(.quaternary.opacity(0.55), in: Capsule())
+    }
+
+    private var breadcrumbs: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    Image(systemName: "externaldrive.connected.to.line.below").foregroundStyle(Workbench.accent)
+                    if workspace.breadcrumbs.isEmpty {
+                        Text("授权目录").font(.callout.weight(.medium))
+                    }
+                    ForEach(workspace.breadcrumbs) { crumb in
+                        HStack(spacing: 6) {
+                            if crumb.id != workspace.breadcrumbs.first?.id {
+                                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                            }
+                            if crumb.id == workspace.breadcrumbs.last?.id {
+                                Text(crumb.name).font(.callout.weight(.semibold))
+                            } else {
+                                Button(crumb.name) { workspace.go(to: crumb) }
+                                    .buttonStyle(.link).disabled(workspace.busy)
+                            }
+                        }.id(crumb.id)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: workspace.breadcrumbs.last?.id, initial: true) { _, id in
+                if let id { proxy.scrollTo(id, anchor: .trailing) }
+            }
+        }
+    }
+
+    private var table: some View {
+        Table(browser.rows, selection: $browser.selectedID, sortOrder: $browser.sortOrder) {
+            TableColumn("名称", value: \.name) { entry in
+                HStack(spacing: 7) {
+                    FileGlyph(name: entry.name, directory: entry.isDirectory, side: 21)
+                    Text(entry.name).lineLimit(1).truncationMode(.middle)
+                    if let status = cache.status(for: entry.remote) {
+                        Image(systemName: status.isPinned ? "pin.fill" : "checkmark.circle")
+                            .font(.caption2).foregroundStyle(Workbench.accent)
+                            .help(status.isPinned ? "应用离线库长期保留" : "已有应用临时副本")
+                    }
+                }.padding(.vertical, 2).help(entry.name)
+            }
+            .width(min: 104, ideal: 222)
+            TableColumn("大小", value: \.sortSize) { entry in
+                Text(WorkspaceFormat.bytes(entry.isDirectory ? nil : entry.size))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            .width(min: 49, ideal: 67)
+            TableColumn("修改时间", value: \.sortModified) { entry in
+                Text(WorkspaceFormat.tableDate(entry.modified)).lineLimit(1).foregroundStyle(.secondary).help(WorkspaceFormat.date(entry.modified))
+            }
+            .width(min: 77, ideal: 99)
+            TableColumn("创建时间", value: \.sortCreated) { entry in
+                Text(WorkspaceFormat.tableDate(entry.created)).lineLimit(1).foregroundStyle(.secondary).help(WorkspaceFormat.date(entry.created))
+            }
+            .width(min: 77, ideal: 99)
+        }
+        .contextMenu(forSelectionType: CloudRemoteEntry.ID.self) { ids in
+            if let id = ids.first, let entry = workspace.entries.first(where: { $0.id == id }) {
+                fileCommands(entry)
+            }
+        } primaryAction: { ids in
+            guard !workspace.busy, let id = ids.first, let entry = workspace.entries.first(where: { $0.id == id }) else { return }
+            if entry.isDirectory { workspace.enter(entry) }
+            else { cache.perform(.open, entry: entry.remote, model: model) }
+        }
+        .environment(\.defaultMinListRowHeight, 29)
+        .alternatingRowBackgrounds(.disabled)
+        .frame(minHeight: 140)
+        .accessibilityLabel("云端文件列表")
+    }
+
+    @ViewBuilder private var emptyDirectory: some View {
+        if workspace.isListing {
+            ProgressView("正在读取目录…").padding(.top)
+        } else if !browser.filter.isEmpty {
+            WorkspacePlaceholder(symbol: "magnifyingglass", title: "没有匹配的项目", detail: "试试其他文件名。") {
+                Button("清除筛选") { browser.filter = "" }
+            }
+        } else if workspace.listingMessage.isEmpty {
+            WorkspacePlaceholder(symbol: "folder", title: "此目录为空", detail: model.savedReadOnly ? "此目录中没有可浏览的项目。" : "在这里新建文件夹，或从访达拖入文件上传。") { EmptyView() }
+        } else {
+            WorkspacePlaceholder(symbol: "folder.badge.questionmark", title: "当前没有可显示的项目", detail: "") {
+                Button("重新读取") { workspace.refresh() }.disabled(workspace.busy)
+            }
+        }
+    }
+
+    private var totalQuota: Int64? {
+        guard let used = workspace.usedBytes, let available = workspace.availableBytes else { return nil }
+        let (sum, overflow) = used.addingReportingOverflow(available)
+        return overflow ? nil : sum
+    }
+
+    private func chooseUploads() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要上传的文件"
+        panel.prompt = "上传"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, canWrite { workspace.upload(panel.urls) }
+    }
+
+    private var folderSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("新建云端文件夹", systemImage: "folder.badge.plus").font(.title3.weight(.semibold))
+            TextField("文件夹名称", text: $browser.folderName).textFieldStyle(.roundedBorder)
+                .accessibilityLabel("文件夹名称")
+            HStack {
+                Spacer()
+                Button("取消") { browser.isCreatingFolder = false }.keyboardShortcut(.cancelAction)
+                Button("创建") {
+                    browser.isCreatingFolder = false
+                    workspace.createDirectory(browser.folderName)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canWrite || browser.folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(22).frame(width: 354)
+    }
+
+    private func informationSheet(_ entry: CloudRemoteEntry) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: entry.isDirectory ? "folder.fill" : "doc.fill").font(.title2).foregroundStyle(Workbench.accent)
+                Text(entry.name).font(.headline).textSelection(.enabled).lineLimit(3)
+            }
+            Divider()
+            Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 8) {
+                infoRow("种类", value: entry.isDirectory ? "文件夹" : "文件")
+                infoRow("大小", value: entry.isDirectory ? "—" : entry.size.map { "\(WorkspaceFormat.bytes($0))（\($0.formatted()) 字节）" } ?? "—")
+                infoRow("创建时间", value: entry.created?.formatted(date: .complete, time: .standard) ?? "—")
+                infoRow("修改时间", value: entry.modified?.formatted(date: .complete, time: .standard) ?? "—")
+            }
+            HStack { Spacer(); Button("完成") { browser.info = nil }.keyboardShortcut(.defaultAction) }
+        }.padding(22).frame(minWidth: 330, maxWidth: 440)
+    }
+
+    private func infoRow(_ label: String, value: String) -> some View {
+        GridRow { Text(label).foregroundStyle(.secondary); Text(value).textSelection(.enabled) }
+    }
+}
+
+@MainActor
+private final class CapacityDraft: ObservableObject {
+    @Published var token = ""
+}
+
+@MainActor
+private struct AccountCapacitySheet: View {
+    @ObservedObject var workspace: WorkspaceModel
+    let close: () -> Void
+    @StateObject private var draft = CapacityDraft()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("查询 123 账号容量", systemImage: "externaldrive").font(.title3.weight(.semibold))
+            Text("此查询需要 123 开放平台单独签发的 access token。WebDAV 应用密码用于云盘连接。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            SecureField("开放平台 access token", text: $draft.token)
+                .textFieldStyle(.roundedBorder)
+            Label("令牌仅用于本次请求，查询结果保留到本次会话结束。", systemImage: "lock")
+                .font(.caption).foregroundStyle(.secondary)
+            if !workspace.openCapacitySummary.isEmpty {
+                Text(workspace.openCapacitySummary).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if workspace.openCapacityBusy { ProgressView().controlSize(.small).accessibilityLabel("正在查询") }
+                Spacer()
+                Button("关闭") { draft.token = ""; close() }.keyboardShortcut(.cancelAction)
+                Button("查询容量") {
+                    let token = draft.token
+                    draft.token = ""
+                    workspace.check123Capacity(token: token)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(workspace.openCapacityBusy || draft.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(22).frame(width: 424)
+    }
+}
+
+struct WorkspacePlaceholder<Action: View>: View {
+    let symbol: String
+    let title: String
+    let detail: String
+    @ViewBuilder let action: () -> Action
+
+    var body: some View {
+        VStack(spacing: 9) {
+            Image(systemName: symbol)
+                .font(.system(size: 30, weight: .light)).foregroundStyle(Workbench.accent)
+                .frame(width: 45, height: 42)
+                .padding(.bottom, 3)
+
+            Text(title).font(.headline)
+            if !detail.isEmpty {
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }
+            action()
+        }.padding(20)
+    }
+}

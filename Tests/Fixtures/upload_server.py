@@ -1,0 +1,87 @@
+"""A loopback-only 123-style DAV fixture for ManagedUploadTests."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from urllib.parse import urlsplit, unquote
+from xml.sax.saxutils import escape
+
+objects = {}
+lag_reads = {}
+deletes = {}
+lock = Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def resource(self):
+        return unquote(urlsplit(self.path).path.rstrip("/"))
+
+    def reply(self, status, data=b""):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_PROPFIND(self):
+        key = self.resource()
+        with lock:
+            if key in lag_reads:
+                lag_reads[key] -= 1
+                if lag_reads[key] == 0:
+                    del lag_reads[key]
+                    objects.pop(key, None)
+            data = objects.get(key)
+        if data is None:
+            return self.reply(404)
+        size = len(data) + (1 if self.path.startswith("/bad-size/") else 0)
+        self.reply(207, f"""<d:multistatus xmlns:d="DAV:"><d:response>
+          <d:href>{escape(self.path)}</d:href><d:propstat><d:prop><d:resourcetype/>
+          <d:getcontentlength>{size}</d:getcontentlength><d:getetag>"v1"</d:getetag>
+          </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+          </d:response></d:multistatus>""".encode())
+
+    def do_PUT(self):
+        # Like the observed 123 endpoint, this writes even when If-None-Match would fail.
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.resource().startswith("/put-timeout/"):
+            return self.reply(504)
+        with lock:
+            objects[self.resource()] = data
+        self.reply(201)
+
+    def do_MOVE(self):
+        source = self.resource()
+        target = unquote(urlsplit(self.headers["Destination"]).path)
+        with lock:
+            if source.startswith("/race/"):
+                objects.setdefault(target, b"concurrent writer")
+            if target in objects and self.headers.get("Overwrite") == "F":
+                return self.reply(500)
+            objects[target] = objects.pop(source)
+        self.reply(201)
+
+    def do_DELETE(self):
+        with lock:
+            key = self.resource()
+            deletes[key] = deletes.get(key, 0) + 1
+            if key.startswith("/lag-delete/"):
+                lag_reads[key] = 3
+            else:
+                objects.pop(key, None)
+        self.reply(204)
+
+    def do_GET(self):
+        # Test assertions read only this synthetic fixture.
+        with lock:
+            if self.path == "/delete-count":
+                return self.reply(200, str(deletes.get("/lag-delete/file", 0)).encode())
+            if self.path == "/stage-count":
+                return self.reply(200, str(sum("/.kcloud-upload-" in key for key in objects)).encode())
+            value = objects.get(self.resource())
+        self.reply(404 if value is None else 200, value or b"")
+
+    def log_message(self, *_):
+        pass
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()

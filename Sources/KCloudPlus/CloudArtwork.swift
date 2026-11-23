@@ -1,0 +1,114 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum Workbench {
+    private static func tone(_ day: (CGFloat, CGFloat, CGFloat), _ night: (CGFloat, CGFloat, CGFloat)) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let c = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? night : day
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1)
+        })
+    }
+
+    static let accent = tone((0.425, 0.310, 0.195), (0.849, 0.741, 0.588))
+    static let buttonFill = tone((0.392, 0.294, 0.20), (0.425, 0.33, 0.235))
+    static let background = tone((0.977, 0.970, 0.951), (0.122, 0.117, 0.107))
+    static let inset = tone((0.999, 0.995, 0.982), (0.157, 0.148, 0.136))
+    static let sand = tone((0.930, 0.897, 0.819), (0.255, 0.231, 0.190))
+    static let stone = tone((0.425, 0.403, 0.355), (0.72, 0.70, 0.635))
+    static let ink = tone((0.185, 0.158, 0.124), (0.944, 0.916, 0.847))
+    static let border = tone((0.835, 0.814, 0.760), (0.315, 0.296, 0.264))
+}
+
+struct CloudBrandMark: View {
+    var side: CGFloat = 44
+
+    private static let artwork: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "MochiMark", withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+
+    var body: some View {
+        Group {
+            if let image = Self.artwork {
+                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+            } else {
+                Image(systemName: "externaldrive.fill").resizable().scaledToFit()
+                    .padding(side * 0.2).foregroundStyle(Workbench.accent)
+                    .background(Workbench.sand, in: RoundedRectangle(cornerRadius: side * 0.26))
+            }
+        }.frame(width: side, height: side).accessibilityHidden(true)
+    }
+}
+
+struct FileGlyph: View {
+    private static let icons = NSCache<NSString, NSImage>()
+    let name: String
+    let directory: Bool
+    let side: CGFloat
+
+    var body: some View {
+        let type = directory ? UTType.folder : (UTType(filenameExtension: (name as NSString).pathExtension) ?? .data)
+        Image(nsImage: Self.icon(for: type))
+            .resizable().interpolation(.high).scaledToFit()
+            .frame(width: side, height: side)
+            .accessibilityHidden(true)
+    }
+}
+
+private extension FileGlyph {
+    static func icon(for type: UTType) -> NSImage {
+        let key = type.identifier as NSString
+        if let icon = icons.object(forKey: key) { return icon }
+        let icon = NSWorkspace.shared.icon(for: type)
+        icons.setObject(icon, forKey: key)
+        return icon
+    }
+}
+
+struct WorkbenchHeading: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct WorkbenchDatum: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout).lineLimit(3).truncationMode(.middle).textSelection(.enabled).help(value)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+@MainActor
+struct FinderEntryControl: View {
+    @ObservedObject var model: CloudModel
+    var compact = false
+
+    private var needsApproval: Bool { model.nativeFinderRegistered && !model.nativeFinderEnabled }
+    private var title: String {
+        if needsApproval { return "前往访达启用" }
+        return model.isMounted ? "在访达中打开" : "启用访达位置"
+    }
+    private var symbol: String { model.isMounted || needsApproval ? "macwindow" : "externaldrive.badge.plus" }
+
+    var body: some View {
+        Button {
+            if needsApproval { model.openNativeFinder() }
+            else if model.isMounted { model.openVolume() }
+            else { model.mount() }
+        } label: {
+            if compact { Image(systemName: symbol) }
+            else { HStack(spacing: 5) { Image(systemName: symbol); Text(title) } }
+        }
+        .disabled(!model.isConfigured || model.nativeFinderBusy || model.isBusy)
+        .accessibilityLabel(title).help(title)
+    }
+}

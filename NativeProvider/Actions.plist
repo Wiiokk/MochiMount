@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>NSExtensionFileProviderActionIdentifier</key>
+		<string>app.kcloudplus.keep</string>
+		<key>NSExtensionFileProviderActionName</key>
+		<string>长期保留</string>
+		<key>NSExtensionFileProviderActionActivationRule</key>
+		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPinned != YES).@count == fileproviderItems.@count</string>
+	</dict>
+	<dict>
+		<key>NSExtensionFileProviderActionIdentifier</key>
+		<string>app.kcloudplus.unkeep</string>
+		<key>NSExtensionFileProviderActionName</key>
+		<string>取消长期保留</string>
+		<key>NSExtensionFileProviderActionActivationRule</key>
+		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPinned == YES).@count == fileproviderItems.@count</string>
+	</dict>
+</array>
+</plist>

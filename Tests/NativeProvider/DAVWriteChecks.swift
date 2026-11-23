@@ -1,0 +1,96 @@
+import Foundation
+
+/// The runner supplies credentials through stdin. It creates one unique child before performing any writes.
+@main enum DAVWriteChecks {
+    struct Login: Decodable { let endpoint: URL; let username: String; let password: String }
+    enum Check: Error { case mismatch(String) }
+    static func expect(_ ok: Bool, _ operation: String) throws {
+        if !ok { throw Check.mismatch(operation) }
+    }
+    static func main() async {
+        do { try await run() } catch {
+            // No credentials, server payloads, user paths, or signed URLs are emitted.
+            let failure = error as NSError
+            print("Native write checks failed",failure.domain,failure.code,(error as? ProviderWriteError)?.localizedDescription ?? "")
+            exit(1)
+        }
+    }
+    static func run() async throws {
+        let login = try JSONDecoder().decode(Login.self, from: FileHandle.standardInput.readDataToEndOfFile())
+        let original = DAVAccessCredentials(endpoint: login.endpoint, username: login.username, password: login.password, connectionID: UUID().uuidString)
+        let owned = "KCloud-Write-" + UUID().uuidString.lowercased()
+        let root = try DAVFiles.safeChildURL(endpoint: original.endpoint, directory: original.endpoint, name: owned)
+        try expect(try await DAVFiles.metadata(at: root, credentials: original) == nil, "own namespace")
+        try await DAVFiles.createFolder(endpoint: original.endpoint, username: original.username, password: original.password, directory: original.endpoint, name: owned)
+        let c = DAVAccessCredentials(endpoint: root, username: login.username, password: login.password, connectionID: original.connectionID)
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: work) }
+        var issue: Error?
+        do {
+            let e = try await ProviderDAVWrites.require(root, c)
+            try expect(e.isDirectory, "confirmed new collection")
+            try await exercise(c, work)
+        } catch { issue = error }
+        let ownedEntry = try await ProviderDAVWrites.require(root, original)
+        try await DAVFiles.delete(endpoint: original.endpoint, username: original.username, password: original.password, entry: ownedEntry)
+        print("Private test directory removed")
+        if let issue { throw issue }
+    }
+    static func exercise(_ c: DAVAccessCredentials, _ work: URL) async throws {
+        let a = work.appendingPathComponent("initial")
+        let b = work.appendingPathComponent("edited")
+        try Data("version one".utf8).write(to: a)
+        try Data(repeating: 0x78, count: 65_811).write(to: b)
+        let root = c.endpoint
+        try await ManagedUpload.send(file: a, name: "original.bin", directory: root, credentials: c) { _, _ in }
+        let source = try await ProviderDAVWrites.require(root.appendingPathComponent("original.bin"), c)
+        print("Create verified",source.size ?? -1,"etag",source.etag != nil,"dates",source.modifiedAt != nil)
+        do {
+            try await ManagedUpload.send(file: b, name: source.name, directory: root, credentials: c) { _,_ in }
+            throw Check.mismatch("name conflict")
+        } catch DAVFileError.exists { }
+        let updated = try await ProviderDAVWrites.replace(source, to: source.url, contents: b, c, warning: { _ in print("Backup retained") }, progress: { _,_ in })
+        try expect(updated.size == 65_811, "edit size")
+        let local = work.appendingPathComponent("downloaded")
+        try await LocalCacheDownload.fetch(updated, credentials: c, to: local) { _,_ in }
+        try expect(try Data(contentsOf: local) == Data(contentsOf: b), "edit content")
+        print("Updated data verified")
+        let copy = try await ProviderDAVWrites.saveConflict(file: a, preferred: source.name, parent: root, c: c) { _, _ in }
+        let replayed = try await ProviderDAVWrites.saveConflict(file: a, preferred: source.name, parent: root, c: c) { _, _ in }
+        try expect(copy.url == replayed.url && copy.size == source.size, "idempotent conflict copy")
+        try await ProviderDAVWrites.delete(copy, recursive: false, c)
+        let recoveryName = "KCloud-Recovery-" + UUID().uuidString.lowercased()
+        let backup = try DAVFiles.safeChildURL(endpoint: root, directory: root, name: recoveryName)
+        var interrupted: ProviderRecovery? = try ProviderRecovery(updated.url, backup: backup, to: updated.url, deleting: false, credentials: c)
+        try await DAVFiles.move(updated, to: backup, credentials: c)
+        await ProviderRecovery.recover(c)
+        try expect(try await DAVFiles.metadata(at: backup, credentials: c) != nil, "live recovery lock")
+        withExtendedLifetime(interrupted) {}
+        interrupted = nil
+        await ProviderRecovery.recover(c)
+        let recovered = try await ProviderDAVWrites.require(updated.url, c)
+        try expect(recovered.size == updated.size, "interrupted edit restored")
+        print("Conflict copy and interrupted commit verified")
+        do { _ = try await ProviderDAVWrites.replace(source, to: source.url, contents: a, c, warning: { _ in },progress:{ _,_ in })
+            throw Check.mismatch("outdated version") } catch ProviderWriteError.versionChanged { }
+        try await DAVFiles.createFolder(endpoint: root, username: c.username, password: c.password, directory: root, name: "Container")
+        let folder = try await ProviderDAVWrites.require(root.appendingPathComponent("Container"), c)
+        print("Folder version","etag",folder.etag != nil,"dates",folder.createdAt != nil,folder.modifiedAt != nil)
+        let moved = try await ProviderDAVWrites.rename(recovered, to: folder.url.appendingPathComponent("renamed.bin"), c)
+        try expect(moved.size == 65_811,"moved")
+        print("Move and rename verified")
+        do {
+            let current = try await ProviderDAVWrites.require(folder.url,c)
+            try await ProviderDAVWrites.delete(current, recursive: false, c)
+            throw Check.mismatch("non-recursive deletion")
+        } catch ProviderWriteError.directoryNotEmpty { }
+        print("Nonempty folder protected")
+        try expect(try await DAVFiles.metadata(at:moved.url,credentials:c) != nil,"preserved child")
+        try await ProviderDAVWrites.delete(try await ProviderDAVWrites.require(moved.url,c), recursive: false,c)
+        print("File deletion verified")
+        try await ProviderDAVWrites.delete(try await ProviderDAVWrites.require(folder.url,c), recursive: false,c)
+        try expect(try await DAVFiles.list(endpoint: root, username: c.username, password: c.password, directory: root).isEmpty, "leftover backups")
+        print("Nonrecursive deletion and cleanup verified")
+    }
+}

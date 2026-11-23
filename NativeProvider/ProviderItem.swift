@@ -1,0 +1,67 @@
+import CryptoKit
+import FileProvider
+import UniformTypeIdentifiers
+
+final class ProviderItem: NSObject, NSFileProviderItem {
+    let itemIdentifier: NSFileProviderItemIdentifier
+    let parentItemIdentifier: NSFileProviderItemIdentifier
+    let entry: DAVEntry
+    let account: String
+    let readOnly: Bool
+    let local: ProviderLocalMetadata
+    let pinned: Bool
+    let contentPolicy: NSFileProviderContentPolicy
+    init(id: NSFileProviderItemIdentifier, parent: NSFileProviderItemIdentifier, entry: DAVEntry,
+         domain: NSFileProviderDomain, readOnly: Bool, cachedLocal: ProviderLocalMetadata? = nil, cachedPinned: Bool? = nil) throws {
+        itemIdentifier = id
+        parentItemIdentifier = parent
+        self.entry = entry
+        self.account = domain.identifier.rawValue
+        self.readOnly = readOnly
+        local = try cachedLocal ?? ProviderLocalMetadata.read(domain:domain,identifier:id)
+        let retention = NativeRetentionStore(account:domain.identifier.rawValue)
+        pinned = cachedPinned ?? retention.isPinned(id)
+        contentPolicy = pinned ? .downloadEagerlyAndKeepDownloaded : (id == .rootContainer ? .downloadLazily : .inherited)
+    }
+    var filename: String { itemIdentifier == .rootContainer ? "123云盘" : entry.name }
+    var contentType: UTType { entry.isDirectory ? .folder : (UTType(filenameExtension:(filename as NSString).pathExtension) ?? .data) }
+    var capabilities: NSFileProviderItemCapabilities {
+        var c: NSFileProviderItemCapabilities = entry.isDirectory ? [.allowsContentEnumerating] : [.allowsReading]
+        if !readOnly {
+            if entry.isDirectory { c.insert(.allowsAddingSubItems) } else { c.insert(.allowsWriting) }
+            if itemIdentifier != .rootContainer { c.formUnion([.allowsDeleting,.allowsRenaming,.allowsReparenting]) }
+        }
+        return c
+    }
+    var documentSize: NSNumber? { entry.size.map(NSNumber.init(value:)) }
+    var creationDate: Date? { local.creationDate ?? entry.createdAt }
+    var contentModificationDate: Date? { local.contentModificationDate ?? entry.modifiedAt }
+    var lastUsedDate: Date? {local.lastUsedDate}
+    var extendedAttributes: [String:Data] {local.extendedAttributes}
+    var tagData: Data? {local.tagData}
+    var fileSystemFlags: NSFileProviderFileSystemFlags {
+        var flags = local.fileSystemFlags ?? [.userReadable, .userWritable]
+        if readOnly { flags.remove(.userWritable) }
+        if entry.isDirectory { flags.insert(.userExecutable) }
+        return flags
+    }
+    var typeAndCreator: NSFileProviderTypeAndCreator {local.typeAndCreator ?? NSFileProviderTypeAndCreator(type:0,creator:0)}
+    var userInfo: [AnyHashable:Any]? {["kcloudPinned":pinned]}
+    var itemVersion: NSFileProviderItemVersion {
+        let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
+        // A directory has its own child enumerator. Changes to the children must not invalidate
+        // the directory's content version during a rename or empty-directory removal.
+        var tag = entry.etag ?? ""
+        if entry.size != nil, entry.modifiedAt != nil, tag.hasPrefix("W/\"") {
+            // Some DAV servers promote the same tag from weak to strong after the first second.
+            // This representation is for Finder only. HTTP preconditions still use the original tag.
+            tag = String(tag.dropFirst(2))
+        }
+        let contentStamp = entry.isDirectory ? "directory" : [tag, ts, entry.size.map(String.init) ?? ""].joined(separator: "|")
+        let content = Data(SHA256.hash(data: Data(contentStamp.utf8)))
+        var meta = Data([filename,parentItemIdentifier.rawValue,String(capabilities.rawValue),String(contentPolicy.rawValue),String(pinned)].joined(separator:"|").utf8)
+        if entry.isDirectory { meta.append(Data(ts.utf8)) }
+        meta.append(local.digest)
+        return NSFileProviderItemVersion(contentVersion:content,metadataVersion:Data(SHA256.hash(data:meta)))
+    }
+}

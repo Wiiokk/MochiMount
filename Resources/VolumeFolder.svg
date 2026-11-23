@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 250" width="760" height="500">
+<title>MochiMount 访达卷宗</title>
+<defs>
+ <linearGradient id="back" x1=".1" y1="0" x2=".8" y2="1"><stop stop-color="#eed099"/><stop offset="1" stop-color="#aa8553"/></linearGradient>
+ <linearGradient id="cover" x1=".26" y1="0" x2=".65" y2="1"><stop stop-color="#f4dbac"/><stop offset=".5" stop-color="#e9c994"/><stop offset="1" stop-color="#cba678"/></linearGradient>
+ <linearGradient id="sheet" x1="0" y1="0" x2=".85" y2="1"><stop stop-color="#fffdf1"/><stop offset="1" stop-color="#ece4ca"/></linearGradient>
+ <radialGradient id="shade"><stop stop-color="#5c4938" stop-opacity=".32"/><stop offset=".64" stop-color="#66503d" stop-opacity=".14"/><stop offset="1" stop-color="#66503d" stop-opacity="0"/></radialGradient>
+</defs>
+<ellipse cx="203" cy="221" rx="145" ry="19" fill="url(#shade)" transform="rotate(-5 203 221)"/>
+<g transform="rotate(-7 195 140)">
+ <path d="M64 191V69q0-7 7-7h64q6 0 11 7l7 8h141q9 0 9 10v111q0 9-9 9H79q-15 0-15-16z" fill="url(#back)" stroke="#987746" stroke-width="1.8"/>
+ <path d="M68 89V70q0-5 5-5h60q6 0 10 6" fill="none" stroke="#fde4b8" stroke-width="2"/>
+ <g transform="rotate(-3 175 109)">
+ <rect x="85" y="43" width="182" height="136" rx="5" fill="#c9b898" stroke="#ad9976" stroke-width="1.2"/>
+ <rect x="83" y="40" width="182" height="136" rx="5" fill="url(#sheet)" stroke="#bca787" stroke-width="1.2"/>
+ <path d="M98 57h50m-50 6h76" fill="none" stroke="#cec5ad" stroke-width="2.2" stroke-linecap="round"/>
+ </g>
+ <g transform="rotate(3 190 105)">
+ <rect x="116" y="59" width="163" height="123" rx="5" fill="#b7a389" opacity=".38"/>
+ <rect x="116" y="57" width="162" height="121" rx="5" fill="#f9f5e7" stroke="#c7bba2" stroke-width="1.2"/>
+ <path d="M129 73h49m-49 7h79m-79 7h61" fill="none" stroke="#d6cbb5" stroke-width="2" stroke-linecap="round"/>
+ <path d="M247 64h15v28l-7.5-5-7.5 5z" fill="#a4a68b"/>
+ </g>
+ <path d="M64 113q0-8 9-8h120q7 0 12-5l7-6q4-4 11-4h78q10 0 9 10l-9 96q-1 13-14 14H80q-9 0-11-12z" fill="#a38258" stroke="#967750" stroke-width="1.6"/>
+ <path d="M55 113q-1-8 9-8h122q7 0 12-4l9-7q4-4 11-4h81q8 0 7 8l-10 95q-1 11-11 12H75q-9 0-11-12z" fill="url(#cover)" stroke="#ae8c62" stroke-width="1.5"/>
+ <path d="M59 113q-1-5 6-5h122q7 0 12-4l11-8q4-3 10-3h79" fill="none" stroke="#fff0cd" stroke-width="2.7" stroke-linecap="round"/>
+ <path d="M74 197q1 3 7 3h200q7 0 8-5" fill="none" stroke="#be976c" stroke-width="1.3" stroke-linecap="round"/>
+ <g transform="translate(238 146) scale(.34)">
+ <path d="M53 0C22 0 0 26 0 57c0 27 20 43 53 43s53-16 53-43C106 26 83 0 53 0z" fill="none" stroke="#a78357" stroke-width="6"/>
+ <path d="M17 38q6-13 14-18" fill="none" stroke="#f9e2b9" stroke-width="5" stroke-linecap="round"/>
+ </g>
+</g>
+</svg>

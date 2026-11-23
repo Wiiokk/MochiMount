@@ -1,0 +1,280 @@
+import CryptoKit
+import FileProvider
+import Foundation
+import SQLite3
+
+private let sqlTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+/// UUIDs identify provider items. Paths live only in the extension's per-domain SQLite index.
+final class NativeProviderIndex: @unchecked Sendable {
+    private static let snapshotLock = NSLock()
+    private let account: String
+    private let base: URL?
+    init(account: String, base: URL? = nil) { self.account = account; self.base = base }
+
+    private var directory: URL {
+        let name = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+        return (base ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+            .appendingPathComponent("ProviderIndex", isDirectory: true).appendingPathComponent(name, isDirectory: true)
+    }
+    private func database<T>(_ work: (OpaquePointer) throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var raw: OpaquePointer?
+        let opened = sqlite3_open_v2(directory.appendingPathComponent("index.sqlite").path, &raw,
+                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard let db = raw else { throw storageError }
+        defer { sqlite3_close(db) }
+        guard opened == SQLITE_OK else { throw storageError }
+        sqlite3_busy_timeout(db, 8_000)
+        guard sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,entry TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visited(id TEXT PRIMARY KEY,checked REAL NOT NULL); BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw storageError }
+        do {
+            let value = try work(db)
+            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw storageError }
+            return value
+        } catch { sqlite3_exec(db, "ROLLBACK", nil, nil, nil); throw error }
+    }
+
+    private var storageError: NSError { NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                                     userInfo: [NSLocalizedDescriptionKey: "不能访问访达位置的本地索引。"]) }
+
+    private func rows(_ db: OpaquePointer, _ sql: String, _ arguments: [String] = []) throws -> [[String]] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw storageError }
+        defer { sqlite3_finalize(stmt) }
+        for (i, value) in arguments.enumerated() {
+            guard sqlite3_bind_text(stmt, Int32(i + 1), value, -1, sqlTransient) == SQLITE_OK else { throw storageError }
+        }
+        var result: [[String]] = []
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_DONE: return result
+            case SQLITE_ROW:
+                result.append((0..<sqlite3_column_count(stmt)).map { sqlite3_column_text(stmt, $0).map { String(cString: $0) } ?? "" })
+            default: throw storageError
+            }
+        }
+    }
+
+    private func key(_ url: URL, endpoint: URL) throws -> String {
+        try DAVFiles.validateTarget(url, under: endpoint)
+        func components(_ url: URL) -> [String] {
+            URLComponents(url: url, resolvingAgainstBaseURL: false)!.percentEncodedPath.split(separator: "/").map { String($0).removingPercentEncoding! }
+        }
+        return components(url).dropFirst(components(endpoint).count).joined(separator: "/")
+    }
+    private func remote(_ path: String, endpoint: URL) throws -> URL {
+        let url = path.split(separator: "/").reduce(endpoint) { $0.appendingPathComponent(String($1), isDirectory: false) }
+        try DAVFiles.validateTarget(url, under: endpoint)
+        return url
+    }
+    private func id(_ db: OpaquePointer, path: String) throws -> NSFileProviderItemIdentifier {
+        if path.isEmpty { return .rootContainer }
+        guard let value = try rows(db, "SELECT id FROM nodes WHERE path=?", [path]).first?.first else {
+            throw NSFileProviderError(.noSuchItem)
+        }
+        return .init(value)
+    }
+    private func path(_ db: OpaquePointer, id: NSFileProviderItemIdentifier) throws -> String {
+        if id == .rootContainer { return "" }
+        guard let value = try rows(db, "SELECT path FROM nodes WHERE id=?", [id.rawValue]).first?.first else {
+            throw NSFileProviderError(.noSuchItem)
+        }
+        return value
+    }
+    func isKnownFile(_ id: NSFileProviderItemIdentifier) throws -> Bool {
+        guard id != .rootContainer else { return false }
+        return try database { db in
+            guard let value = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first else { return false }
+            return try !JSONDecoder().decode(DAVEntry.self, from: Data(value.utf8)).isDirectory
+        }
+    }
+    func url(for id: NSFileProviderItemIdentifier, endpoint: URL) throws -> URL {
+        try database { try remote(path($0, id: id), endpoint: endpoint) }
+    }
+
+    func remember(_ entries: [DAVEntry], endpoint: URL, completeDirectory: URL? = nil) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
+        try database { db in
+            var result: [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] = []
+            var seen = Set<String>()
+            var parents: [String: NSFileProviderItemIdentifier] = ["": .rootContainer]
+            for entry in entries {
+                try Task.checkCancellation()
+                let p = try key(entry.url, endpoint: endpoint)
+                guard !p.isEmpty else { continue }
+                seen.insert(p)
+                let json = String(decoding: try JSONEncoder().encode(entry), as: UTF8.self)
+                guard let value = try rows(db, "INSERT INTO nodes(id,path,entry) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry RETURNING id",
+                                           [UUID().uuidString, p, json]).first?.first else { throw storageError }
+                let parent = p.split(separator: "/").dropLast().joined(separator: "/")
+                let parentID = try parents[parent] ?? id(db, path: parent)
+                parents[parent] = parentID
+                result.append((.init(value), parentID, entry))
+            }
+            if let dir = completeDirectory {
+                let parent = try key(dir, endpoint:endpoint)
+                let directoryID = try id(db, path: parent).rawValue
+                _ = try rows(db, "INSERT INTO visited(id,checked) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked",
+                             [directoryID, String(Date().timeIntervalSince1970)])
+                let prefix = parent.isEmpty ? "" : parent + "/"
+                let children = try rows(db, "SELECT path FROM nodes WHERE entry<>'' AND substr(path,1,length(?))=? AND instr(substr(path,length(?)+1),'/')=0", [prefix,prefix,prefix])
+                for child in children.map({ $0[0] }) where !seen.contains(child) {
+                    // Keep stable IDs through transient, eventually consistent omissions.
+                    _ = try rows(db, "UPDATE nodes SET entry='' WHERE path=? OR substr(path,1,length(?))=?", [child,child+"/",child+"/"])
+                }
+            }
+            return result
+        }
+    }
+
+    /// Refresh a small rotating set of previously viewed directories when Finder polls the working set.
+    func dueDirectories(endpoint: URL, now: Date = Date(), preferred: [NSFileProviderItemIdentifier] = []) throws -> [(NSFileProviderItemIdentifier, URL)] {
+        try database { db in
+            let cutoff = String(now.addingTimeInterval(-60).timeIntervalSince1970)
+            var values: [[String]] = []
+            var selected: Set<String> = []
+            // Keep two active Finder locations responsive, with at least one slot always available
+            // for the oldest previously seen directory. File presenters aren't in the visited table.
+            for id in preferred.prefix(20) {
+                guard selected.insert(id.rawValue).inserted else { continue }
+                if let row = try rows(db, "SELECT n.id,n.path FROM visited v JOIN nodes n ON n.id=v.id WHERE n.id=? AND n.entry<>'' AND v.checked<?",
+                                      [id.rawValue, cutoff]).first {
+                    values.append(row)
+                    if values.count == 2 { break }
+                }
+            }
+            let oldest = try rows(db, """
+                SELECT v.id,coalesce(n.path,'') FROM visited AS v LEFT JOIN nodes AS n ON n.id=v.id
+                WHERE v.checked < ? AND (v.id=? OR n.entry<>'') ORDER BY v.checked ASC,v.id ASC LIMIT 3
+                """, [cutoff, NSFileProviderItemIdentifier.rootContainer.rawValue])
+            let priority = Set(values.map { $0[0] })
+            values += oldest.filter { !priority.contains($0[0]) }.prefix(3 - values.count)
+            // Reserve the rotation before networking. A forbidden, slow or temporarily offline folder
+            // cannot permanently occupy the first slot and starve the other visited directories.
+            for row in values {
+                _ = try rows(db, "UPDATE visited SET checked=? WHERE id=?", [String(now.timeIntervalSince1970), row[0]])
+            }
+            return try values.map { (.init($0[0]), try remote($0[1], endpoint: endpoint)) }
+        }
+    }
+
+    func ancestors(of identifier: NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier] {
+        try database { db in
+            var p = try path(db,id:identifier)
+            var chain = [identifier]
+            while !p.isEmpty {
+                p = p.split(separator:"/").dropLast().joined(separator:"/")
+                chain.append(try id(db,path:p))
+            }
+            return chain
+        }
+    }
+
+    func known(endpoint: URL) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
+        try database { db in
+            let all = try rows(db,"SELECT id,path,entry FROM nodes WHERE entry<>''")
+            let ids = Dictionary(uniqueKeysWithValues: all.map { ($0[1], NSFileProviderItemIdentifier($0[0])) })
+            return try all.compactMap { row in
+                try Task.checkCancellation()
+                let stored = try JSONDecoder().decode(DAVEntry.self, from: Data(row[2].utf8))
+                let p = row[1].split(separator:"/")
+                guard let last = p.last else { return nil }
+                let entry = DAVEntry(url: try remote(row[1],endpoint:endpoint), name:String(last), isDirectory:stored.isDirectory,
+                                     size:stored.size, createdAt:stored.createdAt, modifiedAt:stored.modifiedAt, etag:stored.etag)
+                let parent = p.dropLast().joined(separator: "/")
+                guard let parentID = parent.isEmpty ? .rootContainer : ids[parent] else { return nil }
+                return (.init(row[0]), parentID, entry)
+            }
+        }
+    }
+
+    func relocate(_ id: NSFileProviderItemIdentifier, to url: URL, endpoint: URL) throws {
+        try database { db in
+            let old = try path(db,id:id)
+            let new = try key(url,endpoint:endpoint)
+            guard !old.isEmpty, !new.isEmpty, old != new, !new.hasPrefix(old + "/") else { throw DAVFileError.invalidPath }
+            _ = try rows(db,"DELETE FROM nodes WHERE path=? OR substr(path,1,length(?))=?",[new,new+"/",new+"/"])
+            _ = try rows(db,"UPDATE nodes SET path=? || substr(path,length(?)+1) WHERE path=? OR substr(path,1,length(?))=?",
+                         [new,old,old,old+"/",old+"/"])
+        }
+    }
+    func forget(_ id: NSFileProviderItemIdentifier) throws {
+        try database { db in
+            let old = try path(db,id:id)
+            guard !old.isEmpty else { throw DAVFileError.invalidPath }
+            _ = try rows(db,"DELETE FROM nodes WHERE path=? OR substr(path,1,length(?))=?",[old,old+"/",old+"/"])
+        }
+    }
+
+    func saveSnapshot(_ versions: [String:String], in scope: NSFileProviderItemIdentifier) throws -> NSFileProviderSyncAnchor {
+        Self.snapshotLock.lock()
+        defer { Self.snapshotLock.unlock() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = try encoder.encode(versions)
+        let name = SHA256.hash(data: data).map { String(format: "%02x",$0) }.joined()
+        let dir = snapshotDirectory(scope)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
+        let dest = dir.appendingPathComponent(name)
+        let current = dir.appendingPathComponent("latest")
+        let digest = Data(name.utf8)
+        if FileManager.default.fileExists(atPath: dest.path), (try? Data(contentsOf: current)) == digest {
+            return NSFileProviderSyncAnchor(digest)
+        }
+        if !FileManager.default.fileExists(atPath:dest.path) {
+            let stored = data.count > 64 * 1024 ? Data("KCS1".utf8) + (try (data as NSData).compressed(using: .lzfse) as Data) : data
+            try stored.write(to: dest, options: .atomic)
+        }
+        try digest.write(to:current,options:.atomic)
+        let held = Set(recentlyIssued(in: dir))
+        let old = try FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.contentModificationDateKey])
+            .filter { $0.lastPathComponent.utf8.count == 64 && !held.contains($0.lastPathComponent) && $0 != dest }
+            .sorted { ((try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast) >
+                      ((try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+        for stale in old.dropFirst(6) { try? FileManager.default.removeItem(at:stale) }
+        return NSFileProviderSyncAnchor(Data(name.utf8))
+    }
+    private func snapshotDirectory(_ scope: NSFileProviderItemIdentifier) -> URL {
+        let key = SHA256.hash(data:Data(scope.rawValue.utf8)).map{String(format:"%02x",$0)}.joined()
+        return directory.appendingPathComponent("Snapshots/" + key, isDirectory:true)
+    }
+    private func recentlyIssued(in dir: URL) -> [String] {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("issued")),
+              let values = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return values
+    }
+    /// Keep the anchors actually handed to or presented by the OS. Frequent ordinary listings
+    /// can produce many snapshots while a sleeping indexer still needs its previous baseline.
+    func protect(_ anchor: NSFileProviderSyncAnchor, in scope: NSFileProviderItemIdentifier) {
+        let value = String(decoding: anchor.rawValue, as: UTF8.self)
+        guard value.utf8.count == 64, value.allSatisfy(\.isHexDigit) else { return }
+        Self.snapshotLock.lock()
+        defer { Self.snapshotLock.unlock() }
+        let dir = snapshotDirectory(scope)
+        guard FileManager.default.fileExists(atPath: dir.appendingPathComponent(value).path) else { return }
+        let prior = recentlyIssued(in: dir)
+        guard prior.first != value else { return }
+        let held = [value] + prior.filter { $0 != value }.prefix(7)
+        try? JSONEncoder().encode(held).write(to: dir.appendingPathComponent("issued"), options: .atomic)
+    }
+    func latest(_ scope: NSFileProviderItemIdentifier) -> NSFileProviderSyncAnchor {
+        let result = NSFileProviderSyncAnchor((try? Data(contentsOf:snapshotDirectory(scope).appendingPathComponent("latest"))) ?? Data())
+        protect(result, in: scope)
+        return result
+    }
+    func snapshot(_ anchor: NSFileProviderSyncAnchor, in scope: NSFileProviderItemIdentifier) throws -> [String:String] {
+        if anchor.rawValue.isEmpty { return [:] }
+        let name = String(decoding:anchor.rawValue,as:UTF8.self)
+        guard name.count == 64, name.allSatisfy(\.isHexDigit),
+              let stored = try? Data(contentsOf:snapshotDirectory(scope).appendingPathComponent(name)) else { throw NSFileProviderError(.syncAnchorExpired) }
+        let data: Data
+        if stored.starts(with: Data("KCS1".utf8)) {
+            guard let plain = try? (Data(stored.dropFirst(4)) as NSData).decompressed(using: .lzfse) else {
+                throw NSFileProviderError(.syncAnchorExpired)
+            }
+            data = plain as Data
+        } else { data = stored }
+        guard let result = try? JSONDecoder().decode([String:String].self, from: data) else { throw NSFileProviderError(.syncAnchorExpired) }
+        protect(anchor, in: scope)
+        return result
+    }
+}

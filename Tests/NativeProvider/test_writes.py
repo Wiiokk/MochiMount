@@ -1,0 +1,72 @@
+"""Run the native File Provider DAV write checks against macOS's loopback Apache mod_dav."""
+from pathlib import Path
+import json
+import select
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+repo = Path(__file__).resolve().parents[2]
+sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "LocalCacheDownload"]
+with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
+    root = Path(folder).resolve()
+    check = root / "checks"
+    subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
+                    *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in sources),
+                    str(repo / "NativeProvider/ProviderDAVWrites.swift"), str(repo / "NativeProvider/ProviderRecovery.swift"),
+                    str(repo / "Tests/NativeProvider/DAVWriteChecks.swift"), "-o", str(check)], check=True)
+    item_sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "NativeRetentionStore"]
+    provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages"]
+    for name in ["ItemChecks", "EnumerationChecks"]:
+        executable = root / name
+        subprocess.run(["swiftc", "-parse-as-library",
+                        *(str(repo / "Sources/KCloudPlus" / (value + ".swift")) for value in item_sources),
+                        *(str(repo / "NativeProvider" / (value + ".swift")) for value in provider_sources),
+                        str(repo / "Tests/NativeProvider" / (name + ".swift")), "-o", str(executable)], check=True)
+        subprocess.run([executable], check=True)
+    metadata = root / "metadata"
+    subprocess.run(["swiftc", "-parse-as-library", str(repo / "NativeProvider/ProviderLocalMetadata.swift"),
+                    str(repo / "Tests/NativeProvider/MetadataChecks.swift"), "-o", str(metadata)], check=True)
+    key = str(uuid.uuid4())
+    observer = subprocess.Popen([metadata, "watch", key], stdout=subprocess.PIPE, text=True)
+    try:
+        assert select.select([observer.stdout], [], [], 10)[0] and observer.stdout.readline().strip() == "ready"
+        subprocess.run([metadata, "write", key], check=True, timeout=10)
+        result, _ = observer.communicate(timeout=12)
+        if observer.returncode:
+            raise subprocess.CalledProcessError(observer.returncode, observer.args)
+        print(result.strip())
+    finally:
+        if observer.poll() is None:
+            observer.kill()
+            observer.wait()
+    subprocess.run([metadata, "read", key], check=True)
+    (root / "webdav").mkdir()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    modules = ["mpm_prefork", "unixd", "authn_core", "authn_file", "authz_core",
+               "authz_user", "auth_basic", "dav", "dav_fs"]
+    conf = root / "httpd.conf"
+    conf.write_text("".join(f"LoadModule {m}_module /usr/libexec/apache2/mod_{m}.so\n" for m in modules) +
+                    f'ServerRoot "{root}"\nServerName localhost\nKeepAlive Off\nListen 127.0.0.1:{port}\n'
+                    f'PidFile "{root}/pid"\nErrorLog "{root}/error"\nDocumentRoot "{root}"\n'
+                    f'DavLockDB "{root}/DavLock"\n<Directory "{root}/webdav">\nDav On\n'
+                    f'AuthType Basic\nAuthName fixture\nAuthUserFile "{root}/users"\nRequire valid-user\n</Directory>\n')
+    subprocess.run(["htpasswd", "-ci", str(root / "users"), "fixture"], input=b"test-only\n",
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    httpd = subprocess.Popen(["/usr/sbin/httpd", "-X", "-f", str(conf)], stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        subprocess.run([check], input=json.dumps({"endpoint": f"http://127.0.0.1:{port}/webdav",
+                         "username": "fixture", "password": "test-only"}).encode(), check=True, timeout=120)
+    finally:
+        httpd.terminate()
+        httpd.wait(timeout=5)

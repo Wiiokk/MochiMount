@@ -1,0 +1,591 @@
+import AppKit
+import Combine
+import Foundation
+import Network
+import ServiceManagement
+
+@MainActor
+final class CloudModel: ObservableObject {
+    @Published var endpoint = ConnectionProfile.defaultEndpoint
+    @Published var username = ""
+    @Published var password = ""
+    @Published private(set) var nativeFinderRegistered = false
+    @Published private(set) var nativeFinderEnabled = false
+    @Published private(set) var nativeFinderBusy = false
+    @Published private(set) var nativeFinderSummary = "启用后，可在访达的「位置」中打开 123云盘。"
+    private var nativeRoot: URL?
+    private var nativeConfiguredAccount: String?
+    private var activationWatch: Task<Void, Never>?
+    @Published var volumeName = MountPreferences().volumeName
+    @Published var mountDirectory = MountPreferences.defaultDirectory
+    @Published var readOnly = false
+    @Published private(set) var loginItemEnabled = false
+    @Published private(set) var loginItemSummary = ""
+    @Published var mountOnLaunch = false
+    @Published var reconnectAfterInterruption = true
+    @Published var finderCacheHours = MountPreferences.defaultFinderCacheHours
+    @Published var healthIntervalSeconds = MountPreferences.defaultHealthIntervalSeconds
+    @Published private(set) var connectionHealth: ConnectionHealth = .idle
+    @Published private(set) var healthMessage = "启用访达位置后将定期检查授权目录。"
+    @Published private(set) var nextRecoveryAt: Date?
+    var canCancelRecovery: Bool { !isMounted && intent == .recovering && !isBusy }
+    var savedConnectionID: String? { configuration.profile?.credentialID }
+    @Published var pendingPage: String?
+    @Published private(set) var mountedPath: String?
+    @Published private(set) var actualReadOnly: Bool?
+    @Published private(set) var isBusy = false
+    @Published private(set) var statusMessage = ""
+    @Published private(set) var lastCheck: Date?
+    @Published private(set) var events: [CloudEvent] = []
+    @Published private var configuration = AppConfiguration()
+
+    var isConfigured: Bool { configuration.profile != nil }
+    var isMounted: Bool { mountedPath != nil }
+    var savedEndpoint: String { configuration.profile?.endpoint.absoluteString ?? "" }
+    var savedVolumeName: String { "123云盘" }
+    var savedReadOnly: Bool { configuration.mount.readOnly }
+    var savedFinderCacheHours: Int { configuration.mount.finderCacheHours }
+    var savedMountDirectory: String { configuration.mount.directory }
+
+    private let file: URL
+    private var observers = Set<AnyCancellable>()
+    private var started = false
+    private let monitor = NWPathMonitor()
+    private var networkAvailable: Bool?
+    private var lastRoute: [String] = []
+    private var sleeping = false
+    private var startupChecked = false
+    private var credentials: DAVAccessCredentials?
+    private var watch: Task<Void, Never>?
+    private var scheduledCheck: ConnectionRecoveryPolicy.CheckSchedule?
+    private var policy = ConnectionRecoveryPolicy()
+
+    private var intent: MountIntent? {
+        guard let record = configuration.intentRecord,
+              record.credentialID == savedConnectionID,
+              record.mountPath == configuration.mount.target.path,
+              record.readOnly == configuration.mount.readOnly else { return nil }
+        return record.intent
+    }
+
+    private var canReachNetwork: Bool {
+        if let host = configuration.profile?.endpoint.host?.lowercased(),
+           ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) { return true }
+        return networkAvailable == true
+    }
+
+    deinit { monitor.cancel(); watch?.cancel(); activationWatch?.cancel() }
+
+    init(file: URL? = nil) {
+        self.file = file ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("KCloud+/configuration.json")
+        do {
+            let data = try Data(contentsOf: self.file)
+            configuration = try JSONDecoder().decode(AppConfiguration.self, from: data)
+            configuration.mount = try configuration.mount.validated()
+            if let profile = configuration.profile {
+                _ = try ConnectionProfile.validatedEndpoint(profile.endpoint.absoluteString)
+                endpoint = profile.endpoint.absoluteString
+                username = profile.username
+            }
+            applyMountFields()
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            // The first launch starts with the provider's published DAV endpoint.
+        } catch {
+            configuration = AppConfiguration()
+            record("无法载入本地配置", "请重新设置连接后再试。", .error)
+        }
+    }
+
+    func refreshLoginItem() {
+        let state = SMAppService.mainApp.status
+        loginItemEnabled = state == .enabled || state == .requiresApproval
+        switch state {
+        case .enabled: loginItemSummary = "已加入 macOS 登录项"
+        case .requiresApproval: loginItemSummary = "需要在系统设置中允许 MochiMount 登录时打开"
+        case .notRegistered: loginItemSummary = "登录 Mac 时保持关闭"
+        case .notFound: loginItemSummary = "请从固定位置打开完整的 MochiMount.app 再设置"
+        @unknown default: loginItemSummary = "请在系统设置中查看登录项状态"
+        }
+    }
+
+    func setLoginItemEnabled(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled && service.status != .enabled && service.status != .requiresApproval { try service.register() }
+            if !enabled && service.status != .notRegistered { try service.unregister() }
+            refreshLoginItem()
+        } catch {
+            refreshLoginItem()
+            loginItemSummary = "系统未能更新登录项。\(error.localizedDescription)"
+            record("登录项设置失败", loginItemSummary, .error)
+        }
+    }
+
+    func refreshNativeFinder() { inspectNativeFinder(configure: true) }
+
+    func inspectNativeFinder(configure: Bool = false) {
+        guard !nativeFinderBusy, let account = savedConnectionID else { return }
+        nativeFinderBusy = true
+        Task {
+            defer { nativeFinderBusy = false }
+            do { try await syncNativeState(account: account, configure: configure) }
+            catch { if savedConnectionID == account { nativeFinderSummary = "原生位置需要处理。\(error.localizedDescription)" } }
+        }
+    }
+
+    private func syncNativeState(account: String, configure: Bool) async throws {
+        let state = try await NativeProviderHost.state(account: account)
+        guard savedConnectionID == account else { return }
+        nativeRoot = state.root
+        mountedPath = state.root?.path
+        actualReadOnly = state.root == nil ? nil : savedReadOnly
+        nativeFinderRegistered = state.root != nil
+        nativeFinderEnabled = state.enabled
+        guard nativeFinderRegistered else {
+            nativeConfiguredAccount = nil
+            nativeFinderSummary = "启用后，可在访达的「位置」中打开 123云盘。"
+            return
+        }
+        guard state.enabled else {
+            nativeConfiguredAccount = nil
+            nativeFinderSummary = "请在访达中打开 123云盘，点按「启用」。系统允许后将自动连接。"
+            watchActivation(account: account)
+            return
+        }
+        if !configure, nativeConfiguredAccount == nil, (try? await NativeProviderHost.configured(account: account)) == true {
+            nativeConfiguredAccount = account
+        }
+        if configure || nativeConfiguredAccount != account {
+            let c = try accessCredentials()
+            try await NativeProviderHost.configure(account: account, username: c.username, password: c.password, readOnly: savedReadOnly)
+            guard savedConnectionID == account else { return }
+            nativeConfiguredAccount = account
+        }
+        nativeFinderSummary = savedReadOnly ? "已启用 · 只读" : "已启用 · 可读写和按需下载"
+    }
+
+    private func watchActivation(account: String) {
+        guard activationWatch == nil else { return }
+        activationWatch = Task { [weak self] in
+            defer { self?.activationWatch = nil }
+            var interval = 2
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard let self, !Task.isCancelled, self.savedConnectionID == account,
+                      self.nativeFinderRegistered, !self.nativeFinderEnabled else { return }
+                if self.isBusy || self.nativeFinderBusy { continue }
+                self.inspectNativeFinder()
+                interval = min(15, interval + 2)
+            }
+        }
+    }
+
+    private func attachNative(interactive: Bool) async throws {
+        let profile = try requireProfile()
+        let previousPoint = configuration.mount.target
+        if MountService.hasLegacyWebDAVVolume(at: previousPoint) {
+            throw CloudFailure("旧版 WebDAV 卷仍在使用这个位置。请等待传输结束，在访达推出旧卷并退出旧版，再启用 123云盘。")
+        }
+        let root = try await NativeProviderHost.enable(account: profile.credentialID, endpoint: profile.endpoint)
+        guard savedConnectionID == profile.credentialID else { return }
+        saveIntent(.attached)
+        nativeRoot = root
+        nativeFinderRegistered = true
+        mountedPath = root.path
+        try await syncNativeState(account: profile.credentialID, configure: false)
+        if !nativeFinderEnabled && interactive { openNativeFinder() }
+        healthMessage = nativeFinderSummary
+        record("已添加访达位置", nativeFinderSummary, .success)
+    }
+
+    func openNativeFinder() {
+        guard nativeRoot != nil, let account = savedConnectionID else { return }
+        Task {
+            do { try await NativeProviderHost.open(account: account) }
+            catch { if savedConnectionID == account { nativeFinderSummary = error.localizedDescription } }
+        }
+    }
+
+    func openLoginItemSettings() { SMAppService.openSystemSettingsLoginItems() }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        refreshLoginItem()
+        let center = NSWorkspace.shared.notificationCenter
+        center.publisher(for: NSWorkspace.willSleepNotification).receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.sleeping = true
+            self.stopWatch()
+            if self.isMounted && self.configuration.mount.reconnectAfterInterruption && self.intent == .attached {
+                self.saveIntent(.recovering)
+            }
+        }.store(in: &observers)
+        center.publisher(for: NSWorkspace.didWakeNotification).receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.sleeping = false
+            self.refreshState()
+            self.resumeWatch(soon: true)
+        }.store(in: &observers)
+        Task {
+            if let key = savedConnectionID {
+                do {
+                    try await syncNativeState(account: key, configure: false)
+                    if ConnectionRecoveryPolicy.wantsMountOnLaunch(record: intent, mounted: isMounted,
+                        onLaunch: configuration.mount.mountOnLaunch, reconnect: configuration.mount.reconnectAfterInterruption) {
+                        try await attachNative(interactive: false)
+                    }
+                } catch { record("访达位置需要处理", error.localizedDescription, .warning) }
+            }
+            startupChecked = true
+            resumeWatch(soon: true)
+        }
+        monitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            let route = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name).sorted()
+            Task { @MainActor [weak self] in self?.updateNetwork(available, route: route) }
+        }
+        monitor.start(queue: DispatchQueue(label: "KCloudPlus.network-path"))
+        resumeWatch(soon: true)
+    }
+
+    func refreshState() {
+        guard started, startupChecked, !isBusy else { return }
+        inspectNativeFinder()
+    }
+
+    func accessCredentials() throws -> DAVAccessCredentials {
+        let profile = try requireProfile()
+        if let credentials, credentials.connectionID == profile.credentialID { return credentials }
+        let secret = try CredentialStore.read(profile.credentialID)
+        let result = DAVAccessCredentials(endpoint: profile.endpoint, username: profile.username,
+                                          password: secret, connectionID: profile.credentialID)
+        credentials = result
+        return result
+    }
+
+    func cancelRecovery() {
+        guard canCancelRecovery else { return }
+        stopWatch()
+        saveIntent(.paused)
+        policy.reset()
+        connectionHealth = .idle
+        healthMessage = "已暂停恢复。重新启用访达位置可恢复连接。"
+        record("已取消自动重连", "", .info)
+    }
+
+    private func saveIntent(_ desired: MountIntent) {
+        guard let id = savedConnectionID else { return }
+        let record = MountIntentRecord(credentialID: id, mountPath: configuration.mount.target.path,
+                                       readOnly: configuration.mount.readOnly, intent: desired)
+        guard configuration.intentRecord != record else { return }
+        var next = configuration
+        next.intentRecord = record
+        do { try commit(next) }
+        catch {
+            // Preserve the user's decision in this process even if the disk is full.
+            configuration = next
+            self.record("无法保存访达位置设置", "本次操作已生效，重启后可能需要重新选择。", .warning)
+        }
+    }
+
+    private func updateNetwork(_ available: Bool, route: [String]) {
+        let initial = networkAvailable == nil
+        let before = canReachNetwork
+        let routeChanged = lastRoute != route
+        networkAvailable = available
+        lastRoute = route
+        guard initial || before != canReachNetwork || (available && routeChanged) else { return }
+        if !canReachNetwork && (isMounted || intent == .recovering) {
+            stopWatch()
+            if isMounted && configuration.mount.reconnectAfterInterruption { saveIntent(.recovering) }
+            connectionHealth = .offline
+            healthMessage = "网络已断开。可继续使用已下载的文件，联网后将重新检查。"
+        } else {
+            resumeWatch(soon: true)
+        }
+    }
+
+    private func stopWatch() {
+        watch?.cancel()
+        watch = nil
+        scheduledCheck = nil
+        nextRecoveryAt = nil
+    }
+
+    private func resumeWatch(soon: Bool = false) {
+        guard started, startupChecked, isConfigured, !isBusy, !sleeping, canReachNetwork,
+              connectionHealth != .needsAttention, isMounted || intent == .recovering else { return }
+        let now = Date()
+        let schedule = ConnectionRecoveryPolicy.CheckSchedule(soon: soon, retryAt: nextRecoveryAt, mounted: isMounted)
+        stopWatch()
+        let delay = schedule.delay(from: now, healthIntervalSeconds: configuration.mount.healthIntervalSeconds)
+        scheduledCheck = schedule
+        if intent == .recovering {
+            connectionHealth = .recovering
+            nextRecoveryAt = now.addingTimeInterval(delay)
+        }
+        watch = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.scheduledCheck = nil
+            await self?.checkWatchedConnection()
+        }
+    }
+
+    private func checkWatchedConnection() async {
+        guard !Task.isCancelled, !isBusy, !sleeping, canReachNetwork,
+              isMounted || intent == .recovering else { return }
+        guard !nativeFinderBusy else { resumeWatch(soon: true); return }
+        connectionHealth = .checking
+        healthMessage = "正在检查云盘连接。"
+        nextRecoveryAt = nil
+        do {
+            let c = try accessCredentials()
+            let check = try await DAVProbe.check(endpoint: c.endpoint, username: c.username, password: c.password, timeout: 10)
+            try Task.checkCancellation()
+            guard c.connectionID == savedConnectionID else { return }
+            let recovering = intent == .recovering
+            if !isMounted && recovering { try await attachNative(interactive: false) }
+            else { try await syncNativeState(account: c.connectionID, configure: false) }
+            if nativeFinderEnabled { try await NativeProviderHost.refresh(account: c.connectionID) }
+            lastCheck = Date()
+            markHealthy(check)
+            resumeWatch()
+        } catch {
+            guard !Task.isCancelled else { return }
+            handleWatchFailure(error)
+        }
+    }
+
+    private func markHealthy(_ check: DAVProbeResult) {
+        policy.reset()
+        connectionHealth = .healthy
+        healthMessage = "授权目录可读 · \(check.latencyMS) ms"
+        nextRecoveryAt = nil
+        if isMounted { saveIntent(.attached) }
+    }
+
+    private func handleWatchFailure(_ error: Error) {
+        if ConnectionRecoveryPolicy.isTransient(error), isMounted || configuration.mount.reconnectAfterInterruption {
+            if configuration.mount.reconnectAfterInterruption { saveIntent(.recovering) }
+            connectionHealth = canReachNetwork ? .recovering : .offline
+            healthMessage = isMounted ? "服务暂时不可达。保留当前挂载，等待重试。" : "服务暂时不可达，稍后将再次尝试挂载。"
+            if canReachNetwork {
+                nextRecoveryAt = policy.retryDate(after: Date())
+                resumeWatch()
+            }
+        } else {
+            stopWatch()
+            connectionHealth = .needsAttention
+            healthMessage = error.localizedDescription
+            if !isMounted { saveIntent(.paused) }
+            record("连接需要处理", healthMessage, .warning)
+        }
+    }
+
+    func saveAndTest() {
+        guard !nativeFinderBusy else { return }
+        perform("正在验证连接…") {
+            let url = try ConnectionProfile.validatedEndpoint(self.endpoint)
+            let name = self.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw CloudFailure("请输入 WebDAV 授权页显示的账号。") }
+            let old = self.configuration.profile
+            let same = old?.matches(endpoint: url, username: name) == true
+            guard !self.isMounted || same else { throw CloudFailure("切换账号或服务器前，请先停用访达位置。") }
+            let supplied = self.password
+            let secret: String
+            if !supplied.isEmpty { secret = supplied }
+            else if same, let old { secret = try CredentialStore.read(old.credentialID) }
+            else { throw CloudFailure("请输入此账号的 WebDAV 应用密码。") }
+
+            self.lastCheck = Date()
+            let check = try await DAVProbe.check(endpoint: url, username: name, password: secret)
+            // A password rotation on the same account preserves its offline library and Finder identity.
+            let id = (same ? old?.credentialID : nil) ?? UUID().uuidString
+            if same {
+                if !supplied.isEmpty { try CredentialStore.write(secret, id: id) }
+            } else {
+                if let old { try await NativeProviderHost.disable(account: old.credentialID) }
+                try CredentialStore.write(secret, id: id)
+                var next = self.configuration
+                next.profile = ConnectionProfile(endpoint: url, username: name, credentialID: id)
+                next.intentRecord = nil
+                do { try self.commit(next) }
+                catch { try? CredentialStore.remove(id); throw error }
+                self.nativeRoot = nil
+                self.nativeFinderRegistered = false
+                self.nativeFinderEnabled = false
+            }
+            self.nativeConfiguredAccount = nil
+            self.credentials = DAVAccessCredentials(endpoint: url, username: name, password: secret, connectionID: id)
+            self.inspectNativeFinder(configure: !supplied.isEmpty)
+            self.markHealthy(check)
+            self.password = ""
+            self.endpoint = url.absoluteString
+            self.username = name
+            self.record("连接已保存", "授权目录可读 · \(check.latencyMS) ms", .success)
+            if let old, old.credentialID != id {
+                do { try CredentialStore.remove(old.credentialID) }
+                catch { self.record("旧凭证未能移除", "可在“钥匙串访问”中按账号查找并管理旧条目。", .warning) }
+            }
+        }
+    }
+
+    func testConnection() {
+        perform("正在测试已保存的连接…") {
+            let profile = try self.requireProfile()
+            let secret = try self.accessCredentials().password
+            self.lastCheck = Date()
+            self.refreshState()
+            let check: DAVProbeResult
+            do {
+                check = try await DAVProbe.check(endpoint: profile.endpoint, username: profile.username, password: secret, timeout: 12)
+                if self.nativeFinderEnabled { try await NativeProviderHost.refresh(account: profile.credentialID) }
+            } catch {
+                self.refreshState()
+                if self.isMounted { self.handleWatchFailure(error) }
+                throw error
+            }
+            self.markHealthy(check)
+            self.record("授权目录可读", "HTTP \(check.statusCode) · \(check.latencyMS) ms", .success)
+        }
+    }
+
+    func saveSettings() {
+        guard !isBusy else { return }
+        do {
+            var next = configuration
+            let settings = try MountPreferences(volumeName: volumeName, directory: mountDirectory,
+                readOnly: readOnly, mountOnLaunch: mountOnLaunch, reconnectAfterInterruption: reconnectAfterInterruption,
+                finderCacheHours: finderCacheHours, healthIntervalSeconds: healthIntervalSeconds).validated()
+            let reschedule = scheduledCheck == .regular && settings.healthIntervalSeconds != configuration.mount.healthIntervalSeconds
+            if isMounted && (settings.target != configuration.mount.target || settings.readOnly != configuration.mount.readOnly) {
+                throw CloudFailure("请先停用访达位置，再更改访问模式。")
+            }
+            if !configuration.mount.mountOnLaunch && settings.mountOnLaunch { next.intentRecord = nil }
+            next.mount = settings
+            try commit(next)
+            applyMountFields()
+            if !settings.reconnectAfterInterruption && !isMounted && intent == .recovering { cancelRecovery() }
+            if !isMounted && intent != .recovering { stopWatch() }
+            else if reschedule { resumeWatch() }
+            record("高级设置已保存", "", .success)
+        } catch { record("未能保存设置", error.localizedDescription, .error) }
+    }
+
+    func mount() {
+        guard !nativeFinderBusy else { return }
+        perform("正在启用访达位置…") {
+            self.policy.reset()
+            try await self.attachNative(interactive: true)
+        }
+    }
+
+    func unmount() {
+        guard !nativeFinderBusy else { return }
+        perform("正在停用访达位置…") {
+            let profile = try self.requireProfile()
+            try await NativeProviderHost.disable(account: profile.credentialID)
+            self.saveIntent(.paused)
+            self.policy.reset()
+            try await self.syncNativeState(account: profile.credentialID, configure: false)
+            self.connectionHealth = .idle
+            self.healthMessage = "访达位置已停用。"
+            self.record("已停用访达位置", "", .info)
+        }
+    }
+
+    func openVolume() { openNativeFinder() }
+
+    func forgetConnection() {
+        guard !isBusy, !nativeFinderBusy, let profile = configuration.profile else { return }
+        guard !isMounted else {
+            record("访达位置仍在使用", "请先停用访达位置，再移除连接。", .warning)
+            return
+        }
+        perform("正在移除连接…") { [self] in
+            try await NativeProviderHost.disable(account: profile.credentialID)
+            let previous = configuration
+            var next = previous
+            next.profile = nil
+            next.intentRecord = nil
+            try commit(next)
+            do {
+                try CredentialStore.remove(profile.credentialID)
+            } catch let removalError {
+                // Keep the existing credential addressable if Keychain denies removal.
+                do { try commit(previous) }
+                catch {
+                    password = ""
+                    username = ""
+                    endpoint = ConnectionProfile.defaultEndpoint
+                    throw CloudFailure("本地连接已移除，钥匙串凭证仍在。请在“钥匙串访问”中按账号查找并移除原条目。")
+                }
+                throw removalError
+            }
+            MountService.forgetTracking(for: profile.endpoint, at: previous.mount.target)
+            stopWatch()
+            nativeRoot = nil
+            nativeConfiguredAccount = nil
+            nativeFinderRegistered = false
+            nativeFinderEnabled = false
+            nativeFinderSummary = "启用后，可在访达的「位置」中打开 123云盘。"
+            credentials = nil
+            connectionHealth = .idle
+            healthMessage = "启用访达位置后将定期检查授权目录。"
+            endpoint = ConnectionProfile.defaultEndpoint
+            username = ""
+            password = ""
+            lastCheck = nil
+            events.removeAll()
+            record("已移除本地连接和凭证", "", .info)
+        }
+    }
+
+    private func applyMountFields() {
+        let settings = configuration.mount
+        volumeName = settings.volumeName
+        mountDirectory = settings.directory
+        readOnly = settings.readOnly
+        mountOnLaunch = settings.mountOnLaunch
+        reconnectAfterInterruption = settings.reconnectAfterInterruption
+        finderCacheHours = settings.finderCacheHours
+        healthIntervalSeconds = settings.healthIntervalSeconds
+    }
+
+    private func requireProfile() throws -> ConnectionProfile {
+        guard let profile = configuration.profile else { throw CloudFailure("请先到连接设置中添加 123 云盘账号。") }
+        return profile
+    }
+
+    private func commit(_ next: AppConfiguration) throws {
+        let data = try JSONEncoder().encode(next)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try data.write(to: file, options: [.atomic])
+        configuration = next
+    }
+
+    private func perform(_ message: String, _ work: @escaping @MainActor () async throws -> Void) {
+        guard !isBusy else { return }
+        watch?.cancel()
+        isBusy = true
+        statusMessage = message
+        Task {
+            defer { isBusy = false; resumeWatch() }
+            do { try await work() }
+            catch {
+                refreshState()
+                record("操作未完成", error.localizedDescription, .error)
+            }
+        }
+    }
+
+    private func record(_ title: String, _ detail: String, _ level: CloudEvent.Level) {
+        statusMessage = detail.isEmpty ? title : "\(title) · \(detail)"
+        events.insert(CloudEvent(title, detail: detail, level: level), at: 0)
+        if events.count > 80 { events.removeLast(events.count - 80) }
+    }
+}

@@ -1,0 +1,79 @@
+import Foundation
+
+enum ConnectionHealth: Equatable {
+    case idle, checking, healthy, offline, recovering, needsAttention
+
+    var title: String {
+        switch self {
+        case .idle: return "待连接"
+        case .checking: return "正在检查"
+        case .healthy: return "连接正常"
+        case .offline: return "网络离线"
+        case .recovering: return "等待恢复"
+        case .needsAttention: return "需要处理"
+        }
+    }
+}
+
+enum MountIntent: String, Codable {
+    case attached, recovering, paused
+}
+
+struct MountIntentRecord: Codable, Equatable {
+    let credentialID: String
+    let mountPath: String
+    let readOnly: Bool
+    let intent: MountIntent
+}
+
+struct ConnectionRecoveryPolicy {
+    enum CheckSchedule: Equatable {
+        case settle
+        case regular
+        case retry(Date)
+
+        init(soon: Bool, retryAt: Date?, mounted: Bool) {
+            if soon { self = .settle }
+            else if let retryAt { self = .retry(retryAt) }
+            else { self = mounted ? .regular : .settle }
+        }
+
+        func delay(from now: Date, healthIntervalSeconds: Int) -> TimeInterval {
+            switch self {
+            case .settle: return 3
+            case .regular: return TimeInterval(healthIntervalSeconds)
+            case .retry(let date): return max(0, date.timeIntervalSince(now))
+            }
+        }
+    }
+    private(set) var failures = 0
+
+    mutating func retryDate(after now: Date) -> Date {
+        let delays: [TimeInterval] = [15, 30, 60, 120, 240, 480, 900]
+        let delay = delays[min(failures, delays.count - 1)]
+        failures = min(failures + 1, delays.count)
+        return now.addingTimeInterval(delay)
+    }
+
+    mutating func reset() { failures = 0 }
+
+    static func wantsMountOnLaunch(record: MountIntent?, mounted: Bool, onLaunch: Bool, reconnect: Bool) -> Bool {
+        guard !mounted, record != .paused else { return false }
+        return onLaunch || (record == .recovering && reconnect)
+    }
+
+    static func afterDisappearance(previous: MountIntent?, ejectAnnounced: Bool, reconnect: Bool) -> MountIntent {
+        previous == .recovering && !ejectAnnounced && reconnect ? .recovering : .paused
+    }
+
+    static func isTransient(_ error: Error) -> Bool {
+        switch error as? DAVProbeError {
+        case .http(408), .http(425), .http(429), .http(500...599): return true
+        case .network(let code):
+            return [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                    NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet,
+                    NSURLErrorResourceUnavailable, NSURLErrorDataNotAllowed].contains(code)
+        default: return MountService.isTransient(error)
+        }
+    }
+}

@@ -1,0 +1,448 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+struct LocalCacheStatus: Identifiable, Sendable, Equatable {
+    let entry: DAVEntry
+    let url: URL
+    let isPinned: Bool
+    let byteCount: Int64
+    let lastAccess: Date
+    let validatedAt: Date
+    let expiresAt: Date?
+    var id: URL { entry.url }
+}
+
+actor LocalFileCache {
+    static let shared = LocalFileCache()
+    static let lifetime: TimeInterval = 24 * 60 * 60
+
+    private let root: URL
+    private let clock: @Sendable () -> Date
+    private let fm = FileManager.default
+
+    init(root: URL? = nil, clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.root = root ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("KCloud+/FileCache-v1", isDirectory: true)
+        self.clock = clock
+    }
+
+    private struct Identity: Codable, Equatable {
+        let inode: UInt64
+        let size: Int64
+        let modificationSeconds: Int
+        let modificationNanos: Int
+        let changeSeconds: Int
+        let changeNanos: Int
+
+        init(_ stat: stat) {
+            inode = UInt64(stat.st_ino)
+            size = stat.st_size
+            modificationSeconds = stat.st_mtimespec.tv_sec
+            modificationNanos = stat.st_mtimespec.tv_nsec
+            changeSeconds = stat.st_ctimespec.tv_sec
+            changeNanos = stat.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct Record: Codable {
+        var entry: DAVEntry
+        let generation: UUID
+        let localName: String
+        let digest: String
+        let file: Identity
+        var pinned: Bool
+        var accessed: Date
+        var validated: Date
+    }
+
+    func obtain(_ entry: DAVEntry, credentials: DAVAccessCredentials, pin: Bool = false,
+                progress: @escaping @Sendable (Int64, Int64?) -> Void = { _, _ in }) async throws -> URL {
+        let directory = try location(entry.url, credentials)
+        guard !entry.isDirectory else { throw FileCacheError.notFile }
+        try createStorage(directory)
+        let lock = try await lockDirectory(directory)
+        defer { release(lock) }
+        cleanInterruptedDownloads(directory)
+        var previous = try active(directory)
+        let metadata: DAVEntry?
+        do { metadata = try await DAVFiles.metadata(at: entry.url, credentials: credentials) }
+        catch {
+            if offline(error), var copy = previous {
+                copy.accessed = clock()
+                copy.pinned = pin || copy.pinned
+                try save(copy, directory)
+                return path(copy, directory)
+            }
+            throw error
+        }
+        guard let current = metadata else { throw DAVProbeError.http(404) }
+        guard !current.isDirectory else { throw FileCacheError.notFile }
+        if var existing = previous {
+            let local = path(existing, directory)
+            guard try await unchanged(existing, at: local) else { throw FileCacheError.locallyEdited }
+            if sameVersion(existing.entry, current) {
+                existing.accessed = clock()
+                existing.validated = clock()
+                existing.pinned = existing.pinned || pin
+                existing.entry = current
+                try save(existing, directory)
+                progress(existing.file.size, existing.file.size)
+                return local
+            }
+            previous = existing
+        }
+
+        let generation = UUID()
+        let temporary = directory.appendingPathComponent("incoming-" + generation.uuidString)
+        defer { _ = Darwin.unlink(temporary.path) }
+        try await LocalCacheDownload.fetch(current, credentials: credentials, to: temporary, progress: progress)
+        guard chmod(temporary.path, 0o400) == 0 else { throw FileCacheError.unavailable }
+        let digest = try await hashFile(temporary)
+        guard let confirmed = try await DAVFiles.metadata(at: entry.url, credentials: credentials),
+              !confirmed.isDirectory, consistent(current, confirmed) else { throw FileCacheError.remoteChanged }
+        try Task.checkCancellation()
+
+        // Editors can replace a file while the network operation is in flight. Keep it if its content changed.
+        if let previous, let priorStat = fileStat(path(previous, directory)), Identity(priorStat) != previous.file {
+            guard try await unchanged(previous, at: path(previous, directory)) else { throw FileCacheError.locallyEdited }
+        }
+        return try await publish(temporary, entry: confirmed, digest: digest, previous: previous, directory: directory,
+                                 pinned: pin || (previous?.pinned ?? false), accessed: clock(), validated: clock())
+    }
+
+    /// Imports a completed Finder GET with no network calls. The relay retains ownership of its input.
+    @discardableResult
+    func adoptDownload(_ entry: DAVEntry, credentials: DAVAccessCredentials, file: URL, receivedAt: Date,
+                       expectedSHA256: String? = nil) async throws -> Bool {
+        let directory = try location(entry.url, credentials)
+        guard !entry.isDirectory, file.isFileURL, let before = fileStat(file),
+              let size = entry.size, size == before.st_size else { throw FileCacheError.wrongLength }
+        try createStorage(directory)
+        let lock = try await lockDirectory(directory)
+        defer { release(lock) }
+        cleanInterruptedDownloads(directory)
+        let previous = try active(directory)
+        if var prior = previous {
+            let file = path(prior, directory)
+            guard try await unchanged(prior, at: file) else { return false }
+            if sameVersion(prior.entry, entry) {
+                prior.accessed = max(prior.accessed, min(receivedAt, clock()))
+                prior.validated = max(prior.validated, min(receivedAt, clock()))
+                try save(prior, directory)
+                return false
+            }
+            guard !prior.pinned, receivedAt > prior.validated else { return false }
+            if let a = prior.entry.modifiedAt, let b = entry.modifiedAt, b <= a { return false }
+            if prior.entry.etag == nil && prior.entry.modifiedAt == nil && entry.etag == nil && entry.modifiedAt == nil { return false }
+        }
+        let staging = directory.appendingPathComponent("incoming-" + UUID().uuidString)
+        defer { _ = Darwin.unlink(staging.path) }
+        let digest = try await hashFile(file, copyingTo: staging)
+        guard let after = fileStat(file), Identity(after) == Identity(before),
+              expectedSHA256.map({ $0.lowercased() == digest }) ?? true else { throw FileCacheError.wrongLength }
+        guard chmod(staging.path, 0o400) == 0 else { throw FileCacheError.unavailable }
+        if let prior = previous, !(try await unchanged(prior, at: path(prior, directory))) { return false }
+        try Task.checkCancellation()
+        let timestamp = min(receivedAt, clock())
+        _ = try await publish(staging, entry: entry, digest: digest, previous: previous, directory: directory,
+                              pinned: false, accessed: timestamp, validated: timestamp)
+        return true
+    }
+
+    private func publish(_ staging: URL, entry: DAVEntry, digest: String, previous: Record?, directory: URL,
+                         pinned: Bool, accessed: Date, validated: Date) async throws -> URL {
+        let generation = UUID()
+        let name = localName(entry.name)
+        let version = directory.appendingPathComponent("version-" + generation.uuidString, isDirectory: true)
+        try fm.createDirectory(at: version, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let published = version.appendingPathComponent(name)
+        var committed = false
+        defer {
+            if !committed {
+                _ = Darwin.unlink(published.path)
+                _ = Darwin.rmdir(version.path)
+            }
+        }
+        try fm.moveItem(at: staging, to: published)
+        guard let stat = fileStat(published), entry.size.map({ $0 == stat.st_size }) ?? true else { throw FileCacheError.wrongLength }
+        let record = Record(entry: entry, generation: generation, localName: name, digest: digest, file: Identity(stat),
+                            pinned: pinned, accessed: accessed, validated: validated)
+        try save(record, directory)
+        committed = true
+        if let previous {
+            // The new copy is published. Only discard the previous generation's verified payload.
+            try? await discardVerified(previous, directory: directory)
+        }
+        return published
+    }
+
+
+    func openCached(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws -> URL {
+        let directory = try location(entry.url, credentials)
+        guard existingDirectory(directory) else { throw FileCacheError.missing }
+        let lock = try await lockDirectory(directory)
+        defer { release(lock) }
+        guard var record = try active(directory) else { throw FileCacheError.missing }
+        record.accessed = clock()
+        try save(record, directory)
+        return path(record, directory)
+    }
+
+    func setPinned(_ pinned: Bool, entry: DAVEntry, credentials: DAVAccessCredentials) async throws {
+        let directory = try location(entry.url, credentials)
+        if existingDirectory(directory) {
+            let lock = try await lockDirectory(directory)
+            do {
+                if var record = try active(directory) {
+                    record.pinned = pinned
+                    record.accessed = clock()
+                    try save(record, directory)
+                    release(lock)
+                    return
+                }
+                release(lock)
+            } catch { release(lock); throw error }
+        }
+        guard pinned else { return }
+        _ = try await obtain(entry, credentials: credentials, pin: true)
+    }
+
+    func evict(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws {
+        let directory = try location(entry.url, credentials)
+        guard existingDirectory(directory) else { return }
+        let lock = try await lockDirectory(directory)
+        defer { release(lock) }
+        guard let record = try active(directory) else { return }
+        try await discardVerified(record, directory: directory)
+        try fm.removeItem(at: manifest(directory))
+    }
+
+    func status(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws -> LocalCacheStatus? {
+        let directory = try location(entry.url, credentials)
+        return try currentStatus(directory)
+    }
+
+    func stored(credentials: DAVAccessCredentials) async throws -> [LocalCacheStatus] {
+        let bucket = accountDirectory(credentials)
+        return try directories(bucket).compactMap { child in
+            guard let status = try currentStatus(child), (try? location(status.entry.url, credentials).standardizedFileURL.path) == child.standardizedFileURL.path else { return nil }
+            return status
+        }.sorted { $0.lastAccess > $1.lastAccess }
+    }
+
+    func entry(forRemoteURL url: URL, credentials: DAVAccessCredentials) async throws -> DAVEntry? {
+        try currentStatus(location(url, credentials))?.entry
+    }
+
+    func entry(forLocalFile url: URL, credentials: DAVAccessCredentials) async throws -> DAVEntry? {
+        guard url.isFileURL else { return nil }
+        let normalized = url.standardizedFileURL
+        let directory = normalized.deletingLastPathComponent().deletingLastPathComponent()
+        guard directory.deletingLastPathComponent().standardizedFileURL.path == accountDirectory(credentials).standardizedFileURL.path,
+              let item = try currentStatus(directory), item.url.standardizedFileURL.path == normalized.path,
+              try location(item.entry.url, credentials).path == directory.path else { return nil }
+        return item.entry
+    }
+
+    /// Cleanup never enumerates cloud directories or writes to the cloud. Busy downloads remain untouched.
+    func prune() async throws {
+        for bucket in try directories(root) {
+            for directory in try directories(bucket) {
+                try Task.checkCancellation()
+                guard let lock = try tryLock(directory) else { continue }
+                do {
+                    defer { release(lock) }
+                    cleanInterruptedDownloads(directory)
+                    guard let record = try active(directory), !record.pinned,
+                          let info = try currentStatus(directory), let expiry = info.expiresAt, expiry <= clock() else { continue }
+                    try await discardVerified(record, directory: directory)
+                    try fm.removeItem(at: manifest(directory))
+                } catch FileCacheError.locallyEdited { continue }
+                catch FileCacheError.unsafe { continue }
+            }
+        }
+    }
+
+    private func accountDirectory(_ c: DAVAccessCredentials) -> URL {
+        let key = [c.connectionID, c.endpoint.absoluteString, c.username].joined(separator: "\0")
+        return root.appendingPathComponent(digestText(key), isDirectory: true)
+    }
+
+    private func location(_ url: URL, _ c: DAVAccessCredentials) throws -> URL {
+        try DAVFiles.validateTarget(url, under: c.endpoint)
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { throw DAVFileError.invalidPath }
+        // Directory URLs and equivalent percent-escape spellings can vary across DAV responses.
+        let key = parts.percentEncodedPath.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }.joined(separator: "/")
+        return accountDirectory(c).appendingPathComponent(digestText(key), isDirectory: true)
+    }
+
+    private func digestText(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
+    private func manifest(_ directory: URL) -> URL { directory.appendingPathComponent("record.json") }
+    private func path(_ record: Record, _ directory: URL) -> URL {
+        directory.appendingPathComponent("version-" + record.generation.uuidString, isDirectory: true).appendingPathComponent(record.localName)
+    }
+
+    private func localName(_ name: String) -> String {
+        var value = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        value = value.components(separatedBy: .controlCharacters).joined(separator: "_")
+        if value.isEmpty || value.hasPrefix(".") { value = "_" + value }
+        if value.utf8.count > 235 {
+            let ext = (value as NSString).pathExtension
+            let suffix = !ext.isEmpty && ext.utf8.count <= 30 ? "." + ext : ""
+            var stem = ""
+            for character in value {
+                let addition = String(character)
+                if stem.utf8.count + addition.utf8.count > 235 - suffix.utf8.count { break }
+                stem += addition
+            }
+            value = (stem.isEmpty ? "file" : stem) + suffix
+        }
+        return value
+    }
+
+    private func active(_ directory: URL) throws -> Record? {
+        guard existingDirectory(directory) else { return nil }
+        let metadata = manifest(directory)
+        guard let stat = fileStat(metadata) else { return nil }
+        guard stat.st_size <= 131072 else { throw FileCacheError.unsafe }
+        let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: metadata))
+        guard record.localName == localName(record.localName),
+              existingDirectory(path(record, directory).deletingLastPathComponent()) else { throw FileCacheError.unsafe }
+        guard fileStat(path(record, directory)) != nil else { return nil }
+        return record
+    }
+
+    private func save(_ record: Record, _ directory: URL) throws {
+        try JSONEncoder().encode(record).write(to: manifest(directory), options: [.atomic])
+        _ = chmod(manifest(directory).path, 0o600)
+    }
+
+    private func currentStatus(_ directory: URL) throws -> LocalCacheStatus? {
+        guard let record = try active(directory) else { return nil }
+        let local = path(record, directory)
+        guard let info = fileStat(local) else { return nil }
+        let atime = Date(timeIntervalSince1970: Double(info.st_atimespec.tv_sec) + Double(info.st_atimespec.tv_nsec) / 1e9)
+        let accessed = max(record.accessed, atime)
+        return LocalCacheStatus(entry: record.entry, url: local, isPinned: record.pinned, byteCount: info.st_size,
+                                lastAccess: accessed, validatedAt: record.validated,
+                                expiresAt: record.pinned ? nil : accessed.addingTimeInterval(Self.lifetime))
+    }
+
+    private func sameVersion(_ old: DAVEntry, _ new: DAVEntry) -> Bool {
+        guard consistent(old, new) else { return false }
+        if let tag = old.etag, !tag.isEmpty, tag == new.etag { return true }
+        return old.modifiedAt != nil && old.modifiedAt == new.modifiedAt && old.size != nil && old.size == new.size
+    }
+
+    private func consistent(_ a: DAVEntry, _ b: DAVEntry) -> Bool {
+        if let x = a.etag, let y = b.etag, x != y { return false }
+        if let x = a.modifiedAt, let y = b.modifiedAt, x != y { return false }
+        if let x = a.size, let y = b.size, x != y { return false }
+        return true
+    }
+
+    private func offline(_ error: Error) -> Bool {
+        guard case DAVProbeError.network(let code) = error else { return false }
+        return [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
+                NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(code)
+    }
+
+    private func fileStat(_ url: URL) -> stat? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else { return nil }
+        return info
+    }
+
+    private func existingDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR && info.st_uid == getuid()
+    }
+
+    private func directories(_ url: URL) throws -> [URL] {
+        guard existingDirectory(url) else { return [] }
+        return try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil).filter { item in
+            let name = item.lastPathComponent
+            return name.utf8.count == 64 && name.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                && existingDirectory(item)
+        }
+    }
+
+    private func createStorage(_ directory: URL) throws {
+        for item in [root, directory.deletingLastPathComponent(), directory] {
+            try fm.createDirectory(at: item, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard existingDirectory(item) else { throw FileCacheError.unsafe }
+        }
+    }
+
+    private func tryLock(_ directory: URL) throws -> Int32? {
+        let fd = Darwin.open(directory.appendingPathComponent(".lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw FileCacheError.unavailable }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+        let error = errno
+        close(fd)
+        guard error == EWOULDBLOCK else { throw FileCacheError.unavailable }
+        return nil
+    }
+
+    private func lockDirectory(_ directory: URL) async throws -> Int32 {
+        while true {
+            try Task.checkCancellation()
+            if let fd = try tryLock(directory) { return fd }
+            try await Task.sleep(for: .milliseconds(90))
+        }
+    }
+
+    private func release(_ fd: Int32) { _ = flock(fd, LOCK_UN); _ = close(fd) }
+
+    private func cleanInterruptedDownloads(_ directory: URL) {
+        let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for item in items where item.lastPathComponent.hasPrefix("incoming-") {
+            if UUID(uuidString: String(item.lastPathComponent.dropFirst("incoming-".count))) != nil { _ = Darwin.unlink(item.path) }
+        }
+    }
+
+    private func hashFile(_ file: URL, copyingTo destination: URL? = nil) async throws -> String {
+        let worker = Task.detached(priority: .utility) {
+            let sourceFD = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard sourceFD >= 0 else { throw FileCacheError.unavailable }
+            let handle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: true)
+            let output: FileHandle?
+            if let destination {
+                let targetFD = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                guard targetFD >= 0 else { throw FileCacheError.unavailable }
+                output = FileHandle(fileDescriptor: targetFD, closeOnDealloc: true)
+            } else { output = nil }
+            defer { try? handle.close(); try? output?.close() }
+            var digest = SHA256()
+            while true {
+                try Task.checkCancellation()
+                guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
+                digest.update(data: chunk)
+                try output?.write(contentsOf: chunk)
+            }
+            try output?.synchronize()
+            return digest.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+
+    private func unchanged(_ record: Record, at file: URL) async throws -> Bool {
+        guard let before = fileStat(file) else { return false }
+        if Identity(before) == record.file { return true }
+        guard before.st_size == record.file.size else { return false }
+        let digest = try await hashFile(file)
+        guard let after = fileStat(file), Identity(before) == Identity(after) else { return false }
+        return digest == record.digest
+    }
+
+    private func discardVerified(_ record: Record, directory: URL) async throws {
+        let file = path(record, directory)
+        guard let before = fileStat(file), before.st_size == record.file.size else { throw FileCacheError.locallyEdited }
+        // Hash before every deliberate removal, even if length and timestamps appear unchanged.
+        let digest = try await hashFile(file)
+        guard digest == record.digest, let after = fileStat(file), Identity(after) == Identity(before) else { throw FileCacheError.locallyEdited }
+        guard Darwin.unlink(file.path) == 0 else { throw FileCacheError.unavailable }
+        _ = Darwin.rmdir(file.deletingLastPathComponent().path)
+    }
+}
