@@ -11,13 +11,72 @@ enum Workbench {
     }
 
     static let accent = tone((0.425, 0.310, 0.195), (0.849, 0.741, 0.588))
-    static let buttonFill = tone((0.392, 0.294, 0.20), (0.425, 0.33, 0.235))
     static let background = tone((0.977, 0.970, 0.951), (0.122, 0.117, 0.107))
     static let inset = tone((0.999, 0.995, 0.982), (0.157, 0.148, 0.136))
     static let sand = tone((0.930, 0.897, 0.819), (0.255, 0.231, 0.190))
     static let stone = tone((0.425, 0.403, 0.355), (0.72, 0.70, 0.635))
     static let ink = tone((0.185, 0.158, 0.124), (0.944, 0.916, 0.847))
     static let border = tone((0.835, 0.814, 0.760), (0.315, 0.296, 0.264))
+}
+
+private struct MochiButtonFace: ViewModifier {
+    @Environment(\.controlSize) private var size
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+    var pressed = false
+
+    func body(content: Content) -> some View {
+        let large = size == .large || size == .extraLarge
+        let small = size == .small || size == .mini
+        let radius: CGFloat = large ? 8 : 5
+        let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return content
+            .foregroundStyle(.white.opacity(enabled ? (pressed ? 0.75 : 1) : 0.52))
+            .padding(.horizontal, large ? 14 : (small ? 7 : 10))
+            .frame(minHeight: large ? 34 : (small ? 22 : 26))
+            .background(Color.black, in: outline)
+            .overlay {
+                outline.strokeBorder(Color.white.opacity(scheme == .dark ? (pressed ? 0.76 : 0.46) : 0.12),
+                                     lineWidth: 1).allowsHitTesting(false)
+            }
+            .contentShape(outline)
+    }
+}
+
+struct MochiButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .modifier(MochiButtonFace(pressed: configuration.isPressed))
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.976 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+struct MochiMenuStyle: MenuStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Menu(configuration)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .tint(.white)
+            .modifier(MochiButtonFace())
+    }
+}
+
+private struct MochiFeedback<Value: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let value: Value
+
+    func body(content: Content) -> some View {
+        content.animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: value)
+    }
+}
+
+extension View {
+    func mochiFeedback<Value: Equatable>(_ value: Value) -> some View {
+        modifier(MochiFeedback(value: value))
+    }
 }
 
 struct CloudBrandMark: View {

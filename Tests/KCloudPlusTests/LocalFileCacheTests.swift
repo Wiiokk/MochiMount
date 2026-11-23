@@ -10,6 +10,11 @@ private final class CacheTestClock: @unchecked Sendable {
     func advance(_ seconds: TimeInterval) { lock.withLock { value.addTimeInterval(seconds) } }
 }
 
+private actor DownloadStarts {
+    var count = 0
+    func record() { count += 1 }
+}
+
 private struct CacheDAVServer {
     let process: Process
     let origin: URL
@@ -56,9 +61,11 @@ struct LocalFileCacheTests {
         defer { try? FileManager.default.removeItem(at: storage) }
         let cache = LocalFileCache(root: storage), second = LocalFileCache(root: storage)
         let entry = server.entry(), credentials = server.credentials
-        async let a = cache.obtain(entry, credentials: credentials)
-        async let b = second.obtain(entry, credentials: credentials)
+        let starts = DownloadStarts()
+        async let a = cache.obtain(entry, credentials: credentials, willDownload: { _ in await starts.record() })
+        async let b = second.obtain(entry, credentials: credentials, willDownload: { _ in await starts.record() })
         let (first, copy) = try await (a, b)
+        #expect(await starts.count == 1)
         #expect(first == copy)
         #expect(try await server.getCount() == 1)
         #expect(try Data(contentsOf: copy) == Data(repeating: 1, count: 1024 * 1024))

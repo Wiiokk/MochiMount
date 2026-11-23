@@ -24,8 +24,9 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             v = state["version"]
         if self.path.startswith("/dav/"):
+            size = "" if self.path.endswith("/unknown") else f"<d:getcontentlength>{1024 * 1024}</d:getcontentlength>"
             body = f"""<d:multistatus xmlns:d="DAV:"><d:response><d:href>{self.path}</d:href>
-            <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{1024 * 1024}</d:getcontentlength>
+            <d:propstat><d:prop><d:resourcetype/>{size}
             <d:getetag>"v{v}"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
             </d:response></d:multistatus>"""
             return self.reply(207, body.encode())
@@ -47,10 +48,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = bytes([v]) * (1024 * 1024 if not broken else 15)
             self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
+            if not self.path.endswith("/unknown"):
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
-                if self.path.endswith("slow"):
+                if self.path.endswith(("slow", "/unknown")):
                     for start in range(0, len(body), 8192):
                         self.wfile.write(body[start:start + 8192])
                         time.sleep(0.03)

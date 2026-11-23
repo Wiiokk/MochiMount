@@ -42,10 +42,10 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         if cancellingForQuit { return .terminateLater }
         guard workspace.hasManagedWork else { return .terminateNow }
         let alert = NSAlert()
-        alert.messageText = "还有 MochiMount 上传正在处理"
-        alert.informativeText = "退出前可以继续上传，或取消应用队列中的任务并等待临时文件清理。"
-        alert.addButton(withTitle: "继续上传").keyEquivalent = "\r"
-        alert.addButton(withTitle: "取消上传并退出").hasDestructiveAction = true
+        alert.messageText = "还有 MochiMount 传输正在处理"
+        alert.informativeText = "可以让应用继续传输，或取消应用中的任务，等待临时文件清理后退出。"
+        alert.addButton(withTitle: "继续传输").keyEquivalent = "\r"
+        alert.addButton(withTitle: "取消传输并退出").hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         cancellingForQuit = true
         Task {
@@ -183,34 +183,53 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         if cloud.nativeFinderEnabled { state = "123云盘 · 已启用" }
         else if cloud.nativeFinderRegistered { state = "123云盘 · 等待访达启用" }
         else { state = cloud.isConfigured ? "123云盘 · 未启用" : "123云盘 · 待配置" }
-        let title: String
-        if count == 0 {
-            title = ""
-        } else if let progress = workspace.currentProgress, progress.isFinite {
-            let percent = Int((min(1, max(0, progress)) * 100).rounded(.down))
-            title = count == 1 ? "\(percent)%" : "\(percent)% ↑\(count)"
-        } else {
-            title = "↑\(count)"
+        let uploads = running.filter(\.isUpload).count
+        let downloads = count - uploads
+        var title = ""
+        if count > 0 {
+            let direction = uploads == 0 ? "↓" : (downloads == 0 ? "↑" : "↕")
+            if let progress = workspace.currentProgress, progress.isFinite {
+                let percent = Int((min(1, max(0, progress)) * 100).rounded(.down))
+                title = "\(direction) \(percent)%"
+            } else {
+                title = "\(direction)\(count)"
+            }
         }
         button.title = title
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
-        let label = count == 0 ? "MochiMount · \(state)" : "MochiMount · \(count) 个上传进行中 · \(title)"
+        let counts = [uploads > 0 ? "\(uploads) 个上传" : nil, downloads > 0 ? "\(downloads) 个下载" : nil]
+            .compactMap { $0 }.joined(separator: "、")
+        let label = count == 0 ? "MochiMount · \(state)" : "MochiMount · \(counts)进行中 · \(title)"
         button.toolTip = label
         button.setAccessibilityLabel(label)
 
         volumeSummary.title = state
         files.isEnabled = cloud.isConfigured
         transfers.title = count == 0 ? "传输队列" : "传输队列（\(count) 项进行中）"
+        let rows = count > 0 ? running : Array(workspace.jobs.filter { $0.state != .queued }.prefix(1))
         for (index, row) in activeRows.enumerated() {
-            row.isHidden = index >= count
-            guard index < count else { continue }
-            let job = running[index]
+            row.isHidden = index >= rows.count
+            guard index < rows.count else { continue }
+            let job = rows[index]
             let name = job.name.components(separatedBy: .controlCharacters).joined(separator: " ")
             let compact = name.count > 38 ? String(name.prefix(25)) + "…" + String(name.suffix(10)) : name
-            let sent = WorkspaceFormat.bytes(job.bytesDone)
-            let total = job.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? ""
-            row.title = "\(compact) · 已发送 \(sent)\(total)"
-            row.toolTip = name
+            let operation = job.isUpload ? "上传" : "下载"
+            let detail: String
+            switch job.state {
+            case .running: detail = job.isUpload ? "已发送" : "已接收"
+            case .succeeded: detail = operation + "完成"
+            case .failed: detail = operation + "失败"
+            case .cancelled: detail = operation + "已取消"
+            case .queued: detail = "等待" + operation
+            }
+            let done = WorkspaceFormat.bytes(job.bytesDone)
+            let total = job.state == .running ? job.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? "" : ""
+            row.title = "\(job.isUpload ? "↑" : "↓") \(compact) · \(detail) \(done)\(total)"
+            if let speed = job.speedBytesPerSecond, speed.isFinite, speed > 0, speed < Double(Int64.max) {
+                let bytes = speed < 1 ? "<1 字节" : WorkspaceFormat.bytes(Int64(speed))
+                row.title += " · " + bytes + "/秒"
+            }
+            row.toolTip = job.message.isEmpty ? name : name + "\n" + job.message
         }
         extraCount.isHidden = count <= activeRows.count
         if !extraCount.isHidden { extraCount.title = "另有 \(count - activeRows.count) 项，见传输队列" }

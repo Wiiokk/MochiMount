@@ -12,11 +12,13 @@ final class CacheShelf: ObservableObject {
     private var indexed: [URL: LocalCacheStatus] = [:]
     private var generation = UUID()
     private var operation: Task<Void, Never>?
+    @Published private(set) var activeDownloadID: UUID?
 
     func reset() {
         operation?.cancel()
         operation = nil
         generation = UUID()
+        activeDownloadID = nil
         files = []
         indexed = [:]
         workingURL = nil
@@ -42,7 +44,7 @@ final class CacheShelf: ObservableObject {
         }
     }
 
-    func perform(_ action: Action, entry: DAVEntry, model: CloudModel) {
+    func perform(_ action: Action, entry: DAVEntry, model: CloudModel, workspace: WorkspaceModel? = nil) {
         guard workingURL == nil, !entry.isDirectory, let account = model.savedConnectionID else { return }
         let ticket = UUID()
         generation = ticket
@@ -50,20 +52,46 @@ final class CacheShelf: ObservableObject {
         bytesDone = 0
         totalBytes = nil
         message = ""
-        operation = Task { [self] in
-            defer { if generation == ticket { workingURL = nil; operation = nil } }
+        operation = Task { [self, workspace] in
+            defer {
+                // A replaced account or reset shelf may stop observing this attempt before the GET unwinds.
+                workspace?.finishCancelledDownloadIfActive(id: ticket, account: account, name: entry.name)
+                if generation == ticket { workingURL = nil; activeDownloadID = nil; operation = nil }
+            }
             do {
                 let credentials = try model.accessCredentials()
                 let manager = LocalFileCache.shared
                 var opened: URL?
                 switch action {
                 case .open, .pin:
-                    let result = try await manager.obtain(entry, credentials: credentials, pin: action == .pin) { [weak self] done, total in
+                    let result = try await manager.obtain(entry, credentials: credentials, pin: action == .pin,
+                        willDownload: { @MainActor [weak self] total in
+                            guard let self, self.generation == ticket else { return }
+                            self.activeDownloadID = ticket
+                            self.totalBytes = total
+                            workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: .running,
+                                                      bytesDone: 0, totalBytes: total)
+                            workspace?.registerDownloadCancellation(id: ticket) { [weak self] in
+                                if self?.activeDownloadID == ticket { self?.cancel() }
+                            }
+                        }) { [weak self] done, total in
                         Task { @MainActor [weak self] in
                             guard let self, self.generation == ticket, self.workingURL == entry.url else { return }
                             self.bytesDone = max(self.bytesDone, done)
-                            self.totalBytes = total
+                            self.totalBytes = total ?? self.totalBytes
+                            if self.activeDownloadID == ticket {
+                                workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: .running,
+                                                          bytesDone: self.bytesDone, totalBytes: self.totalBytes)
+                            }
                         }
+                    }
+                    if activeDownloadID == ticket {
+                        // obtain() returns only after length, version and local publication checks.
+                        let verified = (try? result.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                        let bytes = verified ?? totalBytes ?? bytesDone
+                        workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: .succeeded,
+                                                  bytesDone: bytes, totalBytes: verified ?? totalBytes, message: "已保存到应用离线库")
+                        activeDownloadID = nil
                     }
                     if action == .open { opened = result }
                 case .pinLocal:
@@ -82,7 +110,14 @@ final class CacheShelf: ObservableObject {
                 await reload(model)
             } catch {
                 guard account == model.savedConnectionID, generation == ticket else { return }
-                if !Task.isCancelled && !(error is CancellationError) { message = error.localizedDescription }
+                let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+                if activeDownloadID == ticket {
+                    workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: cancelled ? .cancelled : .failed,
+                                              bytesDone: bytesDone, totalBytes: totalBytes,
+                                              message: cancelled ? "已取消下载" : error.localizedDescription)
+                    activeDownloadID = nil
+                }
+                if !cancelled { message = error.localizedDescription }
             }
         }
     }
@@ -92,13 +127,18 @@ final class CacheShelf: ObservableObject {
 
 struct CacheOperationBar: View {
     @ObservedObject var cache: CacheShelf
+    var workspace: WorkspaceModel?
 
     var body: some View {
         if cache.workingURL != nil {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("正在处理本地副本").font(.caption)
-                if cache.bytesDone > 0 || cache.totalBytes != nil {
+                if let id = cache.activeDownloadID, let job = workspace?.jobs.first(where: { $0.id == id }) {
+                    TransferMeter(job: job, compact: true)
+                } else {
+                    ProgressView().controlSize(.small)
+                    Text("正在处理本地副本").font(.caption)
+                }
+                if cache.activeDownloadID == nil && (cache.bytesDone > 0 || cache.totalBytes != nil) {
                     Text(WorkspaceFormat.bytes(cache.bytesDone) + (cache.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? ""))
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -122,6 +162,7 @@ private final class OfflineViewState: ObservableObject {
 @MainActor
 struct OfflineFilesPane: View {
     @ObservedObject var model: CloudModel
+    @ObservedObject var workspace: WorkspaceModel
     @ObservedObject var cache: CacheShelf
     let configure: () -> Void
     @StateObject private var state = OfflineViewState()
@@ -189,7 +230,7 @@ struct OfflineFilesPane: View {
                     }.disabled(cache.workingURL != nil).padding(13).background(Workbench.inset)
                 }
             }
-            CacheOperationBar(cache: cache)
+            CacheOperationBar(cache: cache, workspace: workspace)
             Divider()
             HStack {
                 Text("\(items.count) 个副本")

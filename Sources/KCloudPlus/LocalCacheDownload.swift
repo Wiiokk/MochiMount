@@ -18,7 +18,7 @@ enum LocalCacheDownload {
         let auth = "Basic " + Data("\(credentials.username):\(credentials.password)".utf8).base64EncodedString()
         let delegate = CacheDownloadDelegate(endpoint: credentials.endpoint, auth: auth, remote: remote, progress: progress)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        defer { delegate.stopProgress(); session.invalidateAndCancel() }
         do {
             let request = delegate.request(remote.url, authenticated: true)
             progress(0, remote.size)
@@ -38,7 +38,7 @@ enum LocalCacheDownload {
             }
             try Task.checkCancellation()
             try FileManager.default.moveItem(at: temporary, to: path)
-            progress(bytes, remote.size ?? bytes)
+            delegate.finishProgress(bytes)
         } catch let error as URLError {
             if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
             throw DAVProbeError.network(error.errorCode)
@@ -46,7 +46,7 @@ enum LocalCacheDownload {
     }
 }
 
-private final class CacheDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let endpoint: URL
     let auth: String
     let remote: DAVEntry
@@ -54,12 +54,36 @@ private final class CacheDownloadDelegate: NSObject, URLSessionDownloadDelegate,
     // Accessed on the serial URLSession delegate queue.
     private var redirects = 0
     private var leftOrigin = false
+    private var byteObservation: NSKeyValueObservation?
+    private var observedTask: URLSessionTask?
+    private let progressLock = NSLock()
+    private var nextReport: TimeInterval = 0
+    private var progressEnded = false
 
     init(endpoint: URL, auth: String, remote: DAVEntry, progress: @escaping @Sendable (Int64, Int64?) -> Void) {
         self.endpoint = endpoint
         self.auth = auth
         self.remote = remote
         self.progress = progress
+    }
+
+    func stopProgress() {
+        progressLock.withLock {
+            if !progressEnded, let task = observedTask, (task.response as? HTTPURLResponse)?.statusCode == 200 {
+                let expected = task.countOfBytesExpectedToReceive
+                progress(task.countOfBytesReceived, remote.size ?? (expected >= 0 ? expected : nil))
+            }
+            progressEnded = true
+            observedTask = nil
+        }
+        byteObservation?.invalidate()
+    }
+
+    func finishProgress(_ bytes: Int64) {
+        progressLock.withLock {
+            progressEnded = true
+            progress(bytes, remote.size ?? bytes)
+        }
     }
 
     func request(_ address: URL, authenticated: Bool) -> URLRequest {
@@ -93,10 +117,19 @@ private final class CacheDownloadDelegate: NSObject, URLSessionDownloadDelegate,
         }
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        progress(totalBytesWritten, remote.size ?? (totalBytesExpectedToWrite >= 0 ? totalBytesExpectedToWrite : nil))
+    // download(for:) owns the completion handler and does not deliver didWriteData.
+    // Observe the actual task before it starts so the same GET supplies progress and the file.
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        progressLock.withLock { observedTask = task }
+        byteObservation = task.observe(\.countOfBytesReceived, options: [.new]) { [weak self] task, _ in
+            guard let self, (task.response as? HTTPURLResponse)?.statusCode == 200, task.countOfBytesReceived > 0 else { return }
+            let expected = task.countOfBytesExpectedToReceive
+            let now = ProcessInfo.processInfo.systemUptime
+            self.progressLock.withLock {
+                guard !self.progressEnded, now >= self.nextReport else { return }
+                self.nextReport = now + 0.15
+                self.progress(task.countOfBytesReceived, self.remote.size ?? (expected >= 0 ? expected : nil))
+            }
+        }
     }
 }

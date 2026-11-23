@@ -71,7 +71,7 @@ struct RemoteFilesPane: View {
             } else {
                 WorkspacePlaceholder(symbol: "folder.badge.person.crop", title: "连接 123 云盘",
                                      detail: "保存 WebDAV 账号后，即可在这里浏览授权目录。") {
-                    Button("设置连接", action: configure).buttonStyle(.borderedProminent).tint(Workbench.buttonFill)
+                    Button("设置连接", action: configure).buttonStyle(MochiButtonStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Workbench.background)
@@ -85,7 +85,7 @@ struct RemoteFilesPane: View {
         }
         .alert("释放本地副本？", isPresented: Binding(get: { browser.evict != nil }, set: { if !$0 { browser.evict = nil } }), presenting: browser.evict) { entry in
             Button("取消", role: .cancel) {}
-            Button("释放", role: .destructive) { cache.perform(.evict, entry: entry, model: model) }
+            Button("释放", role: .destructive) { cache.perform(.evict, entry: entry, model: model, workspace: workspace) }
         } message: { entry in Text("将移除“\(entry.name)”的本地副本。云端文件会保留。") }
         .onReceive(workspace.$entries) { browser.updateRows($0) }
         .onChange(of: browser.filter) { _, _ in browser.updateRows(workspace.entries) }
@@ -96,9 +96,10 @@ struct RemoteFilesPane: View {
         }
         .sheet(isPresented: $browser.showingAccountCapacity) {
             AccountCapacitySheet(workspace: workspace, close: { browser.showingAccountCapacity = false })
+                .buttonStyle(MochiButtonStyle())
         }
-        .sheet(isPresented: $browser.isCreatingFolder) { folderSheet }
-        .sheet(item: $browser.info) { entry in informationSheet(entry) }
+        .sheet(isPresented: $browser.isCreatingFolder) { folderSheet.buttonStyle(MochiButtonStyle()) }
+        .sheet(item: $browser.info) { entry in informationSheet(entry).buttonStyle(MochiButtonStyle()) }
         .alert("删除“\(browser.pendingDelete?.name ?? "")”？",
                isPresented: Binding(get: { browser.pendingDelete != nil },
                                     set: { if !$0 { browser.pendingDelete = nil } }),
@@ -119,7 +120,7 @@ struct RemoteFilesPane: View {
                         let crumbs = workspace.breadcrumbs
                         if crumbs.count > 1 { workspace.go(to: crumbs[crumbs.count - 2]) }
                     } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(.borderless).disabled(workspace.breadcrumbs.count < 2 || workspace.busy)
+                    .buttonStyle(MochiButtonStyle()).disabled(workspace.breadcrumbs.count < 2 || workspace.busy)
                     .accessibilityLabel("上一级目录").help("上一级目录")
                     breadcrumbs
                     if workspace.isListing { ProgressView().controlSize(.small) }
@@ -135,13 +136,13 @@ struct RemoteFilesPane: View {
                         if let selected { fileCommands(selected) }
                         else { Text("请先选择文件或文件夹") }
                     } label: { Image(systemName: "ellipsis").frame(width: 14, height: 14) }
-                    .menuIndicator(.hidden).fixedSize().help("所选项目的操作").accessibilityLabel("文件操作")
+                    .menuStyle(MochiMenuStyle()).fixedSize().help("所选项目的操作").accessibilityLabel("文件操作")
                     filterField
                     Button { workspace.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.borderless).disabled(workspace.busy).help("刷新目录").accessibilityLabel("刷新目录").keyboardShortcut("r")
+                        .buttonStyle(MochiButtonStyle()).disabled(workspace.busy).help("刷新目录").accessibilityLabel("刷新目录").keyboardShortcut("r")
                     Button { browser.inspectorOverride = !inspectorVisible } label: {
-                        Image(systemName: "sidebar.right").foregroundStyle(inspectorVisible ? Workbench.accent : .secondary)
-                    }.buttonStyle(.borderless).help("显示或隐藏检查器").accessibilityLabel("显示或隐藏检查器")
+                        Image(systemName: inspectorVisible ? "sidebar.right" : "rectangle")
+                    }.buttonStyle(MochiButtonStyle()).help("显示或隐藏检查器").accessibilityLabel("显示或隐藏检查器")
                 }
                 .controlSize(.small)
                 .padding(.horizontal, 13).frame(height: 40).background(.bar)
@@ -175,13 +176,13 @@ struct RemoteFilesPane: View {
                     Label(workspace.listingMessage, systemImage: "info.circle").font(.callout).textSelection(.enabled)
                         .padding(.horizontal, 12).padding(.vertical, 7)
                 }
-                CacheOperationBar(cache: cache)
+                CacheOperationBar(cache: cache, workspace: workspace)
                 Divider()
                 HStack(spacing: 8) {
                     Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "\(browser.rows.count) / \(workspace.entries.count) 个项目")
                     if model.savedReadOnly { Label("只读", systemImage: "lock") }
                     Spacer()
-                    Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.buttonStyle(.link)
+                    Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.controlSize(.small)
                 }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 13).padding(.vertical, 7)
             }
         }
@@ -191,10 +192,10 @@ struct RemoteFilesPane: View {
         if entry.isDirectory {
             Button("打开文件夹") { workspace.enter(entry) }.disabled(workspace.busy)
         } else {
-            Button("打开应用副本") { cache.perform(.open, entry: entry.remote, model: model) }.disabled(cache.workingURL != nil)
+            Button("打开应用副本") { cache.perform(.open, entry: entry.remote, model: model, workspace: workspace) }.disabled(cache.workingURL != nil)
             let status = cache.status(for: entry.remote)
             Button(status?.isPinned == true ? "取消应用长期保留" : "保留到应用离线库") {
-                cache.perform(status?.isPinned == true ? .unpin : .pin, entry: entry.remote, model: model)
+                cache.perform(status?.isPinned == true ? .unpin : .pin, entry: entry.remote, model: model, workspace: workspace)
             }.disabled(cache.workingURL != nil)
             if status != nil {
                 Button("释放应用缓存…") { browser.evict = entry.remote }.disabled(cache.workingURL != nil)
@@ -227,9 +228,9 @@ struct RemoteFilesPane: View {
                         Divider()
                         let stored = cache.status(for: entry.remote)
                         WorkbenchDatum(title: "MochiMount 本地副本", value: stored.map { $0.isPinned ? "长期保留" : "临时缓存" } ?? "应用尚未缓存")
-                        Button("打开应用副本") { cache.perform(.open, entry: entry.remote, model: model) }.disabled(cache.workingURL != nil)
+                        Button("打开应用副本") { cache.perform(.open, entry: entry.remote, model: model, workspace: workspace) }.disabled(cache.workingURL != nil)
                         Button(stored?.isPinned == true ? "取消应用长期保留" : "保留到应用离线库") {
-                            cache.perform(stored?.isPinned == true ? .unpin : .pin, entry: entry.remote, model: model)
+                            cache.perform(stored?.isPinned == true ? .unpin : .pin, entry: entry.remote, model: model, workspace: workspace)
                         }.disabled(cache.workingURL != nil)
                     }
                 } else {
@@ -253,7 +254,7 @@ struct RemoteFilesPane: View {
                     WorkbenchDatum(title: "已用 / 总计", value: WorkspaceFormat.bytes(workspace.usedBytes) + " / " + WorkspaceFormat.bytes(totalQuota))
                     WorkbenchDatum(title: "可用", value: WorkspaceFormat.bytes(workspace.availableBytes))
                 }
-                Button("查询 123 账号容量…") { browser.showingAccountCapacity = true }.buttonStyle(.link)
+                Button("查询 123 账号容量…") { browser.showingAccountCapacity = true }.controlSize(.small)
             }.padding(.horizontal, 15).padding(.vertical, 14).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxHeight: .infinity)
     }
@@ -265,7 +266,7 @@ struct RemoteFilesPane: View {
                 .accessibilityLabel("按名称筛选当前目录")
             if !browser.filter.isEmpty {
                 Button { browser.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除筛选")
+                    .buttonStyle(MochiButtonStyle()).controlSize(.mini).accessibilityLabel("清除筛选")
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
@@ -290,7 +291,7 @@ struct RemoteFilesPane: View {
                                 Text(crumb.name).font(.callout.weight(.semibold))
                             } else {
                                 Button(crumb.name) { workspace.go(to: crumb) }
-                                    .buttonStyle(.link).disabled(workspace.busy)
+                                    .controlSize(.small).disabled(workspace.busy)
                             }
                         }.id(crumb.id)
                     }
@@ -338,7 +339,7 @@ struct RemoteFilesPane: View {
         } primaryAction: { ids in
             guard !workspace.busy, let id = ids.first, let entry = workspace.entries.first(where: { $0.id == id }) else { return }
             if entry.isDirectory { workspace.enter(entry) }
-            else { cache.perform(.open, entry: entry.remote, model: model) }
+            else { cache.perform(.open, entry: entry.remote, model: model, workspace: workspace) }
         }
         .environment(\.defaultMinListRowHeight, 29)
         .alternatingRowBackgrounds(.disabled)

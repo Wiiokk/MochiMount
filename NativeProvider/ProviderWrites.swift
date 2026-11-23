@@ -14,41 +14,6 @@ private struct CreationReceipt: Codable {
     let version: Data
 }
 
-private final class WriteProgress: @unchecked Sendable {
-    let progress = Progress(totalUnitCount: 1)
-    let row = UUID()
-    let domain: NSFileProviderDomain
-    let name: String
-    private let lock = NSLock()
-    private var warning = ""
-    init(_ domain: NSFileProviderDomain, _ name: String) {
-        self.domain = domain
-        self.name = name
-        ProviderActivity.shared.record(domain: domain, id: row, name: name)
-    }
-    func checkpoint(_ note: String) {
-        ProviderActivity.shared.record(domain: domain, id: row, name: name, message: note)
-    }
-    func setWarning(_ value: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        warning = value
-    }
-    func update(_ sent: Int64, _ total: Int64) {
-        progress.totalUnitCount = max(1, total)
-        progress.completedUnitCount = sent
-        ProviderActivity.shared.record(domain: domain, id: row, name: name, done: sent, total: total)
-    }
-    func finish(_ error: Error? = nil) {
-        lock.lock()
-        let notice = warning
-        lock.unlock()
-        if error == nil { progress.completedUnitCount = progress.totalUnitCount }
-        let state = error == nil ? "succeeded" : (error is CancellationError ? "cancelled" : "failed")
-        ProviderActivity.shared.record(domain: domain, id: row, name: name, state: state, message: error?.localizedDescription ?? notice)
-    }
-}
-
 extension NativeProvider {
     private func writeError(_ error: Error) -> Error {
         let mapped = providerError(error) as NSError
@@ -87,14 +52,14 @@ extension NativeProvider {
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields,
                     contents url: URL?, options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        let job = WriteProgress(domain, itemTemplate.filename)
+        let isDir = itemTemplate.contentType?.conforms(to: .directory) == true
+        let job = ProviderTransferProgress(domain, itemTemplate.filename, direction: .upload, reportsFailure: !isDir)
         let task = Task {
             do {
                 try enforceWritable()
                 let c = try credentials()
                 let dir = try self.url(for: itemTemplate.parentItemIdentifier, using: c)
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename)
-                let isDir = itemTemplate.contentType?.conforms(to: .directory) == true
                 if itemTemplate.contentType?.conforms(to: .symbolicLink) == true { throw ProviderWriteError.fileType }
                 let receipt = try ProviderStorage.directory(domain)
                     .appendingPathComponent("create-" + ProviderStorage.key(itemTemplate.itemIdentifier.rawValue))
@@ -152,7 +117,7 @@ extension NativeProvider {
                     changedFields fields: NSFileProviderItemFields, contents newContents: URL?,
                     options: NSFileProviderModifyItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        let job = WriteProgress(domain, changed.filename)
+        let job = ProviderTransferProgress(domain, changed.filename, direction: .upload, reportsFailure: fields.contains(.contents))
         let task = Task {
             do {
                 try enforceWritable()
@@ -233,12 +198,18 @@ extension NativeProvider {
                 guard try !isReadOnly(), old.itemVersion.contentVersion == version.contentVersion else {
                     throw NSError.fileProviderErrorForRejectedDeletion(of: old)
                 }
-                let job = WriteProgress(domain, old.filename)
+                // Recovery notes survive a process exit. A normal DELETE is not an upload.
+                let note = UUID()
+                let name = "删除“" + old.filename + "”"
+                let activity = ProviderActivity.shared
                 do {
-                    try await ProviderDAVWrites.delete(remote, recursive: options.contains(.recursive), c, recovery: { job.checkpoint($0) })
-                    job.finish()
+                    try await ProviderDAVWrites.delete(remote, recursive: options.contains(.recursive), c, recovery: {
+                        activity.record(domain: self.domain, id: note, name: name, message: $0, recoveryOnly: true)
+                    })
+                    activity.record(domain: domain, id: note, name: name, state: "succeeded", recoveryOnly: true)
                 } catch {
-                    job.finish(error)
+                    activity.record(domain: domain, id: note, name: name, state: error is CancellationError ? "cancelled" : "failed",
+                                    message: error.localizedDescription, recoveryOnly: true)
                     switch error {
                     case ProviderWriteError.directoryNotEmpty: throw NSFileProviderError(.directoryNotEmpty)
                     case ProviderWriteError.versionChanged: throw NSError.fileProviderErrorForRejectedDeletion(of: old)

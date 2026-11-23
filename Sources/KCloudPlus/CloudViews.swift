@@ -64,50 +64,28 @@ private enum CloudPage: String, Identifiable {
             sidebar
                 .navigationSplitViewColumnWidth(min: 168, ideal: 181, max: 220)
         } detail: {
-            VStack(alignment: .leading, spacing: 0) {
-                switch navigation.page {
-                case .files:
-                    RemoteFilesPane(model: model, workspace: workspace, cache: cache,
-                                    configure: { navigation.page = .connection },
-                                    showTransfers: { navigation.page = .transfers })
-                case .offline:
-                    OfflineFilesPane(model: model, cache: cache, configure: { navigation.page = .connection })
-                case .transfers:
-                    TransfersPane(workspace: workspace, readOnly: model.savedReadOnly, showFiles: { navigation.page = .files })
-                case .overview:
-                    MochiVolumeHome(model: model, workspace: workspace,
-                                    openConnection: { navigation.page = .connection },
-                                    openTransfers: { navigation.page = .transfers },
-                                    openSettings: { navigation.page = .advanced },
-                                    requestDisable: { navigation.confirmDisableFinder = true })
-                default:
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 21) {
-                            switch navigation.page {
-                            case .connection: connection
-                            case .advanced: advanced
-                            case .diagnostics: diagnostics
-                            default: EmptyView()
-                            }
-                        }
-                        .frame(maxWidth: 660, alignment: .leading)
-                        .padding(.horizontal, 30).padding(.vertical, 24)
-                        .frame(maxWidth: .infinity)
-                    }.id(navigation.page)
-                }
+            ZStack(alignment: .topLeading) {
+                detail
+                    .id(navigation.page)
+                    .transition(.opacity)
             }
+            .mochiFeedback(navigation.page)
+            .buttonStyle(MochiButtonStyle())
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Workbench.background)
             .navigationTitle(navigation.page.name)
             .toolbar {
                 if model.isBusy { ToolbarItem(placement: .automatic) { ProgressView().controlSize(.small) } }
                 if model.isConfigured && navigation.page != .overview && (navigation.page != .connection || model.isMounted) {
-                    ToolbarItem(placement: .primaryAction) { FinderEntryControl(model: model) }
+                    if #available(macOS 26.0, *) {
+                        ToolbarItem(placement: .primaryAction) { finderToolbarAction }.sharedBackgroundVisibility(.hidden)
+                    } else {
+                        ToolbarItem(placement: .primaryAction) { finderToolbarAction }
+                    }
                 }
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .tint(Workbench.accent)
         .frame(minWidth: 800, minHeight: 505)
         .onAppear {
             handleNavigation(model.pendingPage)
@@ -129,6 +107,43 @@ private enum CloudPage: String, Identifiable {
             Button("取消", role: .cancel) {}
             Button("移除连接", role: .destructive) { model.forgetConnection() }
         } message: { Text("MochiMount 将移除本机保存的账号和钥匙串凭证。云盘文件会保留。") }
+    }
+
+    private var finderToolbarAction: some View {
+        FinderEntryControl(model: model).buttonStyle(MochiButtonStyle()).controlSize(.small)
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch navigation.page {
+        case .files:
+            RemoteFilesPane(model: model, workspace: workspace, cache: cache,
+                            configure: { navigation.page = .connection },
+                            showTransfers: { navigation.page = .transfers })
+        case .offline:
+            OfflineFilesPane(model: model, workspace: workspace, cache: cache, configure: { navigation.page = .connection })
+        case .transfers:
+            TransfersPane(workspace: workspace, readOnly: model.savedReadOnly, showFiles: { navigation.page = .files })
+        case .overview:
+            MochiVolumeHome(model: model, workspace: workspace,
+                            openConnection: { navigation.page = .connection },
+                            openTransfers: { navigation.page = .transfers },
+                            openSettings: { navigation.page = .advanced },
+                            requestDisable: { navigation.confirmDisableFinder = true })
+        default:
+            ScrollView {
+                VStack(alignment: .leading, spacing: 21) {
+                    switch navigation.page {
+                    case .connection: connection
+                    case .advanced: advanced
+                    case .diagnostics: diagnostics
+                    default: EmptyView()
+                    }
+                }
+                .frame(maxWidth: 660, alignment: .leading)
+                .padding(.horizontal, 30).padding(.vertical, 24)
+                .frame(maxWidth: .infinity)
+            }
+        }
     }
 
     private func handleNavigation(_ raw: String?) {
@@ -183,7 +198,7 @@ private enum CloudPage: String, Identifiable {
             Image(systemName: page.symbol)
                 .foregroundStyle(navigation.page == page ? Workbench.accent : Workbench.stone)
         }
-        .badge(page == .transfers ? workspace.activeUploadCount : 0)
+        .badge(page == .transfers ? workspace.activeTransferCount : 0)
         .tag(page)
     }
 
@@ -216,7 +231,7 @@ private enum CloudPage: String, Identifiable {
                     Button { navigation.revealPassword.toggle() } label: {
                         Image(systemName: navigation.revealPassword ? "eye.slash" : "eye").frame(width: 17)
                     }
-                    .buttonStyle(.borderless)
+                    .controlSize(.small)
                     .help(navigation.revealPassword ? "隐藏密码" : "显示密码")
                     .accessibilityLabel(navigation.revealPassword ? "隐藏密码" : "显示密码")
                 }
@@ -226,10 +241,11 @@ private enum CloudPage: String, Identifiable {
         HStack {
             if let portal = URL(string: "https://www.123pan.com/thirdPartyMount/?source_page=tool") {
                 Link(destination: portal) { Label("获取应用密码", systemImage: "arrow.up.right.square") }
+                    .buttonStyle(MochiButtonStyle()).controlSize(.small)
             }
             Spacer()
             Button("测试并保存") { navigation.revealPassword = false; model.saveAndTest() }
-                .buttonStyle(.borderedProminent).tint(Workbench.buttonFill)
+                .buttonStyle(MochiButtonStyle())
                 .disabled(model.isBusy || model.nativeFinderBusy)
         }
         if model.isMounted {
@@ -239,9 +255,9 @@ private enum CloudPage: String, Identifiable {
         if !model.statusMessage.isEmpty { statusLine }
         if model.isConfigured && !model.isMounted {
             HStack(spacing: 12) {
-                FinderEntryControl(model: model).buttonStyle(.borderedProminent).tint(Workbench.buttonFill)
+                FinderEntryControl(model: model).buttonStyle(MochiButtonStyle())
                 Button("返回我的云盘") { navigation.page = .overview }
-                    .buttonStyle(.link).disabled(model.isBusy)
+                    .controlSize(.small).disabled(model.isBusy)
             }
         }
         HStack {
@@ -250,7 +266,7 @@ private enum CloudPage: String, Identifiable {
             Spacer()
             if model.isConfigured {
                 Button("移除已保存的连接…") { navigation.confirmForget = true }
-                    .buttonStyle(.link)
+                    .controlSize(.small)
                     .foregroundStyle(.secondary)
                     .disabled(model.isMounted || model.isBusy)
             }
@@ -263,7 +279,7 @@ private enum CloudPage: String, Identifiable {
                       binding: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItemEnabled($0) }))
             HStack {
                 Spacer()
-                Button("打开系统登录项设置") { model.openLoginItemSettings() }.buttonStyle(.link)
+                Button("打开系统登录项设置") { model.openLoginItemSettings() }.controlSize(.small)
             }.padding(.horizontal, 2).padding(.bottom, 5)
             Divider()
             switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: $model.mountOnLaunch)
@@ -299,7 +315,7 @@ private enum CloudPage: String, Identifiable {
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
             Button("保存选项") { model.saveSettings() }
-                .buttonStyle(.borderedProminent).tint(Workbench.buttonFill).disabled(model.isBusy)
+                .buttonStyle(MochiButtonStyle()).disabled(model.isBusy)
         }
         if !model.statusMessage.isEmpty { statusLine }
     }
@@ -373,7 +389,7 @@ private enum CloudPage: String, Identifiable {
                 } label: {
                     Label(navigation.justCopied ? "已复制" : "复制记录", systemImage: navigation.justCopied ? "checkmark" : "doc.on.doc")
                 }
-                .buttonStyle(.borderless)
+                .controlSize(.small)
                 .disabled(model.events.isEmpty)
             }
             eventList(model.events)
@@ -385,7 +401,7 @@ private enum CloudPage: String, Identifiable {
         let level = model.isBusy ? CloudEvent.Level.info : (model.events.first?.level ?? .info)
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: level.symbol).foregroundStyle(level.color)
-            Text(model.statusMessage).textSelection(.enabled)
+            Text(model.statusMessage).textSelection(.enabled).contentTransition(.opacity).mochiFeedback(model.statusMessage)
         }
         .font(.callout)
         .frame(maxWidth: .infinity, alignment: .leading)

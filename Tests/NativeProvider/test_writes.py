@@ -1,6 +1,7 @@
 """Run the native File Provider DAV write checks against macOS's loopback Apache mod_dav."""
 from pathlib import Path
 import json
+import os
 import select
 import socket
 import subprocess
@@ -12,6 +13,8 @@ repo = Path(__file__).resolve().parents[2]
 sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "LocalCacheDownload"]
 with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     root = Path(folder).resolve()
+    # Keep Foundation's per-user recovery journals and metadata inside this test run.
+    os.environ["CFFIXED_USER_HOME"] = str(root)
     check = root / "checks"
     subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in sources),
@@ -26,6 +29,20 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
                         *(str(repo / "NativeProvider" / (value + ".swift")) for value in provider_sources),
                         str(repo / "Tests/NativeProvider" / (name + ".swift")), "-o", str(executable)], check=True)
         subprocess.run([executable], check=True)
+    download = root / "downloads"
+    subprocess.run(["swiftc", "-parse-as-library",
+                    *(str(repo / "Sources/KCloudPlus" / (value + ".swift")) for value in [*item_sources, "LocalCacheDownload"]),
+                    *(str(repo / "NativeProvider" / (value + ".swift")) for value in ["ProviderItem", "ProviderLocalMetadata", "ProviderDownload"]),
+                    str(repo / "Tests/NativeProvider/DownloadChecks.swift"), "-o", str(download)], check=True)
+    with tempfile.TemporaryDirectory(dir=root) as snapshot:
+        server = subprocess.Popen(["/usr/bin/python3", str(repo / "Tests/Fixtures/cache_server.py")], stdout=subprocess.PIPE, text=True)
+        try:
+            assert select.select([server.stdout], [], [], 10)[0]
+            port = int(server.stdout.readline().strip())
+            subprocess.run([download, f"http://127.0.0.1:{port}/dav", snapshot], check=True, timeout=35)
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
     metadata = root / "metadata"
     subprocess.run(["swiftc", "-parse-as-library", str(repo / "NativeProvider/ProviderLocalMetadata.swift"),
                     str(repo / "Tests/NativeProvider/MetadataChecks.swift"), "-o", str(metadata)], check=True)

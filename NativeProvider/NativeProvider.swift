@@ -88,34 +88,17 @@ final class NativeProvider: NSObject, NSFileProviderReplicatedExtension, NSFileP
                        request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount:1)
         let task = Task {
-            var temporary: URL?
             do {
                 let c = try credentials()
                 let remote = try url(for:itemIdentifier,using:c)
-                guard let entry = try await DAVFiles.metadata(at:remote,credentials:c), !entry.isDirectory else { throw NSFileProviderError(.noSuchItem) }
-                let item = try self.item(entry,using:c)
-                if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion { throw NSFileProviderError(.versionNoLongerAvailable) }
-                guard let manager = NSFileProviderManager(for:domain) else { throw NSFileProviderError(.providerNotFound) }
-                let file = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
-                temporary = file
-                try await LocalCacheDownload.fetch(entry,credentials:c,to:file) { done, total in
-                    progress.totalUnitCount = max(1,total ?? max(1,done))
-                    progress.completedUnitCount = done
-                }
-                try Task.checkCancellation()
-                guard let latest = try await DAVFiles.metadata(at: remote, credentials: c), !latest.isDirectory else {
-                    throw NSFileProviderError(.noSuchItem)
-                }
-                let verified = try self.item(latest, using: c)
-                guard verified.itemVersion.contentVersion == item.itemVersion.contentVersion else {
-                    throw NSFileProviderError(.versionNoLongerAvailable)
-                }
-                try Task.checkCancellation()
+                let (file, verified) = try await ProviderDownload.fetch(remote, credentials: c, requestedVersion: requestedVersion,
+                    domain: domain, progress: progress, destination: {
+                        guard let manager = NSFileProviderManager(for: self.domain) else { throw NSFileProviderError(.providerNotFound) }
+                        return try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+                    }, makeItem: { try self.item($0, using: c) })
                 NativeRetentionStore(account:domain.identifier.rawValue).recordAccess(itemIdentifier)
-                progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(file, verified, nil)
             } catch {
-                if let temporary {try? FileManager.default.removeItem(at:temporary)}
                 completionHandler(nil,nil,providerError(error))
             }
         }

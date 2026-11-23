@@ -1,176 +1,455 @@
+import AppKit
 import SwiftUI
 
 private enum TransferFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case active = "进行中"
-    case finished = "已完成"
-    case attention = "失败或取消"
+    case all = "全部", active = "进行中", finished = "已完成", attention = "失败或取消"
     var id: Self { self }
 
-    func includes(_ item: CloudTransferItem) -> Bool {
+    func includes(_ job: CloudTransferItem) -> Bool {
         switch self {
         case .all: true
-        case .active: item.state == .queued || item.state == .running
-        case .finished: item.state == .succeeded
-        case .attention: item.state == .failed || item.state == .cancelled
+        case .active: job.state == .running || job.state == .queued
+        case .finished: job.state == .succeeded
+        case .attention: job.state == .failed || job.state == .cancelled
         }
     }
 }
 
-@MainActor
-private final class QueueViewState: ObservableObject {
-    @Published var filter: TransferFilter = .all
+private enum TransferReadout {
+    static let downloadColor = Color(nsColor: NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(srgbRed: 0.50, green: 0.77, blue: 0.77, alpha: 1)
+        }
+        return NSColor(srgbRed: 0.17, green: 0.39, blue: 0.40, alpha: 1)
+    })
+
+    static func tint(_ job: CloudTransferItem) -> Color {
+        job.isUpload ? Workbench.accent : downloadColor
+    }
+
+    static func fraction(_ job: CloudTransferItem) -> Double? {
+        guard let total = job.totalBytes, total > 0 else { return nil }
+        return min(1, max(0, Double(job.bytesDone) / Double(total)))
+    }
+
+    static func rate(_ value: Double?) -> String? {
+        guard let value, value.isFinite, value >= 0, value < Double(Int64.max) else { return nil }
+        return WorkspaceFormat.bytes(Int64(value.rounded(.down))) + "/s"
+    }
+
+    static func eta(_ value: Double?) -> String? {
+        guard let value, value.isFinite, value >= 0, value <= 365 * 86_400 else { return nil }
+        let seconds = Int(value.rounded(.up))
+        if seconds >= 3600 { return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) }
+        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+
+    static func label(_ job: CloudTransferItem) -> String {
+        switch job.state {
+        case .running:
+            if fraction(job) == 1 { return job.isUpload ? "等待服务端确认" : "正在完成下载" }
+            return job.isUpload ? "正在上传" : "正在下载"
+        case .queued: return "等待中"
+        case .succeeded: return "已完成"
+        case .failed: return job.isUpload ? "上传失败" : "下载失败"
+        case .cancelled: return "已取消"
+        }
+    }
+}
+
+private struct DirectionLabel: View {
+    let upload: Bool
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: upload ? "arrow.up" : "arrow.down")
+            Text(verbatim: upload ? "UP" : "DOWN")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(upload ? Workbench.accent : TransferReadout.downloadColor)
+        .accessibilityElement(children: .ignore).accessibilityLabel(upload ? "上传" : "下载")
+    }
+}
+
+private struct FilledFraction: Shape {
+    var fraction: Double
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY, width: rect.width * min(1, max(0, fraction)), height: rect.height))
+    }
+}
+
+private struct ByteTrack: View {
+    let fraction: Double?
+    let running: Bool
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if let fraction {
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(.primary.opacity(0.11))
+                    FilledFraction(fraction: fraction).fill(color)
+                        .animation(reduceMotion ? nil : .linear(duration: 0.13), value: fraction)
+                    Canvas { context, size in
+                        guard size.width >= 85 else { return }
+                        for mark in 1...3 {
+                            let x = (size.width * CGFloat(mark) / 4).rounded()
+                            context.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)),
+                                         with: .color(Workbench.inset.opacity(0.67)))
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+            } else if running && !reduceMotion {
+                ProgressView().progressViewStyle(.linear).tint(color)
+            } else {
+                Capsule().fill(.quaternary)
+            }
+        }
+        .frame(height: 5)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ThroughputHistory: View {
+    let samples: [Double?]
+    let maximum: Double
+    let tint: Color
+    let upload: Bool
+
+    var body: some View {
+        Canvas { context, size in
+            let baseline = size.height - 2
+            let plotWidth = max(1, size.width - 4)
+            let height = max(1, baseline - 3)
+            var guide = Path()
+            guide.move(to: CGPoint(x: 2, y: baseline))
+            guide.addLine(to: CGPoint(x: size.width - 2, y: baseline))
+            context.stroke(guide, with: .color(.secondary.opacity(0.22)), lineWidth: 0.7)
+
+            let slots = Array(samples.suffix(30))
+            var run: [CGPoint] = []
+            func drawRun() {
+                guard let first = run.first, let last = run.last else { return }
+                if run.count == 1 {
+                    context.fill(Path(ellipseIn: CGRect(x: first.x - 1.5, y: first.y - 1.5, width: 3, height: 3)),
+                                 with: .color(tint))
+                    return
+                }
+                var line = Path()
+                line.move(to: first)
+                for point in run.dropFirst() { line.addLine(to: point) }
+                var area = line
+                area.addLine(to: CGPoint(x: last.x, y: baseline))
+                area.addLine(to: CGPoint(x: first.x, y: baseline))
+                area.closeSubpath()
+                context.fill(area, with: .linearGradient(Gradient(colors: [tint.opacity(0.22), tint.opacity(0.035)]),
+                                                         startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: 0, y: baseline)))
+                context.stroke(line, with: .color(tint), style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+            }
+            for (index, sample) in slots.enumerated() {
+                guard let sample, sample.isFinite, sample >= 0 else {
+                    drawRun()
+                    run.removeAll(keepingCapacity: true)
+                    continue
+                }
+                let x = 2 + CGFloat(30 - slots.count + index) * plotWidth / 29
+                let y = baseline - CGFloat(min(1, sample / maximum)) * height
+                run.append(CGPoint(x: x, y: y))
+            }
+            drawRun()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(upload ? "近 30 秒上传速率" : "近 30 秒下载速率")
+        .accessibilityValue(samples.compactMap { $0 }.max().flatMap(TransferReadout.rate).map { "峰值 " + $0 } ?? "暂无采样")
+    }
+}
+
+private struct TransferTelemetryLabel: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(.primary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A single file's transfer progress, shared by the volume overview and the transfer inspector.
+struct TransferMeter: View {
+    let job: CloudTransferItem
+    var compact: Bool = false
+
+    private var fraction: Double? { TransferReadout.fraction(job) }
+    private var bytes: String {
+        let done = WorkspaceFormat.bytes(max(0, job.bytesDone))
+        return job.totalBytes.map { done + " / " + WorkspaceFormat.bytes($0) } ?? done
+    }
+    private var percentage: String? { fraction.map { "\(Int(($0 * 100).rounded(.down)))%" } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 5 : 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                DirectionLabel(upload: job.isUpload)
+                if !compact {
+                    Text(TransferReadout.label(job)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 3)
+                if let percentage {
+                    Text(verbatim: percentage).font(.system(size: compact ? 13 : 20, weight: .medium, design: .monospaced))
+                        .foregroundStyle(TransferReadout.tint(job))
+                }
+            }
+            ByteTrack(fraction: fraction, running: job.state == .running, color: TransferReadout.tint(job)).id(job.id)
+            if compact {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        Text(verbatim: bytes)
+                        if let rate { Text(verbatim: rate) }
+                    }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: bytes)
+                        if let rate { Text(verbatim: rate) }
+                    }
+                }
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 30) { telemetry }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 6) { telemetry }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .help(exactByteCount)
+    }
+
+    private var exactByteCount: String {
+        let done = max(0, job.bytesDone).formatted()
+        if let total = job.totalBytes, total >= 0 {
+            return "\(done) / \(total.formatted()) 字节"
+        }
+        return "\(done) 字节"
+    }
+
+    private var rate: String? {
+        job.state == .running ? TransferReadout.rate(job.speedBytesPerSecond) : nil
+    }
+
+    @ViewBuilder private var telemetry: some View {
+        let unitLabel = job.isUpload ? "已发送" : "已接收"
+        TransferTelemetryLabel(title: job.totalBytes == nil ? unitLabel : unitLabel + " / 总量", value: bytes)
+        if let rate { TransferTelemetryLabel(title: "传输速率", value: rate) }
+        if job.state == .running, let eta = TransferReadout.eta(job.estimatedSecondsRemaining) {
+            TransferTelemetryLabel(title: "预计剩余", value: eta)
+        }
+    }
+}
+
+@MainActor private final class QueueViewState: ObservableObject {
+    @Published var filter = TransferFilter.all
+    @Published var selectedID: UUID?
     @Published var renaming: CloudTransferItem?
     @Published var newName = ""
 }
 
-@MainActor
-struct TransfersPane: View {
+@MainActor struct TransfersPane: View {
     @ObservedObject var workspace: WorkspaceModel
     let readOnly: Bool
     let showFiles: () -> Void
     @StateObject private var local = QueueViewState()
 
-    private var visibleItems: [CloudTransferItem] { workspace.jobs.filter(local.filter.includes) }
+    private var visible: [CloudTransferItem] { workspace.jobs.filter(local.filter.includes) }
+    private var selected: CloudTransferItem? { visible.first { $0.id == local.selectedID } }
 
     var body: some View {
-        let items = visibleItems
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Picker("筛选传输", selection: $local.filter) {
-                    ForEach(TransferFilter.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                Spacer()
-                Button(action: showFiles) { Label("选择上传位置", systemImage: "folder") }
-                    .help("在应用文件浏览器中选择上传目录")
-            }.padding(.horizontal, 15).padding(.vertical, 9).background(.bar)
-            Divider()
-            if items.isEmpty {
-                WorkspacePlaceholder(symbol: workspace.jobs.isEmpty ? "arrow.up.arrow.down" : "line.3.horizontal.decrease",
-                                     title: workspace.jobs.isEmpty ? "还没有传输记录" : "没有符合筛选条件的传输",
-                                     detail: workspace.jobs.isEmpty ? "将文件拖入访达中的“123云盘”，即可在这里查看上传进度。" : "") { EmptyView() }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(items) { item in
-                    TransferRow(item: item, readOnly: readOnly, cancel: { workspace.cancel(item.id) },
-                                retry: { workspace.retry(item.id) },
-                                renameAndRetry: { local.newName = item.name; local.renaming = item })
-                }.listStyle(.inset)
+        GeometryReader { size in
+            VStack(alignment: .leading, spacing: 0) {
+                let peak = (workspace.uploadRateHistory + workspace.downloadRateHistory).compactMap { $0 }
+                    .filter { $0.isFinite && $0 >= 0 }.max()
+                let showHistory = size.size.width >= 650 && peak != nil
+                VStack(alignment: .trailing, spacing: 0) {
+                    HStack(spacing: 0) {
+                        throughput(upload: true, showHistory: showHistory, peak: max(1, peak ?? 1))
+                        Divider().frame(height: 43)
+                        throughput(upload: false, showHistory: showHistory, peak: max(1, peak ?? 1))
+                    }
+                    if showHistory {
+                        Text("近 30 秒").font(.caption2.monospacedDigit()).foregroundStyle(.secondary).padding(.trailing, 13)
+                    }
+                }
+                .padding(.vertical, 15).padding(.horizontal, 8)
+                Divider()
+                HStack {
+                    Picker("筛选传输", selection: $local.filter) {
+                        ForEach(TransferFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Spacer()
+                    Button(action: showFiles) { Label("选择上传位置", systemImage: "folder") }
+                        .help("在应用文件浏览器中选择目录").disabled(readOnly)
+                }
+                .controlSize(.small).padding(.horizontal, 15).padding(.vertical, 8).background(.bar)
+                Divider()
+                if visible.isEmpty {
+                    WorkspacePlaceholder(symbol: "arrow.up.arrow.down",
+                                         title: workspace.jobs.isEmpty ? "还没有传输记录" : "没有符合筛选条件的传输",
+                                         detail: workspace.jobs.isEmpty ? "向访达中的“123云盘”拷入文件，或打开尚未下载的云端文件，可在此查看进度。" : "") { EmptyView() }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(visible, selection: $local.selectedID) { job in
+                        row(job, spacious: size.size.width > 675)
+                            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                            .tag(job.id)
+                    }.listStyle(.inset)
+                    if let selected {
+                        Divider()
+                        details(selected).id(selected.id).transition(.opacity).padding(.horizontal, 20).padding(.vertical, 14).background(Workbench.inset)
+                    }
+                }
+                Divider()
+                HStack(spacing: 7) {
+                    Text("\(workspace.activeTransferCount) 项传输中")
+                    Text("·")
+                    Text("\(workspace.jobs.filter { $0.state == .queued }.count) 项等待")
+                    Spacer()
+                    Text("\(workspace.jobs.count) 条记录")
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
             }
-            Divider()
-            HStack(spacing: 7) {
-                Text("\(workspace.activeUploadCount) 项传输中")
-                Text("·")
-                Text("\(workspace.jobs.filter { $0.state == .queued }.count) 项等待")
-                Spacer()
-                Text("\(workspace.jobs.count) 条记录")
-            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.vertical, 7)
         }
-        .sheet(item: $local.renaming) { item in
-            VStack(alignment: .leading, spacing: 15) {
-                Text("更名后重新上传").font(.title3.weight(.semibold))
-                Text("请输入新的云端文件名，已有文件会保留。").font(.callout).foregroundStyle(.secondary)
-                TextField("云端文件名", text: $local.newName).textFieldStyle(.roundedBorder)
+        .mochiFeedback(local.selectedID)
+        .onChange(of: visible.map(\.id), initial: true) { _, ids in
+            if let id = local.selectedID, ids.contains(id) { return }
+            local.selectedID = visible.first(where: { $0.state == .running })?.id ?? ids.first
+        }
+        .sheet(item: $local.renaming) { job in
+            VStack(alignment: .leading, spacing: 14) {
+                Text("更名后重新上传").font(.headline)
+                Text("已有的云端文件会保留。").font(.callout).foregroundStyle(.secondary)
+                TextField("新的云端文件名", text: $local.newName).textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
                     Button("取消") { local.renaming = nil }.keyboardShortcut(.cancelAction)
                     Button("重新上传") {
                         local.renaming = nil
-                        workspace.retry(item.id, as: local.newName)
-                    }
-                    .keyboardShortcut(.defaultAction)
+                        workspace.retry(job.id, as: local.newName)
+                    }.keyboardShortcut(.defaultAction)
                     .disabled(readOnly || local.newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-            }.padding(22).frame(width: 360)
+            }.padding(20).frame(width: 360).buttonStyle(MochiButtonStyle())
         }
     }
 
-
-}
-
-private struct TransferRow: View {
-    let item: CloudTransferItem
-    let readOnly: Bool
-    let cancel: () -> Void
-    let retry: () -> Void
-    let renameAndRetry: () -> Void
-
-    private var title: String {
-        switch item.state {
-        case .queued: "等待上传"
-        case .running: progress == 1 ? "等待服务端确认" : "正在上传"
-        case .succeeded: item.isFinder && item.bytesDone == 0 ? "0 字节写入" : "已完成"
-        case .failed: "上传失败"
-        case .cancelled: "已取消"
-        }
-    }
-
-    private var tint: Color {
-        switch item.state {
-        case .queued, .cancelled: .secondary
-        case .running: .blue
-        case .succeeded: .teal
-        case .failed: .red
-        }
-    }
-
-    private var progress: Double? {
-        guard let total = item.totalBytes, total > 0 else { return nil }
-        return min(1, max(0, Double(item.bytesDone) / Double(total)))
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            FileGlyph(name: item.name, directory: false, side: 29)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
-                    Text(item.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(item.name)
-                    Spacer()
-                    Text(title).font(.caption.weight(.medium)).foregroundStyle(tint)
-                }
-                if item.state == .running || item.state == .queued {
-                    if let progress {
-                        ProgressView(value: progress).progressViewStyle(.linear)
-                            .accessibilityLabel("上传进度")
-                    } else if item.state == .running {
-                        ProgressView().progressViewStyle(.linear).accessibilityLabel("正在上传")
+    private func throughput(upload: Bool, showHistory: Bool, peak: Double) -> some View {
+        let active = workspace.jobs.filter { $0.state == .running && $0.isUpload == upload }
+        let samples = active.compactMap(\.speedBytesPerSecond)
+        let complete = !active.isEmpty && samples.count == active.count && samples.allSatisfy { $0.isFinite && $0 >= 0 }
+        let speed = complete ? TransferReadout.rate(samples.reduce(0, +)) : nil
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: upload ? "arrow.up.right" : "arrow.down.left")
+                .font(.system(size: 23, weight: .medium))
+                .foregroundStyle(upload ? Workbench.accent : TransferReadout.downloadColor)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(upload ? "上传速率" : "下载速率").font(.caption).foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let speed, let space = speed.firstIndex(of: " ") {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(verbatim: String(speed[..<space]))
+                                .font(.system(size: 27, weight: .medium, design: .monospaced))
+                            Text(verbatim: String(speed[speed.index(after: space)...]))
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        }
+                    } else {
+                        Text(verbatim: speed ?? "—").font(.system(size: 27, weight: .medium, design: .monospaced))
                     }
-                }
-                HStack(spacing: 6) {
-                    Text(item.isFinder ? "访达" : "MochiMount")
-                    Text("·")
-                    Text(item.totalBytes == nil ? WorkspaceFormat.bytes(item.bytesDone) : "\(WorkspaceFormat.bytes(item.bytesDone)) / \(WorkspaceFormat.bytes(item.totalBytes))")
-                    if let progress, item.state == .running {
-                        Text("·")
-                        Text(progress.formatted(.percent.precision(.fractionLength(0))))
-                    }
-                }
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                if item.isFinder && item.state == .failed {
-                    Text("请在发起操作的应用或访达中重新上传。").font(.caption).foregroundStyle(.secondary)
-                }
-                if !item.message.isEmpty {
-                    Text(item.message).font(.callout)
-                        .foregroundStyle(item.state == .failed ? Color.red : .secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(active.isEmpty ? "空闲" : "\(active.count) 项")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
-            if !item.isFinder && (item.state == .running || item.state == .queued) {
-                Button("取消", action: cancel).controlSize(.small)
-                    .accessibilityLabel("取消上传 \(item.name)")
-            } else if !item.isFinder && (item.state == .failed || item.state == .cancelled) {
-                Menu {
-                    Button("按原名重试", action: retry)
-                    Button("更名后重试…", action: renameAndRetry)
-                } label: { Text("重试") } primaryAction: { retry() }
-                .fixedSize().controlSize(.small)
-                .accessibilityLabel("重试上传 \(item.name)")
-                .disabled(readOnly)
-                .help(readOnly ? "关闭只读模式后可重试上传。" : "按原名重试，或使用新文件名。")
+            Spacer(minLength: 2)
+            if showHistory {
+                ThroughputHistory(samples: upload ? workspace.uploadRateHistory : workspace.downloadRateHistory,
+                                  maximum: peak, tint: upload ? Workbench.accent : TransferReadout.downloadColor, upload: upload)
+                    .frame(minWidth: 45, idealWidth: 102, maxWidth: 138).frame(height: 33)
+            }
+        }.padding(.horizontal, 13)
+    }
+
+    private func row(_ job: CloudTransferItem, spacious: Bool) -> some View {
+        let fraction = TransferReadout.fraction(job)
+        return HStack(spacing: 10) {
+            DirectionLabel(upload: job.isUpload).frame(width: 46, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(job.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(job.name)
+                Text(job.isFinder ? "访达" : "MochiMount").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            if job.state == .running {
+                VStack(alignment: .trailing, spacing: 5) {
+                    HStack {
+                        if let fraction {
+                            Text(verbatim: "\(Int((fraction * 100).rounded(.down)))%")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        } else { Text("传输中").font(.caption) }
+                        Spacer(minLength: 2)
+                        if spacious, let rate = TransferReadout.rate(job.speedBytesPerSecond) {
+                            Text(verbatim: rate).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                    ByteTrack(fraction: fraction, running: true, color: TransferReadout.tint(job))
+                }.frame(width: spacious ? 147 : 70)
+            } else {
+                Label(TransferReadout.label(job), systemImage: statusSymbol(job.state))
+                    .font(.caption).foregroundStyle(job.state == .failed ? Color.red : .secondary)
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 12)
+        .padding(.vertical, 4).contentShape(Rectangle())
+    }
+
+    private func statusSymbol(_ state: CloudTransferState) -> String {
+        switch state {
+        case .succeeded: "checkmark"
+        case .failed: "exclamationmark.circle"
+        case .queued: "clock"
+        case .cancelled: "xmark"
+        case .running: "arrow.left.arrow.right"
+        }
+    }
+
+    private func details(_ job: CloudTransferItem) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 9) {
+                FileGlyph(name: job.name, directory: false, side: 20)
+                Text(job.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if job.canCancel {
+                    Button(job.isUpload ? "取消上传" : "取消下载") { workspace.cancel(job.id) }.controlSize(.small)
+                } else if job.canRetry {
+                    Menu {
+                        Button("按原名重试") { workspace.retry(job.id) }
+                        Button("更名后重试…") { local.newName = job.name; local.renaming = job }
+                    } label: { Text("重试") } primaryAction: { workspace.retry(job.id) }
+                    .menuStyle(MochiMenuStyle()).controlSize(.small).disabled(readOnly)
+                }
+            }
+            TransferMeter(job: job)
+            if !job.message.isEmpty { Text(job.message).font(.callout).textSelection(.enabled).foregroundStyle(job.state == .failed ? Color.red : .secondary) }
+            if job.state == .failed && (job.isFinder || !job.isUpload) {
+                Text("请从发起传输的位置重试。").font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }

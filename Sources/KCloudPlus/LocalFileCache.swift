@@ -57,6 +57,7 @@ actor LocalFileCache {
     }
 
     func obtain(_ entry: DAVEntry, credentials: DAVAccessCredentials, pin: Bool = false,
+                willDownload: (@Sendable (Int64?) async -> Void)? = nil,
                 progress: @escaping @Sendable (Int64, Int64?) -> Void = { _, _ in }) async throws -> URL {
         let directory = try location(entry.url, credentials)
         guard !entry.isDirectory else { throw FileCacheError.notFile }
@@ -96,6 +97,8 @@ actor LocalFileCache {
         let generation = UUID()
         let temporary = directory.appendingPathComponent("incoming-" + generation.uuidString)
         defer { _ = Darwin.unlink(temporary.path) }
+        await willDownload?(current.size)
+        try Task.checkCancellation()
         try await LocalCacheDownload.fetch(current, credentials: credentials, to: temporary, progress: progress)
         guard chmod(temporary.path, 0o400) == 0 else { throw FileCacheError.unavailable }
         let digest = try await hashFile(temporary)

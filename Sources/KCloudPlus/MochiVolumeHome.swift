@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-@MainActor private final class FolderInteraction: ObservableObject {
-    @Published var hovering = false
-}
-
 /// The home window is a volume cover and a compact inspector. Files themselves live in Finder.
 @MainActor struct MochiVolumeHome: View {
     @ObservedObject var model: CloudModel
@@ -13,8 +9,6 @@ import SwiftUI
     let openTransfers: () -> Void
     let openSettings: () -> Void
     let requestDisable: () -> Void
-    @StateObject private var interaction = FolderInteraction()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let folder = Bundle.main.url(forResource: "VolumeFolder", withExtension: "png").flatMap(NSImage.init(contentsOf:))
     private var waitingForFinder: Bool { model.nativeFinderRegistered && !model.nativeFinderEnabled }
@@ -51,7 +45,7 @@ import SwiftUI
                         VStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 7) {
                                 Circle().fill(model.nativeFinderEnabled ? Color.green : Workbench.stone).frame(width: 6, height: 6)
-                                Text(stateTitle).foregroundStyle(.secondary).font(.callout)
+                                Text(stateTitle).foregroundStyle(.secondary).font(.callout).contentTransition(.opacity).mochiFeedback(stateTitle)
                             }
                             Text("123云盘")
                                 .font(.custom("Songti SC", fixedSize: narrow ? 48 : 58).weight(.bold))
@@ -62,7 +56,7 @@ import SwiftUI
                             HStack(spacing: 8) {
                                 Button(action: primaryAction) {
                                     Label(primaryTitle, systemImage: model.isConfigured ? "arrow.up.forward.square" : "link")
-                                }.buttonStyle(.borderedProminent).tint(Workbench.buttonFill).controlSize(.large).disabled(disabled)
+                                }.buttonStyle(MochiButtonStyle()).controlSize(.large).disabled(disabled)
                                 if model.isConfigured {
                                     Menu {
                                         Button("管理连接…", action: openConnection)
@@ -72,24 +66,19 @@ import SwiftUI
                                             Button("停用访达位置…", role: .destructive, action: requestDisable).disabled(disabled)
                                         }
                                     } label: { Image(systemName: "ellipsis").frame(width: 17) }
-                                    .menuIndicator(.hidden).fixedSize().help("访达位置操作").accessibilityLabel("访达位置操作")
+                                    .menuStyle(MochiMenuStyle()).fixedSize().help("访达位置操作").accessibilityLabel("访达位置操作")
                                 }
                             }.padding(.top, 22)
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                        Button(action: primaryAction) {
-                            Group {
-                                if let image = Self.folder {
-                                    Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-                                } else {
-                                    Image(systemName: "folder.fill").resizable().scaledToFit().foregroundStyle(Workbench.sand).padding(30)
-                                }
-                            }.offset(y: interaction.hovering && !reduceMotion ? -3 : 0)
-                                .frame(width: narrow ? 182 : min(geometry.size.width * 0.36, 315))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(disabled)
-                            .onHover { inside in
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { interaction.hovering = inside }
-                            }.accessibilityLabel(primaryTitle).help(primaryTitle)
+                        Group {
+                            if let image = Self.folder {
+                                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+                            } else {
+                                Image(systemName: "folder.fill").resizable().scaledToFit().foregroundStyle(Workbench.sand).padding(30)
+                            }
+                        }
+                        .frame(width: narrow ? 182 : min(geometry.size.width * 0.36, 315))
+                        .accessibilityHidden(true)
                     }
                     .padding(.top, narrow ? 27 : 41)
                     .padding(.bottom, narrow ? 28 : 36)
@@ -101,7 +90,7 @@ import SwiftUI
                             info("访问权限", model.isConfigured ? (model.savedReadOnly ? "只读" : "按云端授权读写") : "待连接")
                             info("闲置下载", model.savedFinderCacheHours == 24 ? "保留 24 小时" : "保留 \(model.savedFinderCacheHours / 24) 天")
                             info("最近检查", model.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "尚未检查")
-                            Button("调整偏好…", action: openSettings).buttonStyle(.link).padding(.top, 13)
+                            Button("调整偏好…", action: openSettings).buttonStyle(MochiButtonStyle()).controlSize(.small).padding(.top, 13)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         Rectangle().fill(Workbench.border).frame(width: 1).accessibilityHidden(true)
                         transferDetails.frame(maxWidth: .infinity, alignment: .leading)
@@ -135,16 +124,14 @@ import SwiftUI
         VStack(alignment: .leading, spacing: 0) {
             sectionHeading("文件传输")
             if let active {
-                Label(active.name, systemImage: "arrow.up.circle").lineLimit(1).truncationMode(.middle)
-                if let total = active.totalBytes, total > 0 {
-                    ProgressView(value: min(1, max(0, Double(active.bytesDone) / Double(total)))).padding(.top, 8)
-                }
+                Text(active.name).font(.callout).lineLimit(1).truncationMode(.middle)
+                TransferMeter(job: active, compact: true).padding(.top, 8)
             } else if let recent = workspace.jobs.first, recent.state == .failed {
-                Label("有上传需要处理", systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                Label("有传输需要处理", systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
             } else {
-                Label("当前没有上传任务", systemImage: "tray").font(.callout).foregroundStyle(.secondary)
+                Label("当前没有传输任务", systemImage: "tray").font(.callout).foregroundStyle(.secondary)
             }
-            Button("查看传输队列", action: openTransfers).buttonStyle(.link).padding(.top, 15)
+            Button("查看传输队列", action: openTransfers).buttonStyle(MochiButtonStyle()).controlSize(.small).padding(.top, 15)
         }
     }
 }
