@@ -18,7 +18,11 @@ struct CloudBreadcrumb: Identifiable, Equatable {
     var id: String { url.absoluteString }
 }
 
-enum CloudTransferState: String, Codable { case queued, running, succeeded, failed, cancelled }
+enum CloudTransferState: String, Codable {
+    case queued, running, paused, succeeded, failed, cancelled
+
+    var isTerminal: Bool { self == .succeeded || self == .failed || self == .cancelled }
+}
 
 struct CloudTransferItem: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -33,19 +37,58 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     var isUpload: Bool { direction != "download" }
     var speedBytesPerSecond: Double?
     var estimatedSecondsRemaining: Double?
-    fileprivate var supportsDownloadCancellation = false
-    var canCancel: Bool { !isFinder && (isUpload || supportsDownloadCancellation) && (state == .running || state == .queued) }
-    var canRetry: Bool { !isFinder && isUpload && (state == .failed || state == .cancelled) }
+    var uploadConfirmation: UploadConfirmation?
+    fileprivate var canStop = false
+    var canPause: Bool { !isFinder && (state == .queued || (state == .running && canStop && (isUpload || downloadEntry != nil))) }
+    var canResume: Bool { !isFinder && state == .paused && (isUpload || downloadEntry != nil) }
+    var canCancel: Bool { (state == .running && canStop) || (!isFinder && (state == .queued || state == .paused)) }
+    var canRetry: Bool { !isFinder && sourceWithdrawn != true && (isUpload || downloadEntry != nil) && (state == .failed || state == .cancelled) }
+    var canRemoveRecord: Bool { state.isTerminal }
 
     // Measured rates and running task handles are valid only in this process and attempt.
     private enum CodingKeys: String, CodingKey {
         case id, name, bytesDone, totalBytes, state, message, date, isFinder, direction, attempt, bookmark, file, directory, account
+        case downloadEntry, pinAfterDownload, uploadConfirmation, finalUploadURL, sourceWithdrawn
     }
     fileprivate var attempt: UUID?
     fileprivate var bookmark: Data?
     fileprivate var file: URL?
     fileprivate var directory: URL?
+    fileprivate var downloadEntry: DAVEntry?
+    fileprivate var pinAfterDownload: Bool?
+    fileprivate var finalUploadURL: URL?
+    fileprivate var sourceWithdrawn: Bool?
     fileprivate var account: String
+    fileprivate var itemID: String?
+    fileprivate var parentID: String?
+    fileprivate var conflictItemID: String?
+    fileprivate var issueKind: String?
+    fileprivate var retryKind: String?
+    fileprivate var resolvedBy: UUID?
+    fileprivate var operation: String?
+
+    fileprivate var finalFinderUploadID: String? {
+        guard isFinder, direction == "upload", state == .succeeded else { return nil }
+        let legacy = ["create", "modify", "move", "rename"].contains(operation ?? "") || conflictItemID != nil
+        guard uploadConfirmation != nil || (legacy && totalBytes == bytesDone) else { return nil }
+        return conflictItemID ?? itemID
+    }
+
+    var canCheckUpload: Bool {
+        isUpload && state == .succeeded && (uploadConfirmation?.bytes ?? totalBytes) != nil &&
+            (isFinder ? finalFinderUploadID != nil : (finalUploadURL != nil || directory != nil))
+    }
+}
+
+struct RecentUpload: Identifiable, Codable, Equatable {
+    let id: UUID
+    let name: String
+    let date: Date
+    let bytes: Int64
+    let confirmation: UploadConfirmation?
+    fileprivate var finderItem: String?
+    fileprivate var remote: URL?
+    var isFinder: Bool { finderItem != nil }
 }
 
 private struct FinderActivity: Decodable {
@@ -57,6 +100,15 @@ private struct FinderActivity: Decodable {
     let message: String
     let started: Double
     let direction: String?
+    let cancellable: Bool?
+    let itemID: String?
+    let parentID: String?
+    let conflictItemID: String?
+    let issueKind: String?
+    let retryKind: String?
+    let resolvedBy: UUID?
+    let operation: String?
+    let uploadConfirmation: UploadConfirmation?
 }
 
 private struct TransferSampleKey: Hashable {
@@ -186,6 +238,7 @@ struct FinderActivityPollSchedule {
 
 @MainActor
 final class WorkspaceModel: ObservableObject {
+    let cache = CacheShelf()
     @Published private(set) var entries: [CloudRemoteEntry] = []
     @Published private(set) var breadcrumbs: [CloudBreadcrumb] = []
     @Published private(set) var isListing = false
@@ -195,6 +248,32 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var usedBytes: Int64?
     @Published private(set) var availableBytes: Int64?
     @Published private(set) var jobs: [CloudTransferItem] = []
+    @Published private(set) var syncIssues: [SyncIssue] = []
+    @Published private(set) var clearedSyncIssues: [ClearedSyncIssue] = []
+    @Published var selectedIssueID: String?
+    @Published private(set) var issueActionMessage = ""
+    @Published private(set) var notificationStatusText = "已关闭"
+    @Published private(set) var finderDiskUsage: CacheDiskUsage?
+    @Published private(set) var appDiskUsage: CacheDiskUsage?
+    @Published private(set) var cacheUsageBusy = false
+    @Published private(set) var cacheUsageMessage = ""
+    var combinedCacheUsage: CacheDiskUsage? {
+        let snapshots = [finderDiskUsage, appDiskUsage].compactMap { $0 }
+        guard !snapshots.isEmpty else { return nil }
+        return CacheDiskUsage(heldBytes: snapshots.reduce(0) { $0 + $1.heldBytes },
+                              reclaimableBytes: snapshots.reduce(0) { $0 + $1.reclaimableBytes },
+                              protectedBytes: snapshots.reduce(0) { $0 + $1.protectedBytes },
+                              isPartial: snapshots.contains(where: \.isPartial) || (cloud.nativeFinderEnabled && snapshots.count < 2))
+    }
+    @Published private(set) var recentUploads: [RecentUpload] = []
+    @Published private(set) var uploadCopyStatus: [UUID: UploadCopyResult] = [:]
+    @Published private(set) var uploadCopiesBusy = false
+    @Published private(set) var releasingUploadCopies = false
+    @Published private(set) var uploadCopySummary = ""
+    @Published private(set) var cloudUploadChecks: [UUID: UploadCloudCheck] = [:]
+    @Published private(set) var checkingUploadIDs: Set<UUID> = []
+    @Published var requestedTransferID: UUID?
+    var failureNotificationsEnabled: Bool { cloud.issueNotificationsEnabled }
     @Published private var isMutating = false
     var busy: Bool { isListing || isMutating || cloud.isBusy }
     var hasManagedWork: Bool { !downloads.isEmpty || managed.contains { $0.state == .queued || $0.state == .running } }
@@ -205,9 +284,10 @@ final class WorkspaceModel: ObservableObject {
             managed[index].message = "退出前已取消。"
         }
         let current = runner
+        uploadStop = .cancel
         current?.cancel()
         let pendingDownloads = Array(downloads.keys)
-        for key in pendingDownloads { requestCancellation(key) }
+        for key in pendingDownloads { requestDownloadStop(key, as: .cancel) }
         saveHistory(); publishJobs()
         await current?.value
         for key in pendingDownloads where downloads[key] != nil {
@@ -230,17 +310,31 @@ final class WorkspaceModel: ObservableObject {
 
     private let cloud: CloudModel
     private let historyFile: URL
+    private let hiddenFinderFile: URL
+    private let archivedIssueFile: URL
+    private let recentUploadFile: URL
+    private var archivedIssues: [String: ClearedSyncIssueLog] = [:]
+    private var managedRecentUploads: [String: [RecentUpload]] = [:]
+    private let notifications = SyncIssueNotifications()
+    private var issueAction: Task<Void, Never>?
+    private var cacheUsageTask: Task<Void, Never>?
+    private var uploadCopiesTask: Task<Void, Never>?
+    private var notificationSettingsTask: Task<Void, Never>?
+    private var hiddenFinder: [String: Set<UUID>] = [:]
     private var account: String?
     private var managed: [CloudTransferItem] = []
     private var finder: [CloudTransferItem] = []
     private var runner: Task<Void, Never>?
     private var runningID: UUID?
+    private enum Stop { case pause, cancel }
+    private var uploadStop: Stop?
     private struct DownloadKey: Hashable {
         let account: String
         let id: UUID
     }
     private struct DownloadLifetime {
         var cancel: (@MainActor () -> Void)?
+        var stop: Stop?
         var waiters: [CheckedContinuation<Void, Never>] = []
     }
     private var downloads: [DownloadKey: DownloadLifetime] = [:]
@@ -254,11 +348,28 @@ final class WorkspaceModel: ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
     private var activityPoll: Task<Void, Never>?
     private var lastActivity = Data()
+    private var pendingFinderStops: Set<UUID> = []
+    private var readInitialFinderSnapshot = false
+    private var notificationSelection: String?
     private var activitySchedule = FinderActivityPollSchedule()
     init(cloud: CloudModel, historyFile: URL? = nil) {
         self.cloud = cloud
         self.historyFile = historyFile ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("KCloud+/uploads.json")
+        hiddenFinderFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("hidden-finder-transfers.json")
+        archivedIssueFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("archived-sync-issues.json")
+        recentUploadFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("recent-cloud-uploads.json")
+        if let bytes = try? Data(contentsOf: hiddenFinderFile),
+           let hidden = try? JSONDecoder().decode([String: Set<UUID>].self, from: bytes) { hiddenFinder = hidden }
+        if let bytes = try? Data(contentsOf: archivedIssueFile) {
+            let decoder = JSONDecoder()
+            if let archived = try? decoder.decode([String: ClearedSyncIssueLog].self, from: bytes) { archivedIssues = archived }
+            else if let legacy = try? decoder.decode([String: Set<String>].self, from: bytes) {
+                archivedIssues = legacy.mapValues { ClearedSyncIssueLog(previousKeys: $0) }
+            }
+        }
+        if let bytes = try? Data(contentsOf: recentUploadFile),
+           let recent = try? JSONDecoder().decode([String: [RecentUpload]].self, from: bytes) { managedRecentUploads = recent }
         if let data = try? Data(contentsOf: self.historyFile),
            let stored = try? JSONDecoder().decode([CloudTransferItem].self, from: data) {
             managed = stored.filter { !$0.isFinder }.map {
@@ -275,7 +386,10 @@ final class WorkspaceModel: ObservableObject {
         }
         synchronizeAccount()
         cloud.objectWillChange.debounce(for: .milliseconds(30), scheduler: RunLoop.main)
-            .sink { [weak self] _ in self?.synchronizeAccount() }.store(in: &subscriptions)
+            .sink { [weak self] _ in
+                self?.synchronizeAccount()
+                self?.rebuildIssues()
+            }.store(in: &subscriptions)
         DistributedNotificationCenter.default().publisher(for: .init("app.kcloudplus.desktop.upload-changed"))
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.readFinderActivity(onNotification: true) }
             .store(in: &subscriptions)
@@ -294,6 +408,18 @@ final class WorkspaceModel: ObservableObject {
         guard new != account else { return }
         let prior = account
         account = new
+        issueAction?.cancel()
+        issueAction = nil
+        cacheUsageTask?.cancel()
+        cacheUsageTask = nil
+        uploadCopiesTask?.cancel()
+        uploadCopiesTask = nil
+        recentUploads = []; uploadCopyStatus = [:]; uploadCopiesBusy = false; releasingUploadCopies = false; uploadCopySummary = ""
+        checkingUploadIDs = []; cloudUploadChecks = [:]; requestedTransferID = nil
+        finderDiskUsage = nil; appDiskUsage = nil; cacheUsageBusy = false; cacheUsageMessage = ""
+        selectedIssueID = nil; issueActionMessage = ""
+        notificationSelection = nil
+        notifications.clear()
         meters.removeAll()
         rateHistory = TransferRateHistory()
         listingID = UUID()
@@ -301,8 +427,15 @@ final class WorkspaceModel: ObservableObject {
         if let prior {
             // Tasks from a removed or replaced profile must never run on another account.
             // The row disappears for the new account, but cancellation and cleanup still belong to the old task.
-            for key in downloads.keys.filter({ $0.account == prior }) { requestCancellation(key) }
+            for key in downloads.keys.filter({ $0.account == prior }) { requestDownloadStop(key, as: .cancel) }
+            cache.reset()
             managed.removeAll { $0.account == prior }
+            hiddenFinder.removeValue(forKey: prior)
+            saveHiddenFinder()
+            archivedIssues.removeValue(forKey: prior)
+            save(archivedIssues, to: archivedIssueFile)
+            managedRecentUploads.removeValue(forKey: prior)
+            save(managedRecentUploads, to: recentUploadFile)
             saveHistory()
         }
         isListing = false; isMutating = false
@@ -310,11 +443,13 @@ final class WorkspaceModel: ObservableObject {
         usedBytes = nil; availableBytes = nil; lastQuota = nil
         activityPoll?.cancel()
         lastActivity = Data()
+        pendingFinderStops.removeAll()
+        readInitialFinderSnapshot = false
         activitySchedule.requestRefresh()
         if new != nil, let url = URL(string: cloud.savedEndpoint) {
             breadcrumbs = [CloudBreadcrumb(url: url, name: "授权目录")]
         } else { breadcrumbs = [] }
-        publishJobs()
+        publishJobs(silentIssues: true)
     }
 
     func refresh() {
@@ -427,40 +562,130 @@ final class WorkspaceModel: ObservableObject {
     func retry(_ id: UUID) { retry(id, as: nil) }
     func retry(_ id: UUID, as name: String) { retry(id, as: Optional(name)) }
     private func retry(_ id: UUID, as name: String?) {
-        guard !cloud.savedReadOnly, let index = managed.firstIndex(where: { $0.id == id && $0.account == account }),
-              managed[index].canRetry else { return }
+        guard let index = managedIndex(id), managed[index].canRetry else { return }
+        if !managed[index].isUpload { guard name == nil else { return }; restartDownload(managed[index]); return }
+        guard !cloud.savedReadOnly else { return }
         if let name { managed[index].name = name }
-        managed[index].bytesDone = 0; managed[index].state = .queued; managed[index].message = ""
+        queueUpload(index)
+    }
+
+    func pause(_ id: UUID) { stop(id, as: .pause) }
+    func cancel(_ id: UUID) {
+        if let row = finder.first(where: { $0.id == id }), row.canCancel {
+            cancelFinderDownload(row)
+        } else { stop(id, as: .cancel) }
+    }
+
+    private func cancelFinderDownload(_ row: CloudTransferItem) {
+        guard row.account == account, !row.isUpload, pendingFinderStops.insert(row.id).inserted else { return }
+        publishJobs()
+        Task {
+            do { try await NativeProviderHost.cancelDownload(account: row.account, id: row.id) }
+            catch {
+                if row.account == account, let index = finder.firstIndex(where: { $0.id == row.id }) {
+                    pendingFinderStops.remove(row.id)
+                    finder[index].message = error.localizedDescription
+                    publishJobs()
+                }
+            }
+            if row.account == account { refreshFinderActivity() }
+        }
+    }
+
+    private func stop(_ id: UUID, as intent: Stop) {
+        guard let index = managedIndex(id), let row = jobs.first(where: { $0.id == id }),
+              intent == .pause ? row.canPause : row.canCancel else { return }
+        switch managed[index].state {
+        case .running where !row.isUpload:
+            managed[index].message = intent == .pause ? "正在暂停下载…" : "正在取消下载…"
+            requestDownloadStop(DownloadKey(account: row.account, id: id), as: intent)
+        case .running:
+            guard runningID == id, uploadStop == nil else { return }
+            uploadStop = intent
+            managed[index].message = intent == .pause ? "正在暂停并清理上传暂存…" : "正在取消并清理上传暂存…"
+            runner?.cancel()
+        case .queued, .paused:
+            managed[index].state = intent == .pause ? .paused : .cancelled
+            managed[index].message = intent == .pause ? "已暂停等待中的任务。" : "已取消任务。"
+        default: return
+        }
+        saveHistory(); publishJobs()
+    }
+
+    func resume(_ id: UUID) {
+        guard let index = managedIndex(id), managed[index].canResume else { return }
+        if managed[index].isUpload {
+            guard !cloud.savedReadOnly else { return }
+            queueUpload(index)
+        } else {
+            restartDownload(managed[index])
+        }
+    }
+
+    private func managedIndex(_ id: UUID) -> Int? { managed.firstIndex { $0.id == id && $0.account == account } }
+
+    private func queueUpload(_ index: Int) {
+        managed[index].bytesDone = 0
+        managed[index].attempt = nil
+        managed[index].state = .queued
+        managed[index].message = ""
+        managed[index].uploadConfirmation = nil
+        managed[index].finalUploadURL = nil
+        cloudUploadChecks.removeValue(forKey: managed[index].id)
         saveHistory(); publishJobs(); startNext()
     }
 
-    func cancel(_ id: UUID) {
-        guard let index = managed.firstIndex(where: { $0.id == id && $0.account == account }) else { return }
-        if !managed[index].isUpload {
-            let key = DownloadKey(account: managed[index].account, id: id)
-            guard managed[index].state == .running, downloads[key]?.cancel != nil else { return }
-            managed[index].message = "正在取消下载…"
-            requestCancellation(key)
-        } else if runningID == id {
-            managed[index].message = "正在取消并检查临时文件…"
-            runner?.cancel()
-        } else if managed[index].state == .queued {
-            managed[index].state = .cancelled
-            managed[index].message = "已从等待队列取消。"
+    private func restartDownload(_ item: CloudTransferItem) {
+        guard let entry = item.downloadEntry else { return }
+        if !cache.perform(item.pinAfterDownload == true ? .pin : .open, entry: entry, model: cloud,
+                          workspace: self, resuming: item.id) {
+            update(item.id) { $0.message = "应用离线库正在处理另一项操作。请完成该操作后再继续。" }
+            saveHistory()
         }
-        saveHistory(); publishJobs()
+    }
+
+    func removeRecord(_ id: UUID) {
+        guard let item = jobs.first(where: { $0.id == id }), item.canRemoveRecord, item.account == account else { return }
+        if item.isFinder {
+            hiddenFinder[item.account, default: []].insert(id)
+            saveHiddenFinder()
+        } else {
+            rememberAppUploads([item])
+            managed.removeAll { $0.id == id && $0.account == item.account }
+            saveHistory()
+        }
+        cloudUploadChecks.removeValue(forKey: id)
+        publishJobs()
+    }
+
+    func clearCompletedTransfers() {
+        guard let account else { return }
+        let completed = jobs.filter { $0.state == .succeeded || $0.state == .cancelled }
+        let local = Set(completed.filter { !$0.isFinder }.map(\.id))
+        let native = completed.filter(\.isFinder).map(\.id)
+        if !local.isEmpty {
+            rememberAppUploads(completed.filter { !$0.isFinder })
+            managed.removeAll { $0.account == account && local.contains($0.id) }
+            saveHistory()
+        }
+        if !native.isEmpty {
+            hiddenFinder[account, default: []].formUnion(native)
+            saveHiddenFinder()
+        }
+        for id in completed.map(\.id) { cloudUploadChecks.removeValue(forKey: id) }
+        publishJobs()
     }
 
     private func startNext() {
         guard runner == nil, let job = managed.last(where: { $0.account == account && $0.isUpload && $0.state == .queued }),
               let file = job.file, let dir = job.directory else { return }
         runningID = job.id
+        uploadStop = nil
         let attempt = UUID()
         update(job.id) { $0.state = .running; $0.attempt = attempt }
-        saveHistory()
         runner = Task { [self] in
             defer {
-                runningID = nil; runner = nil
+                runningID = nil; runner = nil; uploadStop = nil
                 saveHistory(); publishJobs(); startNext()
             }
             do {
@@ -471,33 +696,49 @@ final class WorkspaceModel: ObservableObject {
                 var stale = false
                 let source: URL
                 if let bookmark = job.bookmark {
-                    source = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
+                    do {
+                        source = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
+                                         relativeTo: nil, bookmarkDataIsStale: &stale)
+                    } catch {
+                        if ManagedUpload.missingLocalFile(error) { throw ManagedUploadError.sourceRemoved }
+                        throw error
+                    }
                 } else { source = file }
                 let accessing = source.startAccessingSecurityScopedResource()
                 defer { if accessing { source.stopAccessingSecurityScopedResource() } }
                 if stale, let renewed = try? source.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil) {
                     update(job.id) { $0.bookmark = renewed }
                 }
-                try await sendUpload(job: job, file: source, directory: dir, credentials: c, attempt: attempt)
+                let final = try await sendUpload(job: job, file: source, directory: dir, credentials: c, attempt: attempt)
+                let confirmation = UploadConfirmation(final)
                 update(job.id) { item in
                     item.state = .succeeded
-                    if let total = item.totalBytes { item.bytesDone = total }
-                    item.message = "服务器已确认目标文件及其大小。"
+                    item.totalBytes = final.size
+                    if let size = final.size { item.bytesDone = size }
+                    item.uploadConfirmation = confirmation
+                    item.finalUploadURL = final.url
+                    item.message = ""
                 }
+                if let completed = managed.first(where: { $0.id == job.id }) { rememberAppUploads([completed]) }
                 if dir == breadcrumbs.last?.url && !isMutating && cloud.savedConnectionID == c.connectionID { lastQuota = nil; refresh() }
             } catch {
                 update(job.id) { item in
                     if error is CancellationError {
-                        item.state = .cancelled; item.message = "上传已取消。"
+                        item.state = uploadStop == .pause ? .paused : .cancelled
+                        item.message = uploadStop == .pause ? "已暂停。继续时将从头发送文件。" : "上传已取消。"
+                    } else if case ManagedUploadError.sourceRemoved = error {
+                        item.state = .cancelled; item.message = error.localizedDescription
+                        item.sourceWithdrawn = true
                     } else {
                         item.state = .failed; item.message = error.localizedDescription
                     }
                 }
             }
         }
+        saveHistory(); publishJobs()
     }
 
-    private func sendUpload(job: CloudTransferItem, file: URL, directory: URL, credentials: DAVAccessCredentials, attempt: UUID) async throws {
+    private func sendUpload(job: CloudTransferItem, file: URL, directory: URL, credentials: DAVAccessCredentials, attempt: UUID) async throws -> DAVEntry {
         let (samples, producer) = AsyncStream<(Int64, Int64)>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let observer = Task {
             for await (done, total) in samples {
@@ -508,9 +749,10 @@ final class WorkspaceModel: ObservableObject {
                 }
             }
         }
+        let final: DAVEntry
         do {
-            try await ManagedUpload.send(file: file, name: job.name, directory: directory, credentials: credentials,
-                                         attempt: attempt) { done, total in producer.yield((done, total)) }
+            final = try await ManagedUpload.send(file: file, name: job.name, directory: directory, credentials: credentials,
+                                                 attempt: attempt) { done, total in producer.yield((done, total)) }
         } catch {
             producer.finish()
             await observer.value
@@ -519,6 +761,7 @@ final class WorkspaceModel: ObservableObject {
         producer.finish()
         // Publish the final byte acknowledgement before the row becomes terminal.
         await observer.value
+        return final
     }
 
     private func update(_ id: UUID, _ action: (inout CloudTransferItem) -> Void) {
@@ -527,11 +770,12 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func recordDownload(id: UUID, account key: String, name: String, state: CloudTransferState, bytesDone: Int64,
-                        totalBytes: Int64?, message: String = "") {
+                        totalBytes: Int64?, message: String = "", entry: DAVEntry? = nil, pin: Bool? = nil) {
         synchronizeAccount()
         let transfer = DownloadKey(account: key, id: id)
-        if state != .running && state != .queued { releaseDownload(transfer) }
-        guard key == account, !name.isEmpty, state != .queued else { return }
+        let paused = state == .cancelled && downloads[transfer]?.stop == .pause
+        if state.isTerminal { releaseDownload(transfer) }
+        guard key == account, !name.isEmpty, state == .running || state.isTerminal else { return }
         let existing = managed.firstIndex { $0.id == id && $0.account == key && !$0.isUpload }
         if let existing, managed[existing].state != .running { return }
         let index: Int
@@ -542,11 +786,26 @@ final class WorkspaceModel: ObservableObject {
         }
         managed[index].bytesDone = max(managed[index].bytesDone, bytesDone)
         if let totalBytes, totalBytes >= 0 { managed[index].totalBytes = totalBytes }
-        managed[index].state = state
-        if !message.isEmpty { managed[index].message = message }
+        if let entry { managed[index].downloadEntry = entry }
+        if let pin { managed[index].pinAfterDownload = pin }
+        managed[index].state = paused ? .paused : state
+        if paused { managed[index].message = "已暂停。继续时将重新请求文件。" }
+        else if !message.isEmpty { managed[index].message = message }
         if state == .running, downloads[transfer] == nil { downloads[transfer] = DownloadLifetime() }
         if existing == nil || state != .running { saveHistory() }
         publishJobs()
+    }
+
+    func beginDownloadResume(id: UUID, account key: String) -> Bool {
+        guard key == account, cloud.savedConnectionID == key, let index = managedIndex(id),
+              !managed[index].isUpload, managed[index].canResume || managed[index].canRetry else { return false }
+        managed[index].state = .running
+        managed[index].attempt = UUID()
+        managed[index].bytesDone = 0
+        managed[index].message = ""
+        downloads[DownloadKey(account: key, id: id)] = DownloadLifetime()
+        saveHistory(); publishJobs()
+        return true
     }
 
     func finishCancelledDownloadIfActive(id: UUID, account: String, name: String) {
@@ -560,14 +819,15 @@ final class WorkspaceModel: ObservableObject {
     func registerDownloadCancellation(id: UUID, cancel: @escaping @MainActor () -> Void) {
         guard let account else { return }
         let key = DownloadKey(account: account, id: id)
-        guard downloads[key] != nil else { return }
+        guard let lifetime = downloads[key], lifetime.stop == nil else { return }
         downloads[key]?.cancel = cancel
         publishJobs()
     }
 
-    private func requestCancellation(_ key: DownloadKey) {
+    private func requestDownloadStop(_ key: DownloadKey, as intent: Stop) {
         let action = downloads[key]?.cancel
         downloads[key]?.cancel = nil
+        if downloads[key]?.stop == nil { downloads[key]?.stop = intent }
         action?()
     }
 
@@ -578,20 +838,31 @@ final class WorkspaceModel: ObservableObject {
     private func saveHistory() {
         var retained = 0
         managed = managed.filter { item in
-            if item.state == .running || item.state == .queued { return true }
+            if !item.state.isTerminal { return true }
             retained += 1; return retained <= 100
         }
-        do {
-            let parent = historyFile.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode(managed).write(to: historyFile, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: historyFile.path)
-        } catch { listingMessage = "无法保存本地传输记录。\(error.localizedDescription)" }
+        save(managed, to: historyFile)
     }
 
-    private func publishJobs() {
+    private func saveHiddenFinder() { save(hiddenFinder, to: hiddenFinderFile) }
+
+    private func save<Value: Encodable>(_ value: Value, to file: URL) {
+        do { try write(value, to: file) }
+        catch { listingMessage = "无法保存本地传输记录。\(error.localizedDescription)" }
+    }
+
+    private func write<Value: Encodable>(_ value: Value, to file: URL) throws {
+        let parent = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(value).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    private func publishJobs(silentIssues: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
-        let rows = managed.filter { $0.account == account } + finder
+        let rows = managed.filter { $0.account == account } + finder.filter {
+            !(hiddenFinder[$0.account]?.contains($0.id) == true && $0.state.isTerminal)
+        }
         var active: [TransferSampleKey: TransferRateMeter] = [:]
         let next = rows.map { row -> CloudTransferItem in
             guard row.state == .running else { return row }
@@ -601,11 +872,22 @@ final class WorkspaceModel: ObservableObject {
             meter.observe(bytes: item.bytesDone, at: now)
             (item.speedBytesPerSecond, item.estimatedSecondsRemaining) = meter.estimates(total: item.totalBytes, at: now)
             active[key] = meter
-            item.supportsDownloadCancellation = !item.isFinder && !item.isUpload && downloads[DownloadKey(account: item.account, id: item.id)]?.cancel != nil
+            if item.isFinder {
+                if pendingFinderStops.contains(item.id) {
+                    item.canStop = false
+                    item.message = "正在请求访达停止本次下载…"
+                }
+            } else {
+                item.canStop = item.isUpload
+                    ? runningID == item.id && uploadStop == nil
+                    : downloads[DownloadKey(account: item.account, id: item.id)]?.cancel != nil
+            }
             return item
         }.sorted { $0.date > $1.date }
         meters = active
         if jobs != next { jobs = next }
+        updateRecentUploads()
+        rebuildIssues(silent: silentIssues)
     }
 
     func refreshFinderActivity() {
@@ -627,11 +909,401 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func updateFinder(_ activity: [FinderActivity], account key: String) {
+        pendingFinderStops.formIntersection(activity.filter { $0.state == .running }.map(\.id))
+        let present = Set(activity.map(\.id))
+        if let hidden = hiddenFinder[key], !hidden.isSubset(of: present) {
+            hiddenFinder[key] = hidden.intersection(present)
+            saveHiddenFinder()
+        }
         finder = activity.map {
             CloudTransferItem(id: $0.id, name: $0.name, bytesDone: max(0, $0.done), totalBytes: $0.total.flatMap { $0 >= 0 ? $0 : nil }, state: $0.state,
                               message: $0.message, date: Date(timeIntervalSince1970: $0.started / 1000),
-                              isFinder: true, direction: $0.direction, account: key)
+                              isFinder: true, direction: $0.direction, uploadConfirmation: $0.uploadConfirmation,
+                              canStop: $0.cancellable == true && $0.direction == "download",
+                              account: key, itemID: $0.itemID, parentID: $0.parentID, conflictItemID: $0.conflictItemID,
+                              issueKind: $0.issueKind, retryKind: $0.retryKind,
+                              resolvedBy: $0.resolvedBy, operation: $0.operation)
         }
-        publishJobs()
+        publishJobs(silentIssues: !readInitialFinderSnapshot)
+        readInitialFinderSnapshot = true
+    }
+}
+
+extension WorkspaceModel {
+    private var issueRows: [CloudTransferItem] {
+        (managed.filter { $0.account == account } + finder).sorted { $0.date > $1.date }
+    }
+
+    private func issueGroup(_ row: CloudTransferItem) -> String {
+        let direction = row.operation ?? (row.isUpload ? "upload" : "download")
+        if row.isFinder {
+            return "finder:\(direction):\(row.itemID ?? row.parentID.map { $0 + "/" + row.name } ?? row.id.uuidString)"
+        }
+        return "app:\(direction):" + row.id.uuidString
+    }
+
+    private func issueOperation(_ row: CloudTransferItem) -> String {
+        switch row.issueKind {
+        case "conflictCopy": return "同步冲突"
+        case "warning": return "备份待检查"
+        default: break
+        }
+        switch row.operation {
+        case "createFolder": return "新建文件夹"
+        case "delete": return "删除"
+        case "move": return "移动"
+        case "rename": return "改名"
+        case "metadata": return "更新文件信息"
+        default: return row.isUpload ? "上传" : "下载"
+        }
+    }
+
+    private func rebuildIssues(silent: Bool = false) {
+        guard let account else {
+            if !syncIssues.isEmpty { syncIssues = [] }
+            if !clearedSyncIssues.isEmpty { clearedSyncIssues = [] }
+            return
+        }
+        var cleared = archivedIssues[account] ?? ClearedSyncIssueLog()
+        var next: [SyncIssue] = []
+        if let date = cloud.authorizationFailureDate {
+            next.append(SyncIssue(id: "authorization", name: "123 云盘授权", sourceTitle: "连接管理", operationTitle: "授权检查",
+                                  date: date, reason: cloud.healthMessage, isAuthorization: true,
+                                  eventKey: "authorization:\(date.timeIntervalSince1970)", notificationGroup: "authorization", jobID: nil))
+        }
+        var nativeSeen = Set<String>()
+        for row in issueRows {
+            let needsReview = row.conflictItemID != nil || row.issueKind == "conflictCopy" || row.issueKind == "warning"
+            let group = issueGroup(row)
+            if row.isFinder && !needsReview && (row.state == .failed || row.state == .succeeded),
+               !nativeSeen.insert(group).inserted { continue }
+            guard row.resolvedBy == nil, row.state == .failed || needsReview else { continue }
+            let id = "transfer:" + row.id.uuidString
+            let event = id + (row.attempt.map { ":" + $0.uuidString } ?? "")
+            let retry = row.isFinder ? row.retryKind != nil : row.canRetry
+            let reveal = row.isFinder ? row.itemID != nil || row.parentID != nil : row.file != nil
+            next.append(SyncIssue(id: id, name: row.name, sourceTitle: row.isFinder ? "访达" : "MochiMount",
+                                  operationTitle: issueOperation(row),
+                                  date: row.date, reason: row.message.isEmpty ? "传输未能完成。" : row.message,
+                                  canRetry: retry && (!row.isUpload || !cloud.savedReadOnly),
+                                  canReveal: reveal, canOpenConflict: row.conflictItemID != nil,
+                                  eventKey: event, notificationGroup: group, jobID: row.id))
+        }
+        next.sort { $0.date > $1.date }
+        // v0.2 kept the hidden event keys without the display metadata.
+        let room = max(0, 400 - cleared.records.count)
+        let old = next.filter { cleared.previousKeys.contains($0.eventKey) }.prefix(room)
+        if !old.isEmpty {
+            cleared.insert(old.map { ClearedSyncIssue($0, clearedAt: nil) })
+            archivedIssues[account] = cleared
+            save(archivedIssues, to: archivedIssueFile)
+        }
+        if clearedSyncIssues != cleared.records { clearedSyncIssues = cleared.records }
+        let keys = cleared.keys
+        next.removeAll { keys.contains($0.eventKey) }
+        if next != syncIssues {
+            let previous = Set(syncIssues.map(\.eventKey))
+            syncIssues = next
+            if !silent, failureNotificationsEnabled {
+                for issue in next where !previous.contains(issue.eventKey) { notifications.post(issue, account: account) }
+            }
+        }
+        if let selection = notificationSelection, next.contains(where: { $0.id == selection }) {
+            notificationSelection = nil
+            selectedIssueID = selection
+        }
+    }
+
+    func clearIssues(_ events: Set<String>) {
+        guard let account, cloud.savedConnectionID == account else { return }
+        let current = syncIssues.filter { events.contains($0.eventKey) }
+        guard !current.isEmpty else { return }
+        let date = Date()
+        var next = archivedIssues
+        next[account, default: ClearedSyncIssueLog()].insert(current.map { ClearedSyncIssue($0, clearedAt: date) })
+        do {
+            try write(next, to: archivedIssueFile)
+            archivedIssues = next
+            rebuildIssues(silent: true)
+            issueActionMessage = "已清除 \(current.count) 项同步问题。"
+        } catch {
+            issueActionMessage = "未能保存清除记录。\(error.localizedDescription)"
+        }
+    }
+
+    func retryIssue(_ issue: SyncIssue) {
+        guard issue.canRetry, let id = issue.jobID, let row = issueRows.first(where: { $0.id == id }) else { return }
+        if row.isFinder {
+            runIssueAction(issue, confirmation: "已向访达请求重试。") { key in
+                try await NativeProviderHost.retryIssue(account: key, job: id)
+            }
+        } else {
+            retry(id)
+            if jobs.first(where: { $0.id == id })?.state != .failed { issueActionMessage = "已加入传输队列。" }
+        }
+    }
+
+    func revealIssue(_ issue: SyncIssue) {
+        guard issue.canReveal, let id = issue.jobID, let row = issueRows.first(where: { $0.id == id }) else { return }
+        if row.isFinder {
+            runIssueAction(issue) { key in try await NativeProviderHost.revealIssue(account: key, job: id, conflict: false) }
+        } else {
+            do {
+                var stale = false
+                let path = try row.bookmark.map { try URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI],
+                                                         relativeTo: nil, bookmarkDataIsStale: &stale) } ?? row.file
+                guard let path else { return }
+                let scoped = path.startAccessingSecurityScopedResource()
+                defer { if scoped { path.stopAccessingSecurityScopedResource() } }
+                guard FileManager.default.fileExists(atPath: path.path) else { throw CloudFailure("源文件已移动或移除。") }
+                NSWorkspace.shared.activateFileViewerSelecting([path])
+            } catch { issueActionMessage = error.localizedDescription }
+        }
+    }
+
+    func openConflict(_ issue: SyncIssue) {
+        guard issue.canOpenConflict, let id = issue.jobID else { return }
+        runIssueAction(issue) { key in try await NativeProviderHost.revealIssue(account: key, job: id, conflict: true) }
+    }
+
+    private func runIssueAction(_ issue: SyncIssue, confirmation: String = "",
+                                _ body: @escaping (String) async throws -> Void) {
+        guard let account, issueAction == nil, syncIssues.contains(where: { $0.eventKey == issue.eventKey }) else { return }
+        issueActionMessage = "正在请求访达…"
+        issueAction = Task {
+            let message: String
+            do { try await body(account); message = confirmation }
+            catch { message = error.localizedDescription }
+            guard !Task.isCancelled, self.account == account else { return }
+            issueAction = nil
+            if selectedIssueID == issue.id { issueActionMessage = message }
+            refreshFinderActivity()
+        }
+    }
+
+    func clearIssueActionMessage() { issueActionMessage = "" }
+
+    func copyIssueDiagnostic(_ issue: SyncIssue) {
+        guard syncIssues.contains(where: { $0.eventKey == issue.eventKey }) else { return }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"
+        let details = """
+        MochiMount \(version) (\(build))
+        macOS \(ProcessInfo.processInfo.operatingSystemVersionString)
+        来源 \(issue.sourceTitle)
+        操作 \(issue.operationTitle)
+        记录时间 \(issue.date.formatted(date: .numeric, time: .standard))
+        访达可定位 \(issue.canReveal)
+        支持重新请求 \(issue.canRetry)
+        """
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.setString(details, forType: .string) { issueActionMessage = "已复制脱敏诊断。" }
+    }
+
+    func installIssueNotifications(open: @escaping () -> Void) {
+        notifications.install { [weak self] key, issue in
+            guard let self, self.cloud.savedConnectionID == key, self.failureNotificationsEnabled else { return }
+            if self.syncIssues.contains(where: { $0.id == issue }) { self.selectedIssueID = issue }
+            else { self.notificationSelection = issue }
+            self.refreshFinderActivity()
+            open()
+        }
+        refreshNotificationStatus()
+    }
+
+    func setFailureNotificationsEnabled(_ enabled: Bool) {
+        do { try cloud.setIssueNotifications(enabled) }
+        catch {
+            notificationStatusText = "无法保存通知偏好。\(error.localizedDescription)"
+            return
+        }
+        if !enabled { notifications.clear() }
+        refreshNotificationStatus(requestPermission: enabled)
+    }
+
+    func refreshNotificationStatus() {
+        guard notificationSettingsTask == nil else { return }
+        refreshNotificationStatus(requestPermission: false)
+    }
+
+    private func refreshNotificationStatus(requestPermission: Bool) {
+        notificationSettingsTask?.cancel()
+        let enabled = failureNotificationsEnabled
+        notificationStatusText = enabled ? "正在检查系统通知权限…" : "已关闭"
+        notificationSettingsTask = Task {
+            let status = await notifications.settingsText(enabled: enabled, requestPermission: requestPermission)
+            guard !Task.isCancelled else { return }
+            notificationSettingsTask = nil
+            notificationStatusText = status
+        }
+    }
+
+    func refreshCacheUsage() {
+        synchronizeAccount()
+        guard let profile = cloud.savedProfile, profile.credentialID == account, cacheUsageTask == nil else { return }
+        let key = profile.credentialID
+        let finderAvailable = cloud.nativeFinderEnabled
+        cacheUsageBusy = true
+        cacheUsageMessage = ""
+        cacheUsageTask = Task {
+            async let finder = finderAvailable ? (try? NativeProviderHost.diskUsage(account: key)) : nil
+            var local: CacheDiskUsage?
+            do { local = try await LocalFileCache.shared.diskUsage(account: key, endpoint: profile.endpoint, username: profile.username) }
+            catch { local = nil }
+            let native = await finder
+            guard !Task.isCancelled, key == account else { return }
+            finderDiskUsage = native
+            appDiskUsage = local
+            cacheUsageTask = nil
+            cacheUsageBusy = false
+            if local == nil || (finderAvailable && native == nil) { cacheUsageMessage = "部分用量暂不可读。可稍后刷新。" }
+        }
+    }
+}
+
+extension WorkspaceModel {
+    private func uploadTargetURL(_ job: CloudTransferItem, endpoint: URL) -> URL? {
+        if let final = job.finalUploadURL { return final }
+        guard let directory = job.directory else { return nil }
+        return try? DAVFiles.safeChildURL(endpoint: endpoint, directory: directory, name: job.name)
+    }
+
+    private func recentAppUpload(_ job: CloudTransferItem, endpoint: URL) -> RecentUpload? {
+        guard !job.isFinder, job.canCheckUpload, let remote = uploadTargetURL(job, endpoint: endpoint),
+              let bytes = job.uploadConfirmation?.bytes ?? job.totalBytes, bytes >= 0 else { return nil }
+        return RecentUpload(id: job.id, name: job.uploadConfirmation?.name ?? job.name,
+                            date: job.uploadConfirmation?.confirmedAt ?? job.date, bytes: bytes,
+                            confirmation: job.uploadConfirmation, remote: remote)
+    }
+
+    private func mostRecent(_ uploads: [RecentUpload], now: Date = Date()) -> [RecentUpload] {
+        let cutoff = now.addingTimeInterval(-7 * 24 * 60 * 60)
+        var seen = Set<String>()
+        var result: [RecentUpload] = []
+        for item in uploads.filter({ $0.date >= cutoff }).sorted(by: { $0.date > $1.date }) {
+            let key = item.finderItem.map { "finder:" + $0 } ?? item.remote.map { "app:" + $0.absoluteString }
+            guard seen.insert(key ?? item.id.uuidString).inserted else { continue }
+            result.append(item)
+            if result.count == UploadCopyResult.limit { break }
+        }
+        return result
+    }
+
+    private func rememberAppUploads(_ records: [CloudTransferItem]) {
+        guard let profile = cloud.savedProfile, profile.credentialID == account else { return }
+        let recent = records.filter { $0.account == profile.credentialID }.compactMap { recentAppUpload($0, endpoint: profile.endpoint) }
+        guard !recent.isEmpty else { return }
+        let older = managedRecentUploads[profile.credentialID] ?? []
+        let next = mostRecent(recent + older)
+        if next != older {
+            managedRecentUploads[profile.credentialID] = next
+            save(managedRecentUploads, to: recentUploadFile)
+        }
+    }
+
+    private func updateRecentUploads() {
+        guard let profile = cloud.savedProfile, profile.credentialID == account else { return }
+        let direct = managed.filter { $0.account == profile.credentialID }.compactMap { recentAppUpload($0, endpoint: profile.endpoint) }
+        let native = finder.compactMap { job -> RecentUpload? in
+            guard let item = job.finalFinderUploadID, let bytes = job.uploadConfirmation?.bytes ?? job.totalBytes else { return nil }
+            return RecentUpload(id: job.id, name: job.uploadConfirmation?.name ?? job.name,
+                                date: job.uploadConfirmation?.confirmedAt ?? job.date, bytes: bytes,
+                                confirmation: job.uploadConfirmation, finderItem: item)
+        }
+        let next = mostRecent(direct + (managedRecentUploads[profile.credentialID] ?? []) + native)
+        if next != recentUploads { recentUploads = next }
+    }
+
+    func refreshRecentUploadCopies() {
+        if recentUploads.isEmpty {
+            if !uploadCopyStatus.isEmpty { uploadCopyStatus = [:] }
+            return
+        }
+        processUploadCopies(recentUploads, release: false)
+    }
+
+    func removeRecentUploadCopies(_ ids: Set<UUID>) {
+        let selected = recentUploads.filter { ids.contains($0.id) && uploadCopyStatus[$0.id]?.state == .available }
+        guard !selected.isEmpty else { return }
+        processUploadCopies(selected, release: true)
+    }
+
+    private func processUploadCopies(_ uploads: [RecentUpload], release: Bool) {
+        guard let profile = cloud.savedProfile, profile.credentialID == account, uploadCopiesTask == nil else { return }
+        let enabled = cloud.nativeFinderEnabled
+        uploadCopiesBusy = true
+        releasingUploadCopies = release
+        if release { uploadCopySummary = "" }
+        uploadCopiesTask = Task {
+            let key = profile.credentialID
+            let native = uploads.filter(\.isFinder).map(\.id)
+            async let finderResults = Self.readFinderCopies(account: key, ids: native, enabled: enabled, release: release)
+            var all: [UploadCopyResult] = []
+            for item in uploads where !item.isFinder {
+                guard !Task.isCancelled, cloud.savedConnectionID == key else { break }
+                guard let remote = item.remote else { continue }
+                do {
+                    let status = try await LocalFileCache.shared.recentUploadCopy(id: item.id, remote: remote, account: key,
+                        endpoint: profile.endpoint, username: profile.username, evict: release)
+                    all.append(status)
+                } catch { all.append(.init(id: item.id, state: .protected, message: error.localizedDescription)) }
+            }
+            all += await finderResults
+            guard !Task.isCancelled, account == key, cloud.savedConnectionID == key else { return }
+            uploadCopiesTask = nil
+            uploadCopiesBusy = false
+            releasingUploadCopies = false
+            let wasNew = !Set(recentUploads.map(\.id)).isSubset(of: Set(uploads.map(\.id)))
+            var next = uploadCopyStatus
+            for item in all { next[item.id] = item }
+            let inScope = Set(recentUploads.map(\.id))
+            uploadCopyStatus = next.filter { inScope.contains($0.key) }
+            if release {
+                let done = all.filter { $0.state == .released }.count
+                let alreadyCloud = all.filter { $0.state == .cloudOnly }.count
+                let left = uploads.count - done - alreadyCloud
+                var summary = ["已移除 \(done) 个本机副本"]
+                if alreadyCloud > 0 { summary.append("\(alreadyCloud) 个已是仅云端") }
+                if left > 0 { summary.append("\(left) 个暂未释放") }
+                uploadCopySummary = summary.joined(separator: " · ")
+                refreshCacheUsage()
+                NotificationCenter.default.post(name: .init("KCloudOfflineFilesChanged"), object: nil)
+            } else if wasNew {
+                refreshRecentUploadCopies()
+            }
+        }
+    }
+
+    private static func readFinderCopies(account: String, ids: [UUID], enabled: Bool, release: Bool) async -> [UploadCopyResult] {
+        guard !ids.isEmpty else { return [] }
+        guard enabled else {
+            return ids.map { .init(id: $0, state: .unavailable, message: "访达位置未启用。") }
+        }
+        do { return try await NativeProviderHost.uploadCopies(account: account, ids: ids, release: release) }
+        catch { return ids.map { .init(id: $0, state: .unavailable, message: error.localizedDescription) } }
+    }
+
+    func checkCloudUpload(_ id: UUID) {
+        guard let key = account, let job = jobs.first(where: { $0.id == id }), job.canCheckUpload,
+              let bytes = job.uploadConfirmation?.bytes ?? job.totalBytes, checkingUploadIDs.insert(id).inserted else { return }
+        Task {
+            let result: UploadCloudCheck
+            do {
+                if job.isFinder { result = try await NativeProviderHost.checkUpload(account: key, id: id) }
+                else {
+                    let credentials = try cloud.accessCredentials()
+                    guard credentials.connectionID == key, let remote = uploadTargetURL(job, endpoint: credentials.endpoint) else {
+                        throw CloudFailure("无法定位本次上传的最终地址。")
+                    }
+                    let actual = try await DAVFiles.metadata(at: remote, credentials: credentials, timeout: 18)
+                    result = UploadCloudCheck.compare(actual, expectedBytes: bytes, initial: job.uploadConfirmation)
+                }
+            } catch { result = .init(result: .unavailable, checkedAt: Date(), name: nil) }
+            guard account == key, cloud.savedConnectionID == key else { return }
+            checkingUploadIDs.remove(id)
+            guard jobs.contains(where: { $0.id == id }) else { return }
+            cloudUploadChecks[id] = result
+        }
     }
 }

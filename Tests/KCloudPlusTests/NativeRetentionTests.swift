@@ -29,6 +29,43 @@ struct NativeRetentionTests {
         #expect(reopened.isPinned(file))
     }
 
+    @Test func manualReleaseProtectsPinsAndPropagatesSystemRefusals() async throws {
+        let f = try RetentionFixture()
+        defer { f.clean() }
+        let chain = [f.file, f.parent, .rootContainer]
+        func release(_ evict: (NSFileProviderItemIdentifier) async throws -> Void,
+                     download: (NSFileProviderItemIdentifier) async throws -> Void = { _ in }) async throws {
+            try await f.store.release(f.file, ancestors: { _ in chain }, evict: evict, download: download)
+        }
+        f.store.recordAccess(f.file)
+        try f.store.set(f.parent, pinned: true)
+        var calls = 0
+        await #expect(throws: (any Error).self) { try await release { _ in calls += 1 } }
+        #expect(calls == 0)
+        try f.store.set(f.parent, pinned: false)
+        for refusal in [NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY)),
+                        NSFileProviderError(.unsyncedEdits) as NSError,
+                        NSFileProviderError(.nonEvictableChildren) as NSError] {
+            do {
+                try await release { _ in throw refusal }
+                Issue.record("File Provider refusal was lost")
+            } catch {
+                let failure = error as NSError
+                #expect(failure.code == refusal.code && failure.domain == refusal.domain)
+                #expect(failure.userInfo[NSUnderlyingErrorKey] != nil)
+            }
+        }
+        var restored = 0
+        await #expect(throws: (any Error).self) {
+            try await release({ _ in try f.store.set(f.parent, pinned: true) }, download: { _ in restored += 1 })
+        }
+        #expect(restored == 1)
+        try f.store.set(f.parent, pinned: false)
+        try await release { _ in calls += 1 }
+        #expect(calls == 1)
+        #expect(!f.store.expired(before: .distantFuture).contains { $0.identifier == f.file.rawValue })
+    }
+
     @Test func idlePeriodUsesSavedHoursAndStrictBoundaries() async throws {
         let fixture = try RetentionFixture()
         defer { fixture.clean() }

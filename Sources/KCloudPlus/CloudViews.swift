@@ -18,13 +18,15 @@ struct CloudEvent: Identifiable, Equatable, Sendable {
 }
 
 private enum CloudPage: String, Identifiable {
-    case files, offline, transfers, overview, connection, advanced, diagnostics
+    case files, offline, transfers, issues, storage, overview, connection, advanced, diagnostics
     var id: Self { self }
     var name: String {
         switch self {
         case .files: "应用文件浏览器"
         case .offline: "应用离线副本"
         case .transfers: "传输队列"
+        case .issues: "同步问题"
+        case .storage: "本机存储"
         case .overview: "我的云盘"
         case .connection: "连接管理"
         case .advanced: "偏好设置"
@@ -36,6 +38,8 @@ private enum CloudPage: String, Identifiable {
         case .files: "folder"
         case .offline: "internaldrive"
         case .transfers: "arrow.up.arrow.down"
+        case .issues: "exclamationmark.bubble"
+        case .storage: "externaldrive"
         case .overview: "externaldrive.fill"
         case .connection: "network"
         case .advanced: "switch.2"
@@ -56,8 +60,15 @@ private enum CloudPage: String, Identifiable {
     @ObservedObject var model: CloudModel
     @ObservedObject var workspace: WorkspaceModel
     @StateObject private var navigation = CloudViewState()
-    @StateObject private var cache = CacheShelf()
+    @ObservedObject private var cache: CacheShelf
     @Environment(\.controlActiveState) private var activeState
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    init(model: CloudModel, workspace: WorkspaceModel) {
+        self.model = model
+        self.workspace = workspace
+        self.cache = workspace.cache
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -86,6 +97,7 @@ private enum CloudPage: String, Identifiable {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .mochiWindowToolbar()
         .frame(minWidth: 800, minHeight: 505)
         .onAppear {
             handleNavigation(model.pendingPage)
@@ -93,11 +105,13 @@ private enum CloudPage: String, Identifiable {
         .onChange(of: model.pendingPage) { _, value in handleNavigation(value) }
         .onChange(of: navigation.page) { _, _ in navigation.revealPassword = false }
         .onChange(of: model.savedConnectionID) { _, _ in
-            cache.reset()
             if !model.isConfigured || navigation.page == .connection { navigation.page = .overview }
         }
         .onChange(of: activeState) { _, state in
-            if state == .key && navigation.page == .advanced { model.refreshLoginItem() }
+            if state == .key && navigation.page == .advanced {
+                model.refreshLoginItem()
+                workspace.refreshNotificationStatus()
+            }
         }
         .alert("停用访达位置？", isPresented: $navigation.confirmDisableFinder) {
             Button("取消", role: .cancel) {}
@@ -110,7 +124,7 @@ private enum CloudPage: String, Identifiable {
     }
 
     private var finderToolbarAction: some View {
-        FinderEntryControl(model: model).buttonStyle(MochiButtonStyle()).controlSize(.small)
+        FinderEntryControl(model: model).mochiSecondaryControl().controlSize(.small)
     }
 
     @ViewBuilder private var detail: some View {
@@ -120,13 +134,23 @@ private enum CloudPage: String, Identifiable {
                             configure: { navigation.page = .connection },
                             showTransfers: { navigation.page = .transfers })
         case .offline:
-            OfflineFilesPane(model: model, workspace: workspace, cache: cache, configure: { navigation.page = .connection })
+            OfflineFilesPane(model: model, workspace: workspace, cache: cache, configure: { navigation.page = .connection },
+                             showUploadChecks: showUploadChecks)
         case .transfers:
             TransfersPane(workspace: workspace, readOnly: model.savedReadOnly, showFiles: { navigation.page = .files })
+        case .issues:
+            SyncIssuesPane(workspace: workspace, isConfigured: model.isConfigured, openConnection: { navigation.page = .connection })
+        case .storage:
+            CacheUsagePane(workspace: workspace, account: model.savedConnectionID, finderEnabled: model.nativeFinderEnabled,
+                           openSettings: { navigation.page = .advanced }, openConnection: { navigation.page = .connection },
+                           openTransfer: showTransfer)
         case .overview:
             MochiVolumeHome(model: model, workspace: workspace,
                             openConnection: { navigation.page = .connection },
                             openTransfers: { navigation.page = .transfers },
+                            openTransfer: showTransfer,
+                            openStorage: { navigation.page = .storage },
+                            openIssues: { navigation.page = .issues },
                             openSettings: { navigation.page = .advanced },
                             requestDisable: { navigation.confirmDisableFinder = true })
         default:
@@ -142,7 +166,7 @@ private enum CloudPage: String, Identifiable {
                 .frame(maxWidth: 660, alignment: .leading)
                 .padding(.horizontal, 30).padding(.vertical, 24)
                 .frame(maxWidth: .infinity)
-            }
+            }.mochiScrollEdge()
         }
     }
 
@@ -152,6 +176,16 @@ private enum CloudPage: String, Identifiable {
         else if raw == "cache" { navigation.page = .offline }
         else if let page = CloudPage(rawValue: raw) { navigation.page = page }
         model.pendingPage = nil
+    }
+
+    private func showTransfer(_ id: UUID) {
+        workspace.requestedTransferID = id
+        navigation.page = .transfers
+    }
+
+    private func showUploadChecks() {
+        if let completed = workspace.jobs.first(where: { $0.canCheckUpload }) { showTransfer(completed.id) }
+        else { navigation.page = .transfers }
     }
 
     private var sidebar: some View {
@@ -167,12 +201,14 @@ private enum CloudPage: String, Identifiable {
                 Section("工作区") {
                     sidebarItem(.overview)
                     sidebarItem(.transfers)
+                    sidebarItem(.issues)
                     sidebarItem(.connection)
                     sidebarItem(.advanced)
                 }
                 Section("辅助工具") {
                     sidebarItem(.files)
                     sidebarItem(.offline)
+                    sidebarItem(.storage)
                     sidebarItem(.diagnostics)
                 }
             }
@@ -187,7 +223,10 @@ private enum CloudPage: String, Identifiable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 17).padding(.vertical, 16)
         }
-        .background(.bar)
+        .background {
+            if #available(macOS 26.0, *), !reduceTransparency { Color.clear }
+            else { Rectangle().fill(.bar) }
+        }
         .accessibilityElement(children: .contain).accessibilityLabel("工作区导航")
     }
 
@@ -198,7 +237,7 @@ private enum CloudPage: String, Identifiable {
             Image(systemName: page.symbol)
                 .foregroundStyle(navigation.page == page ? Workbench.accent : Workbench.stone)
         }
-        .badge(page == .transfers ? workspace.activeTransferCount : 0)
+        .badge(page == .transfers ? workspace.activeTransferCount : (page == .issues ? workspace.syncIssues.count : 0))
         .tag(page)
     }
 
@@ -284,7 +323,11 @@ private enum CloudPage: String, Identifiable {
             Divider()
             switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: $model.mountOnLaunch)
         }
-        .onAppear { model.refreshLoginItem() }
+        .onAppear { model.refreshLoginItem(); workspace.refreshNotificationStatus() }
+        settingsSection("通知") {
+            switchRow("同步失败或出现冲突时通知我", hint: LocalizedStringKey("更改立即生效。" + workspace.notificationStatusText),
+                      binding: Binding(get: { workspace.failureNotificationsEnabled }, set: { workspace.setFailureNotificationsEnabled($0) }))
+        }
         settingsSection("访问与恢复") {
             switchRow("只读模式", hint: "限制访达和应用内的云端写入。关闭后实际权限由云盘授权决定。", binding: $model.readOnly)
                 .disabled(model.isMounted)
@@ -310,6 +353,16 @@ private enum CloudPage: String, Identifiable {
             }
         }
         .disabled(model.isBusy)
+        settingsSection("磁盘空间") {
+            preferencePicker("磁盘可用空间阈值", help: "可用空间低于阈值时，访达与应用会优先释放最久未使用的未固定副本。长期保留和待同步项目会保留。") {
+                Picker("磁盘可用空间阈值", selection: $model.diskReserveGiB) {
+                    ForEach(CacheDiskPressure.supportedGiB, id: \.self) { size in
+                        if size == 0 { Text("关闭").tag(size) }
+                        else { Text(verbatim: "\(size) GiB").tag(size) }
+                    }
+                }.labelsHidden()
+            }
+        }.disabled(model.isBusy)
         HStack {
             Text(model.isMounted ? "请先停用访达位置，再切换读写模式。" : "访问与恢复选项保存后生效。")
                 .font(.caption).foregroundStyle(.secondary)

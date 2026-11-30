@@ -4,8 +4,9 @@ import Foundation
 enum ProviderDownload {
     static func fetch(_ remote: URL, credentials: DAVAccessCredentials, requestedVersion: NSFileProviderItemVersion?,
                       domain: NSFileProviderDomain, progress: Progress, activity: ProviderActivity = .shared,
+                      job suppliedJob: ProviderTransferProgress? = nil,
                       destination: () throws -> URL, makeItem: (DAVEntry) throws -> ProviderItem) async throws -> (URL, ProviderItem) {
-        let job = ProviderTransferProgress(domain, remote.lastPathComponent, direction: .download, progress: progress, activity: activity)
+        let job = suppliedJob ?? ProviderTransferProgress(domain, remote.lastPathComponent, direction: .download, progress: progress, activity: activity)
         var temporary: URL?
         do {
             try Task.checkCancellation()
@@ -13,6 +14,7 @@ enum ProviderDownload {
                 throw NSFileProviderError(.noSuchItem)
             }
             let item = try makeItem(entry)
+            job.identify(item)
             if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion {
                 throw NSFileProviderError(.versionNoLongerAvailable)
             }
@@ -33,7 +35,9 @@ enum ProviderDownload {
         } catch {
             if let temporary { try? FileManager.default.removeItem(at: temporary) }
             let failure: Error = Task.isCancelled ? CancellationError() : error
-            job.finish(failure)
+            let missing = (failure as NSError).domain == NSFileProviderErrorDomain &&
+                (failure as NSError).code == NSFileProviderError.noSuchItem.rawValue
+            job.finish(failure, retryKind: missing ? nil : "download")
             throw failure
         }
     }

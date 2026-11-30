@@ -44,19 +44,23 @@ final class CacheShelf: ObservableObject {
         }
     }
 
-    func perform(_ action: Action, entry: DAVEntry, model: CloudModel, workspace: WorkspaceModel? = nil) {
-        guard workingURL == nil, !entry.isDirectory, let account = model.savedConnectionID else { return }
+    @discardableResult
+    func perform(_ action: Action, entry: DAVEntry, model: CloudModel, workspace: WorkspaceModel? = nil,
+                 resuming id: UUID? = nil) -> Bool {
+        guard workingURL == nil, !entry.isDirectory, let account = model.savedConnectionID else { return false }
+        if let id, workspace?.beginDownloadResume(id: id, account: account) != true { return false }
         let ticket = UUID()
+        let transferID = id ?? ticket
         generation = ticket
         workingURL = entry.url
+        activeDownloadID = id
         bytesDone = 0
         totalBytes = nil
         message = ""
         operation = Task { [self, workspace] in
             defer {
-                // A replaced account or reset shelf may stop observing this attempt before the GET unwinds.
-                workspace?.finishCancelledDownloadIfActive(id: ticket, account: account, name: entry.name)
                 if generation == ticket { workingURL = nil; activeDownloadID = nil; operation = nil }
+                workspace?.finishCancelledDownloadIfActive(id: transferID, account: account, name: entry.name)
             }
             do {
                 let credentials = try model.accessCredentials()
@@ -67,29 +71,29 @@ final class CacheShelf: ObservableObject {
                     let result = try await manager.obtain(entry, credentials: credentials, pin: action == .pin,
                         willDownload: { @MainActor [weak self] total in
                             guard let self, self.generation == ticket else { return }
-                            self.activeDownloadID = ticket
+                            self.activeDownloadID = transferID
                             self.totalBytes = total
-                            workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: .running,
-                                                      bytesDone: 0, totalBytes: total)
-                            workspace?.registerDownloadCancellation(id: ticket) { [weak self] in
-                                if self?.activeDownloadID == ticket { self?.cancel() }
+                            workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: .running,
+                                                      bytesDone: 0, totalBytes: total, entry: entry, pin: action == .pin)
+                            workspace?.registerDownloadCancellation(id: transferID) { [weak self] in
+                                if self?.generation == ticket { self?.cancel() }
                             }
                         }) { [weak self] done, total in
                         Task { @MainActor [weak self] in
                             guard let self, self.generation == ticket, self.workingURL == entry.url else { return }
                             self.bytesDone = max(self.bytesDone, done)
                             self.totalBytes = total ?? self.totalBytes
-                            if self.activeDownloadID == ticket {
-                                workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: .running,
+                            if self.activeDownloadID == transferID {
+                                workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: .running,
                                                           bytesDone: self.bytesDone, totalBytes: self.totalBytes)
                             }
                         }
                     }
-                    if activeDownloadID == ticket {
+                    if generation == ticket, activeDownloadID == transferID {
                         // obtain() returns only after length, version and local publication checks.
                         let verified = (try? result.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                         let bytes = verified ?? totalBytes ?? bytesDone
-                        workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: .succeeded,
+                        workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: .succeeded,
                                                   bytesDone: bytes, totalBytes: verified ?? totalBytes, message: "已保存到应用离线库")
                         activeDownloadID = nil
                     }
@@ -111,8 +115,8 @@ final class CacheShelf: ObservableObject {
             } catch {
                 guard account == model.savedConnectionID, generation == ticket else { return }
                 let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
-                if activeDownloadID == ticket {
-                    workspace?.recordDownload(id: ticket, account: account, name: entry.name, state: cancelled ? .cancelled : .failed,
+                if activeDownloadID == transferID {
+                    workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: cancelled ? .cancelled : .failed,
                                               bytesDone: bytesDone, totalBytes: totalBytes,
                                               message: cancelled ? "已取消下载" : error.localizedDescription)
                     activeDownloadID = nil
@@ -120,6 +124,12 @@ final class CacheShelf: ObservableObject {
                 if !cancelled { message = error.localizedDescription }
             }
         }
+        if id != nil {
+            workspace?.registerDownloadCancellation(id: transferID) { [weak self] in
+                if self?.generation == ticket { self?.cancel() }
+            }
+        }
+        return true
     }
 
     func cancel() { operation?.cancel() }
@@ -165,6 +175,7 @@ struct OfflineFilesPane: View {
     @ObservedObject var workspace: WorkspaceModel
     @ObservedObject var cache: CacheShelf
     let configure: () -> Void
+    let showUploadChecks: () -> Void
     @StateObject private var state = OfflineViewState()
 
     private var items: [LocalCacheStatus] { state.pinnedOnly ? cache.files.filter(\.isPinned) : cache.files }
@@ -178,12 +189,14 @@ struct OfflineFilesPane: View {
                     Text("长期保留").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 Spacer()
+                Button(action: showUploadChecks) { Label("上传确认", systemImage: "checkmark.icloud") }
+                    .mochiSecondaryControl().disabled(!model.isConfigured)
                 Button("打开副本") {
                     if let selected { cache.perform(.offlineOpen, entry: selected.entry, model: model) }
                 }.disabled(selected == nil || cache.workingURL != nil)
                 Button { Task { await cache.reload(model) } } label: { Image(systemName: "arrow.clockwise") }
                     .help("重新读取本地索引").accessibilityLabel("刷新离线副本")
-            }.padding(.horizontal, 15).padding(.vertical, 9).background(.bar)
+            }.controlSize(.small).padding(.horizontal, 15).padding(.vertical, 9).background(.bar)
             Divider()
             if items.isEmpty {
                 WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "尚无本地副本") : "连接账号以查看副本",

@@ -88,17 +88,24 @@ final class NativeProvider: NSObject, NSFileProviderReplicatedExtension, NSFileP
                        request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount:1)
         let task = Task {
+            let known = try? index.cachedEntry(for: itemIdentifier)
+            let job = ProviderTransferProgress(domain, known?.entry.name ?? "访达文件", direction: .download, progress: progress,
+                context: .init(itemID: itemIdentifier.rawValue, parentID: known?.parent.rawValue))
             do {
                 let c = try credentials()
                 let remote = try url(for:itemIdentifier,using:c)
                 let (file, verified) = try await ProviderDownload.fetch(remote, credentials: c, requestedVersion: requestedVersion,
-                    domain: domain, progress: progress, destination: {
+                    domain: domain, progress: progress, job: job, destination: {
                         guard let manager = NSFileProviderManager(for: self.domain) else { throw NSFileProviderError(.providerNotFound) }
                         return try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                     }, makeItem: { try self.item($0, using: c) })
                 NativeRetentionStore(account:domain.identifier.rawValue).recordAccess(itemIdentifier)
                 completionHandler(file, verified, nil)
             } catch {
+                // fetch() owns terminal reporting after lookup. finish is idempotent for that path.
+                let missing = (error as NSError).domain == NSFileProviderErrorDomain &&
+                    (error as NSError).code == NSFileProviderError.noSuchItem.rawValue
+                job.finish(error, retryKind: missing ? nil : "download")
                 completionHandler(nil,nil,providerError(error))
             }
         }

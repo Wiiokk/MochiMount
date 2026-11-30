@@ -3,10 +3,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 from urllib.parse import urlsplit, unquote
 from xml.sax.saxutils import escape
+import time
 
 objects = {}
 lag_reads = {}
 deletes = {}
+received = {}
 lock = Lock()
 
 
@@ -40,7 +42,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         # Like the observed 123 endpoint, this writes even when If-None-Match would fail.
-        data = self.rfile.read(int(self.headers["Content-Length"]))
+        size = int(self.headers["Content-Length"])
+        if self.path.startswith("/origin-slow/"):
+            data = bytearray()
+            while len(data) < size:
+                chunk = self.rfile.read(min(65536, size - len(data)))
+                if not chunk:
+                    return
+                data.extend(chunk)
+                with lock:
+                    received["slow"] = len(data)
+                time.sleep(0.016)
+            data = bytes(data)
+        else:
+            data = self.rfile.read(size)
         if self.resource().startswith("/put-timeout/"):
             return self.reply(504)
         with lock:
@@ -75,6 +90,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, str(deletes.get("/lag-delete/file", 0)).encode())
             if self.path == "/stage-count":
                 return self.reply(200, str(sum("/.kcloud-upload-" in key for key in objects)).encode())
+            if self.path == "/slow-count":
+                return self.reply(200, str(received.get("slow", 0)).encode())
             value = objects.get(self.resource())
         self.reply(404 if value is None else 200, value or b"")
 

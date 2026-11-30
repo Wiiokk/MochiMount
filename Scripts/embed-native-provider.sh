@@ -32,12 +32,12 @@ PY
 shared=Sources/KCloudPlus
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -application-extension -parse-as-library -module-name KCloudFileProvider \
     -Xlinker -e -Xlinker _NSExtensionMain \
-    "$shared"/{NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVSharedTypes,DAVFiles,DAVProbe,Pan123WebDAV,LocalCacheDownload,ManagedUpload,NativeRetentionStore}.swift \
+    "$shared"/{CacheDiskUsage,UploadEvidence,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVSharedTypes,DAVFiles,DAVProbe,Pan123WebDAV,LocalCacheDownload,ManagedUpload,NativeRetentionStore}.swift \
     NativeProvider/*.swift -o "$extension/Contents/MacOS/KCloudProvider"
 codesign --force --sign "$signing_identity" --timestamp=none --entitlements NativeProvider/NativeProvider.entitlements "$extension"
 codesign --verify --strict "$extension"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -parse-as-library -module-name KCloudDomainBroker \
-    "$shared"/{NativeBrokerProtocol,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVProbe}.swift \
+    "$shared"/{CacheDiskUsage,UploadEvidence,NativeBrokerProtocol,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVProbe}.swift \
     NativeBroker/*.swift -o "$broker/Contents/MacOS/KCloudDomainBroker"
 codesign --force --sign "$signing_identity" --timestamp=none --entitlements NativeBroker/Broker.entitlements "$broker"
 codesign --verify --deep --strict "$broker"

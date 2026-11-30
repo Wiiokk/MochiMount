@@ -36,6 +36,8 @@ struct ConfigurationTests {
         model.readOnly = true
         model.finderCacheHours = 168
         model.healthIntervalSeconds = 600
+        model.diskReserveGiB = 10
+        try model.setIssueNotifications(true)
         #expect(model.savedFinderCacheHours == 24)
         model.saveSettings()
         #expect(model.savedFinderCacheHours == 168)
@@ -46,6 +48,8 @@ struct ConfigurationTests {
         #expect(restored.finderCacheHours == 168)
         #expect(restored.savedFinderCacheHours == 168)
         #expect(restored.healthIntervalSeconds == 600)
+        #expect(restored.savedDiskReserveGiB == 10 && restored.diskReserveGiB == 10)
+        #expect(restored.issueNotificationsEnabled)
         #expect(!restored.isConfigured)
         #expect(!restored.isMounted)
     }
@@ -74,6 +78,7 @@ struct ConfigurationTests {
             #expect(config.mount.readOnly && config.mount.mountOnLaunch && !config.mount.reconnectAfterInterruption)
             #expect(config.mount.finderCacheHours == hours)
             #expect(config.mount.healthIntervalSeconds == seconds)
+            #expect(config.mount.diskReserveGiB == 0 && !config.mount.issueNotifications)
         }
         var invalid = MountPreferences()
         invalid.finderCacheHours = -1

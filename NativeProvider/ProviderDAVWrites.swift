@@ -75,6 +75,7 @@ enum ProviderDAVWrites {
     /// A deterministic name makes a replay after an extension restart idempotent. Check the bytes
     /// if it already exists, since another app could have written a similarly named document.
     static func saveConflict(file: URL, preferred: String, parent: URL, c: DAVAccessCredentials,
+                             beforeCommit: @Sendable () throws -> Void = {},
                              progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
         let bytes = try hash(file: file)
         let suffix = "（冲突副本-" + bytes.prefix(7).map { String(format: "%02x", $0) }.joined() + "）"
@@ -84,12 +85,13 @@ enum ProviderDAVWrites {
         while (stem + suffix + ending).utf8.count > 245 && !stem.isEmpty { stem.removeLast() }
         let name = stem + suffix + ending
         let path = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: parent, name: name)
-        do { try await ManagedUpload.send(file: file, name: name, directory: parent, credentials: c, progress: progress) }
+        do { return try await ManagedUpload.send(file: file, name: name, directory: parent, credentials: c, beforeCommit: beforeCommit, progress: progress) }
         catch DAVFileError.exists {
             let prior = try await require(path, c)
             guard !prior.isDirectory, try await fingerprint(prior, c) == bytes else { throw DAVFileError.exists }
+            try beforeCommit()
+            return prior
         }
-        return try await require(path, c)
     }
 
     static func require(_ url: URL, _ c: DAVAccessCredentials) async throws -> DAVEntry {
@@ -115,9 +117,13 @@ enum ProviderDAVWrites {
     }
 
     private static func parkedName() -> String { "MochiMount-Recovery-" + UUID().uuidString.lowercased() }
-    private static func park(_ original: DAVEntry, at slot: URL, _ c: DAVAccessCredentials) async throws -> DAVEntry {
+    private static func verifiedFingerprint(_ original: DAVEntry, _ c: DAVAccessCredentials) async throws -> Data {
         let baseline = try await fingerprint(original, c)
         try await checkOriginal(original, c)
+        return baseline
+    }
+
+    private static func park(_ original: DAVEntry, at slot: URL, baseline: Data, _ c: DAVAccessCredentials) async throws -> DAVEntry {
         do { try await DAVFiles.move(original, to: slot, credentials: c) }
         catch {
             // A timeout may mask a successful MOVE. Restoration never overwrites a concurrent writer.
@@ -148,23 +154,24 @@ enum ProviderDAVWrites {
 
     static func replace(_ original: DAVEntry, to destination: URL, contents: URL, _ c: DAVAccessCredentials,
                         recovery: @escaping @Sendable (String) -> Void = { _ in },
+                        beforeCommit: @escaping @Sendable () throws -> Void = {},
                         warning: @escaping @Sendable (String) -> Void,
                         progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
         guard !original.isDirectory else { throw ProviderWriteError.fileType }
         let dir = destination.deletingLastPathComponent()
         let upload = ".kcloud-edit-" + UUID().uuidString.lowercased() + ".part"
-        let stagedURL = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: upload)
         let slot = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: original.url.deletingLastPathComponent(), name: parkedName())
         try await checkOriginal(original, c)
-        try await ManagedUpload.send(file: contents, name: upload, directory: dir, credentials: c, progress: progress)
-        let staged = try await require(stagedURL, c)
+        let staged = try await ManagedUpload.send(file: contents, name: upload, directory: dir, credentials: c, progress: progress)
         do {
+            let baseline = try await verifiedFingerprint(original, c)
             try Task.checkCancellation()
+            try beforeCommit()
             return try await Task.detached {
                 let journal = try ProviderRecovery(original.url, backup: slot, to: destination, deleting: false, credentials: c)
                 defer { withExtendedLifetime(journal) {} }
                 recovery("若同步中断，原目录内的“" + slot.lastPathComponent + "”是本次操作的备份名。")
-                let parked = try await park(original, at: slot, c)
+                let parked = try await park(original, at: slot, baseline: baseline, c)
                 do { try await DAVFiles.move(staged, to: destination, credentials: c) }
                 catch { try await restore(parked, original.url, c, failure: error) }
                 let new: DAVEntry
@@ -199,12 +206,13 @@ enum ProviderDAVWrites {
             let existing = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: original.url)
             guard existing.isEmpty else { throw ProviderWriteError.directoryNotEmpty }
         }
+        let baseline = try await verifiedFingerprint(original, c)
         try Task.checkCancellation()
         try await Task.detached {
             let journal = try ProviderRecovery(original.url, backup: slot, to: nil, deleting: true, credentials: c)
             defer { withExtendedLifetime(journal) {} }
             recovery("若删除中断，请在原目录检查“" + slot.lastPathComponent + "”。")
-            let parked = try await park(original, at: slot, c)
+            let parked = try await park(original, at: slot, baseline: baseline, c)
             do {
                 if parked.isDirectory, !recursive {
                     let children = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: parked.url)

@@ -118,4 +118,121 @@ struct TransferTelemetryTests {
         work.recordDownload(id: UUID(), account: "different", name: "other", state: .running, bytesDone: 10, totalBytes: 20)
         #expect(work.jobs.count == 1)
     }
+
+    @MainActor @Test func pausedDownloadRemainsResumableAfterRelaunchAndTerminalRecordCanBeRemoved() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = try makeCloud(in: root)
+        let history = root.appendingPathComponent("transfers.json")
+        let work = WorkspaceModel(cloud: cloud, historyFile: history)
+        let id = UUID()
+        let url = URL(string: "https://example.test/dav/sample")!
+        let entry = DAVEntry(url: url, name: "sample", isDirectory: false, size: 100, createdAt: nil, modifiedAt: nil, etag: nil)
+        work.recordDownload(id: id, account: "test", name: entry.name, state: .running, bytesDone: 40, totalBytes: 100,
+                            entry: entry, pin: true)
+        var stopped = false
+        work.registerDownloadCancellation(id: id) { stopped = true }
+        #expect(work.jobs.first?.canPause == true)
+        work.pause(id)
+        #expect(stopped && work.jobs.first?.canCancel == false)
+        work.finishCancelledDownloadIfActive(id: id, account: "test", name: entry.name)
+        #expect(work.jobs.first?.state == .paused && work.jobs.first?.bytesDone == 40)
+        work.removeRecord(id)
+        #expect(work.jobs.count == 1)
+
+        let restored = WorkspaceModel(cloud: cloud, historyFile: history)
+        #expect(restored.jobs.first?.canResume == true)
+        #expect(restored.beginDownloadResume(id: id, account: "other") == false)
+        #expect(restored.beginDownloadResume(id: id, account: "test"))
+        #expect(restored.jobs.first?.state == .running && restored.jobs.first?.bytesDone == 0)
+        restored.recordDownload(id: id, account: "test", name: entry.name, state: .succeeded, bytesDone: 100, totalBytes: 100)
+        restored.removeRecord(id)
+        #expect(restored.jobs.isEmpty)
+        let saved = WorkspaceModel(cloud: cloud, historyFile: history)
+        #expect(saved.jobs.isEmpty)
+    }
+
+    @MainActor @Test func batchClearedIssuesRemainSearchableAfterTransferRemovalAndRelaunch() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = try makeCloud(in: root)
+        let history = root.appendingPathComponent("transfers.json")
+        let work = WorkspaceModel(cloud: cloud, historyFile: history)
+        let original = UUID()
+        work.recordDownload(id: original, account: "test", name: "original", state: .failed,
+                            bytesDone: 0, totalBytes: 10, message: "网络连接已断开。")
+        let second = UUID()
+        work.recordDownload(id: second, account: "test", name: "another failure", state: .failed,
+                            bytesDone: 0, totalBytes: 10, message: "服务器暂时无法读取。")
+        work.recordDownload(id: UUID(), account: "test", name: "finished", state: .succeeded, bytesDone: 10, totalBytes: 10)
+        work.recordDownload(id: UUID(), account: "test", name: "cancelled", state: .cancelled, bytesDone: 2, totalBytes: 10)
+        work.recordDownload(id: UUID(), account: "foreign", name: "other account", state: .failed, bytesDone: 2, totalBytes: 10)
+        work.clearCompletedTransfers()
+        #expect(Set(work.jobs.map(\.id)) == [original, second])
+        let events = Set(work.syncIssues.map(\.eventKey))
+        #expect(events.count == 2)
+        work.clearIssues(events.union(["stale-event"]))
+        #expect(work.syncIssues.isEmpty && work.jobs.count == 2)
+        #expect(work.clearedSyncIssues.count == 2)
+        work.removeRecord(original)
+        work.removeRecord(second)
+
+        let restored = WorkspaceModel(cloud: cloud, historyFile: history)
+        #expect(restored.jobs.isEmpty && restored.syncIssues.isEmpty)
+        #expect(Set(restored.clearedSyncIssues.map(\.id)) == events)
+        #expect(restored.clearedSyncIssues.contains { $0.name == "original" && $0.reason == "网络连接已断开。" })
+        restored.recordDownload(id: UUID(), account: "test", name: "new failure", state: .failed, bytesDone: 0, totalBytes: 10)
+        #expect(restored.syncIssues.map(\.name) == ["new failure"])
+    }
+
+    @MainActor @Test func legacyHiddenIssueKeysCanBeFoundAfterMigration() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = try makeCloud(in: root)
+        let history = root.appendingPathComponent("transfers.json")
+        let work = WorkspaceModel(cloud: cloud, historyFile: history)
+        work.recordDownload(id: UUID(), account: "test", name: "legacy", state: .failed, bytesDone: 0, totalBytes: 10)
+        let issue = try #require(work.syncIssues.first)
+        let previous = ["test": Set([issue.eventKey])]
+        try JSONEncoder().encode(previous).write(to: root.appendingPathComponent("archived-sync-issues.json"))
+        let restored = WorkspaceModel(cloud: cloud, historyFile: history)
+        #expect(restored.syncIssues.isEmpty && restored.clearedSyncIssues.map(\.name) == ["legacy"])
+        #expect(restored.clearedSyncIssues.first?.clearedAt == nil)
+    }
+
+    @MainActor @Test func recentConfirmedUploadsSurviveQueueCleanupAndDeduplicateDestination() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = try makeCloud(in: root)
+        let history = root.appendingPathComponent("uploads.json")
+        let now = Date()
+        func upload(_ name: String, age: TimeInterval, account: String = "test") -> [String: Any] {
+            let time = now.addingTimeInterval(-age).timeIntervalSinceReferenceDate
+            return ["id": UUID().uuidString, "account": account, "name": name, "bytesDone": 10,
+                    "totalBytes": 10, "state": "succeeded", "message": "", "date": time, "isFinder": false,
+                    "direction": "upload", "directory": "https://example.test/dav",
+                    "uploadConfirmation": ["name": name, "bytes": 10, "confirmedAt": time]]
+        }
+        let rows = [upload("first", age: 10), upload("first", age: 20), upload("second", age: 30),
+                    upload("old", age: 8 * 24 * 60 * 60), upload("foreign", age: 40, account: "other")]
+        try JSONSerialization.data(withJSONObject: rows).write(to: history)
+        let workspace = WorkspaceModel(cloud: cloud, historyFile: history)
+        #expect(workspace.recentUploads.map(\.name) == ["first", "second"])
+        workspace.clearCompletedTransfers()
+        #expect(workspace.jobs.isEmpty)
+        let restored = WorkspaceModel(cloud: cloud, historyFile: history)
+        #expect(restored.recentUploads.map(\.name) == ["first", "second"])
+    }
+
+    @Test func notificationThrottleSuppressesRepeatedFailureWithoutSuppressingOtherItems() {
+        var throttle = IssueNotificationThrottle()
+        let now = Date()
+        let decisions = [
+            throttle.admits("same-upload", now: now),
+            throttle.admits("same-upload", now: now.addingTimeInterval(1)),
+            throttle.admits("other-download", now: now.addingTimeInterval(1)),
+            throttle.admits("same-upload", now: now.addingTimeInterval(300))
+        ]
+        #expect(decisions == [true, false, true, true])
+    }
 }

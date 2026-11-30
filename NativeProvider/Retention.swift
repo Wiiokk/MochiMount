@@ -10,18 +10,18 @@ enum NativeRetention {
         }
         let account = domain.identifier.rawValue
         let store = NativeRetentionStore(account: account)
-        let ancestors = try NativeProviderIndex(account: account).ancestors(of: id)
+        let index = NativeProviderIndex(account: account)
         switch action {
         case "keep", "unkeep":
+            let ancestors = try index.ancestors(of: id)
             try store.set(id, pinned: action == "keep")
             if ancestors.count > 1 { try await manager.signalEnumerator(for: ancestors[1]) }
             try await manager.signalEnumerator(for: .workingSet)
             if action == "keep" { try await manager.requestDownloadForItem(withIdentifier: id) }
         case "release":
-            guard !ancestors.contains(where: store.isPinned) else {
-                throw NSError(domain: "KCloudRetention", code: 1, userInfo: [NSLocalizedDescriptionKey: "请先取消此项目或上级文件夹的长期保留。"])
-            }
-            try await manager.evictItem(identifier: id)
+            try await store.release(id, ancestors: index.ancestors(of:),
+                                    evict: manager.evictItem(identifier:),
+                                    download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
         default: throw CocoaError(.featureUnsupported)
         }
     }
@@ -38,6 +38,16 @@ enum NativeRetention {
 }
 
 extension ProviderService {
+    func cacheDiskUsage(reply: @escaping (Data?, String?) -> Void) {
+        let connection = NSXPCConnection.current()
+        let work = Task {
+            do {
+                let usage = try await ProviderCacheDisk.scan(domain: domain)
+                if !Task.isCancelled { reply(try JSONEncoder().encode(usage), nil) }
+            } catch { if !Task.isCancelled { reply(nil, error.localizedDescription) } }
+        }
+        connection?.invalidationHandler = { work.cancel() }
+    }
     func retentionAction(identifier: String, action: String, reply: @escaping (String?) -> Void) {
         Task {
             do { try await NativeRetention.apply(action, id: .init(identifier), domain: domain); reply(nil) }
@@ -48,10 +58,24 @@ extension ProviderService {
         maintainRetention(maxAgeHours: FinderCacheRetention.defaultHours, reply: reply)
     }
     func maintainRetention(maxAgeHours: Int, reply: @escaping (String?) -> Void) {
+        maintainRetention(maxAgeHours: maxAgeHours, reserveGiB: 0, reply: reply)
+    }
+    func maintainRetention(maxAgeHours: Int, reserveGiB: Int, reply: @escaping (String?) -> Void) {
         let connection = NSXPCConnection.current()
         let work = Task {
             await NativeRetention.prune(domain: domain, maxAgeHours: maxAgeHours)
-            if !Task.isCancelled { reply(nil) }
+            do {
+                if !Task.isCancelled, CacheDiskPressure.validated(reserveGiB) > 0,
+                   let manager = NSFileProviderManager(for: domain),
+                   let root = try? await manager.getUserVisibleURL(for: .rootContainer) {
+                    let scope = root.startAccessingSecurityScopedResource()
+                    defer { if scope { root.stopAccessingSecurityScopedResource() } }
+                    if let free = CacheDiskPressure.available(at: root), free < CacheDiskPressure.bytes(reserveGiB) {
+                        _ = try await ProviderCacheDisk.scan(domain: domain, reserveGiB: reserveGiB)
+                    }
+                }
+                if !Task.isCancelled { reply(nil) }
+            } catch { if !Task.isCancelled { reply(error.localizedDescription) } }
         }
         connection?.invalidationHandler = { work.cancel() }
     }

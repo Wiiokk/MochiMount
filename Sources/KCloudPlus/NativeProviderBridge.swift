@@ -23,7 +23,12 @@ protocol NativeProviderBootstrap {
     func retentionAction(identifier: String, action: String, reply: @escaping (String?) -> Void)
     func maintainRetention(reply: @escaping (String?) -> Void)
     func maintainRetention(maxAgeHours: Int, reply: @escaping (String?) -> Void)
+    func maintainRetention(maxAgeHours: Int, reserveGiB: Int, reply: @escaping (String?) -> Void)
+    func cacheDiskUsage(reply: @escaping (Data?, String?) -> Void)
     func transferActivity(reply: @escaping (Data?, String?) -> Void)
+    func uploadCloudCheck(identifier: String, reply: @escaping (Data?, String?) -> Void)
+    func uploadCopies(request: Data, release: Bool, reply: @escaping (Data?, String?) -> Void)
+    func cancelDownload(identifier: String, reply: @escaping (String?) -> Void)
     func revoke(reply: @escaping (String?) -> Void)
 }
 

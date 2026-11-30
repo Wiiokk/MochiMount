@@ -20,7 +20,8 @@ import Foundation
             try task.run()
             let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
             // Preserving locally modified documents during removal can take longer than a status query.
-            let timeoutSeconds: TimeInterval = request.operation == .disable ? 180 : 30
+            let timeoutSeconds: TimeInterval = [.disable, .diskUsage, .prune, .inspectUploadCopies, .releaseUploadCopies]
+                .contains(request.operation) ? 180 : 30
             DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
             defer {
                 timeout.cancel()
@@ -64,9 +65,31 @@ import Foundation
         _ = try await send(.init(operation: .disable, account: account))
     }
     static func refresh(account: String) async throws { _ = try await send(.init(operation: .refresh, account: account)) }
-    static func prune(account: String, maxAgeHours: Int) async throws {
-        _ = try await send(.init(operation: .prune, account: account, maxAgeHours: maxAgeHours))
+    static func prune(account: String, maxAgeHours: Int, reserveGiB: Int = 0) async throws {
+        _ = try await send(.init(operation: .prune, account: account, maxAgeHours: maxAgeHours, reserveGiB: reserveGiB))
+    }
+    static func diskUsage(account: String) async throws -> CacheDiskUsage? {
+        try await send(.init(operation: .diskUsage, account: account)).diskUsage
     }
     static func activity(account: String) async throws -> Data? { try await send(.init(operation: .activity, account: account)).activity }
+    static func cancelDownload(account: String, id: UUID) async throws {
+        _ = try await send(.init(operation: .cancelDownload, account: account, transferID: id))
+    }
     static func open(account: String) async throws { _ = try await send(.init(operation: .open, account: account)) }
+    static func revealIssue(account: String, job: UUID, conflict: Bool) async throws {
+        _ = try await send(.init(operation: .revealIssue, account: account, transferID: job, revealConflict: conflict))
+    }
+    static func retryIssue(account: String, job: UUID) async throws {
+        _ = try await send(.init(operation: .retryIssue, account: account, transferID: job))
+    }
+    static func checkUpload(account: String, id: UUID) async throws -> UploadCloudCheck {
+        guard let result = try await send(.init(operation: .verifyUpload, account: account, transferID: id)).uploadCheck else {
+            throw CloudFailure("访达未返回核对结果。")
+        }
+        return result
+    }
+    static func uploadCopies(account: String, ids: [UUID], release: Bool) async throws -> [UploadCopyResult] {
+        try await send(.init(operation: release ? .releaseUploadCopies : .inspectUploadCopies, account: account,
+                             transferIDs: ids)).uploadCopies ?? []
+    }
 }

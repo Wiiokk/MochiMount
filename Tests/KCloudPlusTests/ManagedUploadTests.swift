@@ -3,6 +3,34 @@ import Testing
 @testable import KCloudPlus
 
 struct ManagedUploadTests {
+    @Test func withdrawnSourceIsDistinctFromServerErrors() async throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let endpoint = URL(string: "https://example.test/dav")!
+        let c = DAVAccessCredentials(endpoint: endpoint, username: "test", password: "test", connectionID: "test")
+        do {
+            _ = try await ManagedUpload.send(file: missing, name: "document.txt", directory: endpoint, credentials: c) { _, _ in }
+            Issue.record("A removed source must stop before reaching DAV")
+        } catch ManagedUploadError.sourceRemoved { }
+        #expect(!ManagedUpload.missingLocalFile(DAVProbeError.http(404)))
+        #expect(!ManagedUpload.missingLocalFile(POSIXError(.EACCES)))
+    }
+
+    @Test func cloudRecheckDistinguishesVerifiedMetadataFromMissingAndChangedContent() throws {
+        let url = URL(string: "https://example.test/dav/document.txt")!
+        let original = DAVEntry(url: url, name: "document.txt", isDirectory: false, size: 4, createdAt: nil, modifiedAt: nil, etag: "\"verified\"")
+        let proof = try #require(UploadConfirmation(original))
+        func result(_ size: Int64?, _ etag: String?) -> UploadCloudCheck.Result {
+            let entry = DAVEntry(url: url, name: original.name, isDirectory: false, size: size, createdAt: nil, modifiedAt: nil, etag: etag)
+            return UploadCloudCheck.compare(entry, expectedBytes: proof.bytes, initial: proof).result
+        }
+        #expect(result(4, "W/\"verified\"") == .matched)
+        #expect(result(4, "\"different\"") == .changed)
+        #expect(result(5, "\"verified\"") == .changed)
+        #expect(result(4, nil) == .sizeOnly)
+        #expect(result(nil, nil) == .unavailable)
+        #expect(UploadCloudCheck.compare(nil, expectedBytes: proof.bytes, initial: proof).result == .missing)
+    }
+
     @Test func preservesConcurrentFileAndCleansStagingAfterSizeMismatch() async throws {
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Fixtures/upload_server.py")
@@ -20,13 +48,15 @@ struct ManagedUploadTests {
         defer { try? FileManager.default.removeItem(at: input) }
         let data = Data(repeating: 0x45, count: 210_011)
         try data.write(to: input)
-        func upload(_ scope: String) async throws {
+        @discardableResult func upload(_ scope: String) async throws -> DAVEntry {
             let endpoint = base.appendingPathComponent(scope)
             let credentials = DAVAccessCredentials(endpoint: endpoint, username: "fixture", password: "fixture", connectionID: "fixture")
-            try await ManagedUpload.send(file: input, name: "file", directory: endpoint, credentials: credentials) { _, _ in }
+            return try await ManagedUpload.send(file: input, name: "file", directory: endpoint, credentials: credentials) { _, _ in }
         }
 
-        try await upload("normal")
+        let final = try await upload("normal")
+        let confirmation = try #require(UploadConfirmation(final))
+        #expect(confirmation.name == "file" && confirmation.bytes == data.count)
         let normal = try await URLSession.shared.data(from: base.appendingPathComponent("normal/file")).0
         #expect(normal == data)
         await #expect(throws: DAVFileError.exists) { try await upload("normal") }

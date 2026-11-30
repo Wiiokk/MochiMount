@@ -18,5 +18,13 @@
 		<key>NSExtensionFileProviderActionActivationRule</key>
 		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPinned == YES).@count == fileproviderItems.@count</string>
 	</dict>
+	<dict>
+		<key>NSExtensionFileProviderActionIdentifier</key>
+		<string>app.kcloudplus.release</string>
+		<key>NSExtensionFileProviderActionName</key>
+		<string>释放访达本地副本</string>
+		<key>NSExtensionFileProviderActionActivationRule</key>
+		<string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudCanRelease == YES AND ($file.isDownloaded == YES OR $file.userInfo.kcloudFolder == YES)).@count == fileproviderItems.@count</string>
+	</dict>
 </array>
 </plist>

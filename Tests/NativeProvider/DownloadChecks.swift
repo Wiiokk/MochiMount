@@ -8,6 +8,11 @@ private struct Row: Decodable {
     let done: Int64
     let total: Int64?
     let state: String
+    let cancellable: Bool?
+    let retryKind: String?
+    let issueKind: String?
+    let itemID: String?
+    let parentID: String?
 }
 
 @main enum DownloadChecks {
@@ -23,13 +28,16 @@ private struct Row: Decodable {
         let size: Int64 = 1_048_576
         func rows() throws -> [Row] { try JSONDecoder().decode([Row].self, from: activity.snapshot(domain)) }
         func fetch(_ name: String, to url: URL) -> Task<(URL, ProviderItem), Error> {
-            Task {
+            let progress = Progress(totalUnitCount: 1)
+            let task = Task {
                 try await ProviderDownload.fetch(endpoint.appendingPathComponent(name), credentials: credentials, requestedVersion: nil,
-                    domain: domain, progress: Progress(totalUnitCount: 1), activity: activity, destination: { url }, makeItem: { entry in
+                    domain: domain, progress: progress, activity: activity, destination: { url }, makeItem: { entry in
                         try ProviderItem(id: .init(entry.name), parent: .rootContainer, entry: entry, domain: domain,
                                          readOnly: false, cachedLocal: .init(), cachedPinned: false)
                     })
             }
+            progress.cancellationHandler = { task.cancel() }
+            return task
         }
         @Sendable func observe(_ name: String, unknown: Bool = false) async throws -> Row {
             let deadline = ContinuousClock.now + .seconds(8)
@@ -85,9 +93,12 @@ private struct Row: Decodable {
         let cancelledURL = directory.appendingPathComponent("cancelled")
         let cancel = fetch("cancel-slow", to: cancelledURL)
         let cancelRow = try await observe("cancel-slow")
-        cancel.cancel()
+        let other = NSFileProviderDomain(identifier: .init(UUID().uuidString), displayName: "Other")
+        precondition(cancelRow.cancellable == true && !activity.cancelDownload(other, id: cancelRow.id))
+        precondition(activity.cancelDownload(domain, id: cancelRow.id))
         do { _ = try await cancel.value; fatalError("Cancellation should fail") } catch is CancellationError {}
         let afterCancel = try rows().first { $0.id == cancelRow.id }
+        precondition(afterCancel?.cancellable == false && !activity.cancelDownload(domain, id: cancelRow.id))
         precondition(afterCancel?.state == "cancelled" && (afterCancel?.done ?? -1) >= cancelRow.done)
         precondition(!FileManager.default.fileExists(atPath: cancelledURL.path))
 
@@ -99,6 +110,8 @@ private struct Row: Decodable {
         catch { let error = error as NSError; precondition(error.domain == NSFileProviderErrorDomain && error.code == NSFileProviderError.versionNoLongerAvailable.rawValue) }
         let changed = try rows().first { $0.id == changeRow.id }
         precondition(changed?.state == "failed" && changed?.done == size && !FileManager.default.fileExists(atPath: lateURL.path))
+        precondition(changed?.retryKind == "download" && changed?.itemID == "change-slow" &&
+                     changed?.parentID == NSFileProviderItemIdentifier.rootContainer.rawValue && changed?.issueKind == "failed")
 
         try await control("break-length")
         let shortURL = directory.appendingPathComponent("short")
@@ -118,7 +131,7 @@ private struct Row: Decodable {
         precondition(!activeDelete.contains { $0.id == note })
         let restarted = ProviderActivity(directory: { _ in directory })
         let recovered = try JSONDecoder().decode([Row].self, from: restarted.snapshot(domain)).first { $0.id == note }
-        precondition(recovered?.state == "failed")
+        precondition(recovered?.state == "failed" && recovered?.issueKind == "interrupted" && recovered?.retryKind == nil)
         activity.record(domain: domain, id: note, name: "delete", state: "succeeded", recoveryOnly: true)
         let afterDelete = try rows()
         precondition(afterDelete.count == 7)

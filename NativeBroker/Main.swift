@@ -47,8 +47,22 @@ struct CloudFailure: LocalizedError {
         case .configured: response.flag = try await DomainManager.configured(account: account)
         case .disable: try await DomainManager.disable(account: account)
         case .refresh: try await DomainManager.refresh(account: account)
-        case .prune: try await DomainManager.prune(account: account, maxAgeHours: FinderCacheRetention.validated(request.maxAgeHours))
+        case .prune: try await DomainManager.prune(account: account, maxAgeHours: FinderCacheRetention.validated(request.maxAgeHours), reserveGiB: CacheDiskPressure.validated(request.reserveGiB))
+        case .diskUsage: response.diskUsage = try await DomainManager.diskUsage(account: account)
         case .activity: response.activity = try await DomainManager.activity(account: account)
+        case .verifyUpload:
+            guard let id = request.transferID else { throw CloudFailure("缺少上传记录标识。") }
+            response.uploadCheck = try await DomainManager.checkUpload(account: account, id: id)
+        case .inspectUploadCopies, .releaseUploadCopies:
+            response.uploadCopies = try await DomainManager.uploadCopies(account: account, ids: request.transferIDs ?? [],
+                release: request.operation == .releaseUploadCopies)
+        case .cancelDownload:
+            guard let id = request.transferID else { throw CloudFailure("缺少下载任务标识。") }
+            try await DomainManager.cancelDownload(account: account, id: id)
+        case .revealIssue, .retryIssue:
+            guard let id = request.transferID else { throw CloudFailure("缺少同步问题记录标识。") }
+            try await DomainManager.actOnIssue(account: account, id: id,
+                retry: request.operation == .retryIssue, conflict: request.revealConflict == true)
         case .open:
             let state = try await DomainManager.state(account: account)
             guard let root = state.root,

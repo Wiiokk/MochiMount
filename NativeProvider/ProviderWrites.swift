@@ -16,6 +16,7 @@ private struct CreationReceipt: Codable {
 
 extension NativeProvider {
     private func writeError(_ error: Error) -> Error {
+        if case ManagedUploadError.sourceRemoved = error { return CocoaError(.userCancelled) }
         let mapped = providerError(error) as NSError
         if mapped.domain == NSCocoaErrorDomain || mapped.domain == NSFileProviderErrorDomain { return mapped }
         let code: NSFileProviderError.Code
@@ -53,11 +54,20 @@ extension NativeProvider {
                     contents url: URL?, options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let isDir = itemTemplate.contentType?.conforms(to: .directory) == true
-        let job = ProviderTransferProgress(domain, itemTemplate.filename, direction: .upload, reportsFailure: !isDir)
+        let job = ProviderTransferProgress(domain, itemTemplate.filename, direction: .upload,
+            context: .init(parentID: itemTemplate.parentItemIdentifier.rawValue, operation: isDir ? "createFolder" : "create"))
+        let origin = ProviderUploadOrigin()
+        let key = ProviderPendingWrites.Key(domain: domain.identifier.rawValue, item: itemTemplate.itemIdentifier.rawValue)
+        ProviderPendingWrites.shared.insert(origin, for: key)
         let task = Task {
+            defer { ProviderPendingWrites.shared.remove(origin, for: key) }
             do {
                 try enforceWritable()
                 let c = try credentials()
+                if !isDir {
+                    await origin.watch(domain: domain, parent: itemTemplate.parentItemIdentifier, name: itemTemplate.filename)
+                    try Task.checkCancellation()
+                }
                 let dir = try self.url(for: itemTemplate.parentItemIdentifier, using: c)
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename)
                 if itemTemplate.contentType?.conforms(to: .symbolicLink) == true { throw ProviderWriteError.fileType }
@@ -72,31 +82,37 @@ extension NativeProvider {
                         throw try collision(existing, c)
                     }
                 } else if isDir {
+                    try origin.beginCommit()
                     try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
                                                     directory: dir, name: itemTemplate.filename)
                 } else if let url {
-                    try await ManagedUpload.send(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
-                                                 credentials: c, progress: { job.update($0, $1) })
+                    remote = try await ManagedUpload.send(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
+                                                         credentials: c, beforeCommit: { try origin.beginCommit() }, progress: { job.update($0, $1) })
                 } else if options.contains(.mayAlreadyExist) {
                     job.finish()
                     completionHandler(nil, [], false, nil)
                     return
                 } else {
+                    if (itemTemplate.documentSize ?? nil)?.int64Value ?? 0 > 0 {
+                        throw ProviderWriteError.missingContents
+                    }
                     let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                     try Data().write(to: empty, options: .withoutOverwriting)
                     defer { try? FileManager.default.removeItem(at: empty) }
-                    try await ManagedUpload.send(file: empty, name: itemTemplate.filename, directory: dir, credentials: c,
-                                                 progress: { job.update($0, $1) })
+                    remote = try await ManagedUpload.send(file: empty, name: itemTemplate.filename, directory: dir, credentials: c,
+                                                         beforeCommit: { try origin.beginCommit() }, progress: { job.update($0, $1) })
                 }
                 if remote == nil { remote = try await ProviderDAVWrites.require(target, c) }
                 guard let remote else { throw ProviderWriteError.missingContents }
                 let result = try item(remote, using: c)
+                job.identify(result)
                 let savedReceipt = CreationReceipt(id: result.itemIdentifier.rawValue, version: result.itemVersion.contentVersion)
                 try JSONEncoder().encode(savedReceipt).write(to: receipt, options: .atomic)
                 try ProviderLocalMetadata.update(itemTemplate, fields: fields, domain: domain, identifier: result.itemIdentifier)
                 let saved = try item(remote, using: c)
+                origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
                 signal([saved.parentItemIdentifier])
-                job.finish()
+                job.finish(confirmedUpload: UploadConfirmation(remote))
                 completionHandler(saved, [], false, nil)
             } catch {
                 var failure = error
@@ -105,11 +121,13 @@ extension NativeProvider {
                    let path = try? DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename),
                    let existing = try? await ProviderDAVWrites.require(path, c),
                    let conflict = try? collision(existing, c) { failure = conflict }
-                job.finish(failure)
+                if case ManagedUploadError.sourceRemoved = failure { job.finish(failure, sourceRemoved: true) }
+                else { job.finish(failure) }
                 completionHandler(nil, [], false, writeError(failure))
             }
         }
-        job.progress.cancellationHandler = { task.cancel() }
+        origin.attach { task.cancel() }
+        job.progress.cancellationHandler = { origin.cancel() }
         return job.progress
     }
 
@@ -117,17 +135,43 @@ extension NativeProvider {
                     changedFields fields: NSFileProviderItemFields, contents newContents: URL?,
                     options: NSFileProviderModifyItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        let job = ProviderTransferProgress(domain, changed.filename, direction: .upload, reportsFailure: fields.contains(.contents))
+        let operation: String
+        if fields.contains(.parentItemIdentifier) { operation = "move" }
+        else if fields.contains(.filename) { operation = "rename" }
+        else if fields.contains(.contents) { operation = "modify" }
+        else { operation = "metadata" }
+        let job = ProviderTransferProgress(domain, changed.filename, direction: .upload, reportsFailure: fields != .lastUsedDate,
+            context: .init(itemID: changed.itemIdentifier.rawValue, parentID: changed.parentItemIdentifier.rawValue, operation: operation))
+        let origin = ProviderUploadOrigin()
+        let key = ProviderPendingWrites.Key(domain: domain.identifier.rawValue, item: changed.itemIdentifier.rawValue)
+        if fields.contains(.contents) { ProviderPendingWrites.shared.insert(origin, for: key) }
         let task = Task {
+            defer { ProviderPendingWrites.shared.remove(origin, for: key) }
             do {
+                if fields == .lastUsedDate && newContents == nil {
+                    let strict: Bool
+                    if #available(macOS 26, *) { strict = options.contains(.failOnConflict) } else { strict = false }
+                    if let saved = try ProviderLastUse.acknowledge(changed, base: strict ? version : nil,
+                                                                 domain: domain, index: index, readOnly: isReadOnly()) {
+                        signal([saved.parentItemIdentifier])
+                        job.finish()
+                        completionHandler(saved, [], false, nil)
+                        return
+                    }
+                }
                 try enforceWritable()
                 let c = try credentials()
+                if fields.contains(.contents) {
+                    await origin.watch(domain: domain, parent: changed.parentItemIdentifier, name: changed.filename)
+                    try Task.checkCancellation()
+                }
                 let id = changed.itemIdentifier
                 let source = try self.url(for: id, using: c)
                 guard let current = try await DAVFiles.metadata(at: source, credentials: c) else {
                     throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: id)
                 }
                 let old = try item(current, using: c)
+                job.identify(old)
                 var result = current
                 let structural = fields.contains(.filename) || fields.contains(.parentItemIdentifier)
                 let hasContent = fields.contains(.contents) && !current.isDirectory
@@ -145,12 +189,13 @@ extension NativeProvider {
                     guard !strict, hasContent, let newContents else { throw ProviderWriteError.versionChanged }
                     let copy = try await ProviderDAVWrites.saveConflict(file: checkedContents(newContents), preferred: target.lastPathComponent,
                                                                        parent: target.deletingLastPathComponent(), c: c,
+                                                                       beforeCommit: { try origin.beginCommit() },
                                                                        progress: { job.update($0, $1) })
                     let conflict = try item(copy, using: c)
+                    job.savedConflict(conflict)
                     try ProviderLocalMetadata.update(changed, fields: fields, domain: domain, identifier: conflict.itemIdentifier)
                     signal([old.parentItemIdentifier, conflict.parentItemIdentifier])
-                    job.setWarning("另一台设备已修改原件；本地更改已同步为“" + copy.name + "”。")
-                    job.finish()
+                    job.finish(confirmedUpload: UploadConfirmation(copy))
                     completionHandler(old, [], true, nil)
                     return
                 }
@@ -161,23 +206,51 @@ extension NativeProvider {
                 if hasContent {
                     guard let newContents else { throw ProviderWriteError.missingContents }
                     result = try await ProviderDAVWrites.replace(current, to: target, contents: checkedContents(newContents), c,
-                                                                 recovery: { job.checkpoint($0) }, warning: { job.setWarning($0) }, progress: { job.update($0, $1) })
+                                                                 recovery: { job.checkpoint($0) }, beforeCommit: { try origin.beginCommit() },
+                                                                 warning: { job.setWarning($0) }, progress: { job.update($0, $1) })
                 } else if moving {
                     result = try await ProviderDAVWrites.rename(current, to: target, c)
                 }
                 if moving { try relocate(id, to: result.url, using: c) }
                 try ProviderLocalMetadata.update(changed, fields: fields, domain: domain, identifier: id)
                 let saved = try item(result, using: c)
+                job.identify(saved)
+                origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
                 signal([old.parentItemIdentifier, saved.parentItemIdentifier])
-                job.finish()
+                job.finish(confirmedUpload: hasContent ? UploadConfirmation(result) : nil)
                 completionHandler(saved, [], false, nil)
             } catch {
-                job.finish(error)
+                let retryable: Bool
+                switch error {
+                case DAVProbeError.network, DAVProbeError.http(408), DAVProbeError.http(429),
+                     DAVProbeError.http(500...599), DAVFileError.locked, ManagedUploadError.stage:
+                    retryable = fields.contains(.contents) && !fields.contains(.filename) && !fields.contains(.parentItemIdentifier)
+                default: retryable = false
+                }
+                if case ManagedUploadError.sourceRemoved = error { job.finish(error, sourceRemoved: true) }
+                else { job.finish(error, retryKind: retryable ? "upload" : nil) }
                 completionHandler(nil, [], false, writeError(error))
             }
         }
-        job.progress.cancellationHandler = { task.cancel() }
+        origin.attach { task.cancel() }
+        job.progress.cancellationHandler = { origin.cancel() }
         return job.progress
+    }
+
+    private func deletionTarget(_ identifier: NSFileProviderItemIdentifier, using c: DAVAccessCredentials) throws -> (URL, CreationReceipt?)? {
+        func known(_ id: NSFileProviderItemIdentifier) throws -> URL? {
+            do { return try url(for: id, using: c) }
+            catch let error as NSError where error.domain == NSFileProviderErrorDomain && error.code == NSFileProviderError.noSuchItem.rawValue {
+                return nil
+            }
+        }
+        if let target = try known(identifier) { return (target, nil) }
+        let source = try ProviderStorage.directory(domain).appendingPathComponent("create-" + ProviderStorage.key(identifier.rawValue))
+        let receipt: CreationReceipt
+        do { receipt = try JSONDecoder().decode(CreationReceipt.self, from: Data(contentsOf: source)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        guard let target = try known(.init(receipt.id)) else { return nil }
+        return (target, receipt)
     }
 
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
@@ -185,43 +258,64 @@ extension NativeProvider {
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
         let task = Task {
+            let note = UUID()
+            let cached = try? index.cachedEntry(for: identifier)
+            var name = cached.map { "删除“" + $0.entry.name + "”" } ?? "访达删除操作"
+            var context = ProviderIssueContext(itemID: cached == nil ? nil : identifier.rawValue, parentID: cached?.parent.rawValue, operation: "delete")
             do {
                 guard identifier != .rootContainer else { throw DAVFileError.invalidPath }
+                try enforceWritable()
+                let key = ProviderPendingWrites.Key(domain: domain.identifier.rawValue, item: identifier.rawValue)
+                let racedWrites = await ProviderPendingWrites.shared.beginDelete(key)
+                defer { ProviderPendingWrites.shared.endDelete(key) }
+                try Task.checkCancellation()
                 let c = try credentials()
-                let target = try self.url(for: identifier, using: c)
+                guard let (target, provisional) = try deletionTarget(identifier, using: c) else {
+                    completionHandler(nil)
+                    return
+                }
+                let stableID = provisional.map { NSFileProviderItemIdentifier($0.id) } ?? identifier
                 guard let remote = try await DAVFiles.metadata(at: target, credentials: c) else {
-                    try forget(identifier)
+                    try forget(stableID)
                     completionHandler(nil)
                     return
                 }
                 let old = try item(remote, using: c)
-                guard try !isReadOnly(), old.itemVersion.contentVersion == version.contentVersion else {
+                name = "删除“" + old.filename + "”"
+                context = .init(itemID: old.itemIdentifier.rawValue, parentID: old.parentItemIdentifier.rawValue, operation: "delete")
+                let actualVersion = old.itemVersion.contentVersion
+                let approved = provisional.map { $0.version == actualVersion } ??
+                    (actualVersion == version.contentVersion || racedWrites.contains { $0.id == stableID.rawValue && $0.version == actualVersion })
+                guard old.itemIdentifier == stableID, approved else {
                     throw NSError.fileProviderErrorForRejectedDeletion(of: old)
                 }
                 // Recovery notes survive a process exit. A normal DELETE is not an upload.
-                let note = UUID()
-                let name = "删除“" + old.filename + "”"
                 let activity = ProviderActivity.shared
+                let checkpointName = name, checkpointContext = context
                 do {
                     try await ProviderDAVWrites.delete(remote, recursive: options.contains(.recursive), c, recovery: {
-                        activity.record(domain: self.domain, id: note, name: name, message: $0, recoveryOnly: true)
+                        activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
                     })
-                    activity.record(domain: domain, id: note, name: name, state: "succeeded", recoveryOnly: true)
                 } catch {
                     activity.record(domain: domain, id: note, name: name, state: error is CancellationError ? "cancelled" : "failed",
-                                    message: error.localizedDescription, recoveryOnly: true)
+                                    message: error.localizedDescription, recoveryOnly: true, context: context)
                     switch error {
                     case ProviderWriteError.directoryNotEmpty: throw NSFileProviderError(.directoryNotEmpty)
                     case ProviderWriteError.versionChanged: throw NSError.fileProviderErrorForRejectedDeletion(of: old)
                     default: throw error
                     }
                 }
-                try forget(identifier)
-                try ProviderLocalMetadata.remove(domain: domain, identifier: identifier)
+                try forget(stableID)
+                try ProviderLocalMetadata.remove(domain: domain, identifier: stableID)
                 signal([old.parentItemIdentifier])
+                activity.record(domain: domain, id: note, name: name, state: "succeeded", recoveryOnly: true)
                 progress.completedUnitCount = 1
                 completionHandler(nil)
-            } catch { completionHandler(writeError(error)) }
+            } catch {
+                ProviderActivity.shared.record(domain: domain, id: note, name: name, state: error is CancellationError ? "cancelled" : "failed",
+                    message: error.localizedDescription, recoveryOnly: true, context: context)
+                completionHandler(writeError(error))
+            }
         }
         progress.cancellationHandler = { task.cancel() }
         return progress

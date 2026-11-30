@@ -25,11 +25,14 @@ final class CloudModel: ObservableObject {
     @Published var reconnectAfterInterruption = true
     @Published var finderCacheHours = MountPreferences.defaultFinderCacheHours
     @Published var healthIntervalSeconds = MountPreferences.defaultHealthIntervalSeconds
+    @Published var diskReserveGiB = 0
+    @Published private(set) var authorizationFailureDate: Date?
     @Published private(set) var connectionHealth: ConnectionHealth = .idle
     @Published private(set) var healthMessage = "启用访达位置后将定期检查授权目录。"
     @Published private(set) var nextRecoveryAt: Date?
     var canCancelRecovery: Bool { !isMounted && intent == .recovering && !isBusy }
     var savedConnectionID: String? { configuration.profile?.credentialID }
+    var savedProfile: ConnectionProfile? { configuration.profile }
     @Published var pendingPage: String?
     @Published private(set) var mountedPath: String?
     @Published private(set) var actualReadOnly: Bool?
@@ -45,6 +48,8 @@ final class CloudModel: ObservableObject {
     var savedVolumeName: String { "123云盘" }
     var savedReadOnly: Bool { configuration.mount.readOnly }
     var savedFinderCacheHours: Int { configuration.mount.finderCacheHours }
+    var savedDiskReserveGiB: Int { configuration.mount.diskReserveGiB }
+    var issueNotificationsEnabled: Bool { configuration.mount.issueNotifications }
     var savedMountDirectory: String { configuration.mount.directory }
 
     private let file: URL
@@ -362,6 +367,7 @@ final class CloudModel: ObservableObject {
     private func markHealthy(_ check: DAVProbeResult) {
         policy.reset()
         connectionHealth = .healthy
+        authorizationFailureDate = nil
         healthMessage = "授权目录可读 · \(check.latencyMS) ms"
         nextRecoveryAt = nil
         if isMounted { saveIntent(.attached) }
@@ -379,6 +385,12 @@ final class CloudModel: ObservableObject {
         } else {
             stopWatch()
             connectionHealth = .needsAttention
+            switch error as? DAVProbeError {
+            case .invalidCredentials, .http(401), .http(403):
+                if authorizationFailureDate == nil { authorizationFailureDate = Date() }
+            default:
+                break
+            }
             healthMessage = error.localizedDescription
             if !isMounted { saveIntent(.paused) }
             record("连接需要处理", healthMessage, .warning)
@@ -446,6 +458,14 @@ final class CloudModel: ObservableObject {
             } catch {
                 self.refreshState()
                 if self.isMounted { self.handleWatchFailure(error) }
+                else {
+                    switch error as? DAVProbeError {
+                    case .invalidCredentials, .http(401), .http(403):
+                        self.handleWatchFailure(error)
+                    default:
+                        break
+                    }
+                }
                 throw error
             }
             self.markHealthy(check)
@@ -459,7 +479,9 @@ final class CloudModel: ObservableObject {
             var next = configuration
             let settings = try MountPreferences(volumeName: volumeName, directory: mountDirectory,
                 readOnly: readOnly, mountOnLaunch: mountOnLaunch, reconnectAfterInterruption: reconnectAfterInterruption,
-                finderCacheHours: finderCacheHours, healthIntervalSeconds: healthIntervalSeconds).validated()
+                finderCacheHours: finderCacheHours, healthIntervalSeconds: healthIntervalSeconds,
+                diskReserveGiB: diskReserveGiB,
+                issueNotifications: configuration.mount.issueNotifications).validated()
             let reschedule = scheduledCheck == .regular && settings.healthIntervalSeconds != configuration.mount.healthIntervalSeconds
             if isMounted && (settings.target != configuration.mount.target || settings.readOnly != configuration.mount.readOnly) {
                 throw CloudFailure("请先停用访达位置，再更改访问模式。")
@@ -534,6 +556,7 @@ final class CloudModel: ObservableObject {
             nativeFinderSummary = "启用后，可在访达的「位置」中打开 123云盘。"
             credentials = nil
             connectionHealth = .idle
+            authorizationFailureDate = nil
             healthMessage = "启用访达位置后将定期检查授权目录。"
             endpoint = ConnectionProfile.defaultEndpoint
             username = ""
@@ -553,6 +576,13 @@ final class CloudModel: ObservableObject {
         reconnectAfterInterruption = settings.reconnectAfterInterruption
         finderCacheHours = settings.finderCacheHours
         healthIntervalSeconds = settings.healthIntervalSeconds
+        diskReserveGiB = settings.diskReserveGiB
+    }
+
+    func setIssueNotifications(_ enabled: Bool) throws {
+        var next = configuration
+        next.mount.issueNotifications = enabled
+        try commit(next)
     }
 
     private func requireProfile() throws -> ConnectionProfile {

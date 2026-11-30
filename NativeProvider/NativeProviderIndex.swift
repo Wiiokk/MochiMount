@@ -81,6 +81,16 @@ final class NativeProviderIndex: @unchecked Sendable {
         }
         return value
     }
+    func cachedEntry(for identifier: NSFileProviderItemIdentifier) throws -> (parent: NSFileProviderItemIdentifier, entry: DAVEntry)? {
+        try database { db in
+            guard let row = try rows(db, "SELECT path,entry FROM nodes WHERE id=? AND entry<>''", [identifier.rawValue]).first else {
+                return nil
+            }
+            let parent = row[0].split(separator: "/").dropLast().joined(separator: "/")
+            return (try id(db, path: parent), try JSONDecoder().decode(DAVEntry.self, from: Data(row[1].utf8)))
+        }
+    }
+
     func isKnownFile(_ id: NSFileProviderItemIdentifier) throws -> Bool {
         guard id != .rootContainer else { return false }
         return try database { db in

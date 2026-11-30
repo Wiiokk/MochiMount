@@ -27,6 +27,9 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     var contentType: UTType { entry.isDirectory ? .folder : (UTType(filenameExtension:(filename as NSString).pathExtension) ?? .data) }
     var capabilities: NSFileProviderItemCapabilities {
         var c: NSFileProviderItemCapabilities = entry.isDirectory ? [.allowsContentEnumerating] : [.allowsReading]
+        // Some Finder eviction paths still check the capability in addition to contentPolicy.
+        // Releasing local bytes is independent of the account's permission to edit the cloud.
+        if itemIdentifier != .rootContainer && !pinned { c.insert(.allowsEvicting) }
         if !readOnly {
             if entry.isDirectory { c.insert(.allowsAddingSubItems) } else { c.insert(.allowsWriting) }
             if itemIdentifier != .rootContainer { c.formUnion([.allowsDeleting,.allowsRenaming,.allowsReparenting]) }
@@ -46,7 +49,10 @@ final class ProviderItem: NSObject, NSFileProviderItem {
         return flags
     }
     var typeAndCreator: NSFileProviderTypeAndCreator {local.typeAndCreator ?? NSFileProviderTypeAndCreator(type:0,creator:0)}
-    var userInfo: [AnyHashable:Any]? {["kcloudPinned":pinned]}
+    var userInfo: [AnyHashable:Any]? {
+        ["kcloudPinned": pinned, "kcloudCanRelease": itemIdentifier != .rootContainer && !pinned,
+         "kcloudFolder": entry.isDirectory]
+    }
     var itemVersion: NSFileProviderItemVersion {
         let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
         // A directory has its own child enumerator. Changes to the children must not invalidate

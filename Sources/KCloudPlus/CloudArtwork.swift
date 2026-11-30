@@ -17,6 +17,69 @@ enum Workbench {
     static let stone = tone((0.425, 0.403, 0.355), (0.72, 0.70, 0.635))
     static let ink = tone((0.185, 0.158, 0.124), (0.944, 0.916, 0.847))
     static let border = tone((0.835, 0.814, 0.760), (0.315, 0.296, 0.264))
+    static let verified = tone((0.165, 0.390, 0.315), (0.504, 0.781, 0.675))
+    static let storageHeld = tone((0.465, 0.398, 0.293), (0.752, 0.638, 0.459))
+    static let storageFreeable = tone((0.321, 0.524, 0.497), (0.446, 0.686, 0.643))
+    static let storageProtected = tone((0.562, 0.593, 0.626), (0.600, 0.654, 0.719))
+}
+
+struct MochiGlassControls<Content: View>: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26.0, *), !reduceTransparency {
+            GlassEffectContainer(spacing: 8, content: content)
+        } else { content() }
+    }
+}
+
+private struct MochiSecondaryControl: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency { content.buttonStyle(.glass) }
+        else { content.buttonStyle(.bordered) }
+    }
+}
+
+private struct MochiGlassSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var interactive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency {
+            content.glassEffect(.regular.interactive(interactive), in: Capsule())
+        } else {
+            content.background(.quaternary, in: Capsule())
+        }
+    }
+}
+
+private struct MochiWindowToolbar: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency { content }
+        else {
+            content
+                .toolbarBackground(colorScheme == .dark ? Color(white: 0.15) : Color(red: 0.96, green: 0.96, blue: 0.955),
+                                   for: .windowToolbar)
+                .toolbarBackground(.visible, for: .windowToolbar)
+        }
+    }
+}
+
+extension View {
+    func mochiSecondaryControl() -> some View { modifier(MochiSecondaryControl()) }
+    func mochiGlassSurface(interactive: Bool = false) -> some View { modifier(MochiGlassSurface(interactive: interactive)) }
+    func mochiWindowToolbar() -> some View { modifier(MochiWindowToolbar()) }
+
+    @ViewBuilder func mochiScrollEdge() -> some View {
+        if #available(macOS 26.0, *) { scrollEdgeEffectStyle(.soft, for: .top) }
+        else { self }
+    }
 }
 
 private struct MochiButtonFace: ViewModifier {

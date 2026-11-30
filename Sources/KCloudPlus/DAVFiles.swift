@@ -11,6 +11,35 @@ struct DAVEntry: Identifiable, Hashable, Codable, Sendable {
     var id: URL { url }
 }
 
+extension UploadConfirmation {
+    init?(_ final: DAVEntry, at now: Date = Date()) {
+        guard let size = final.size, size >= 0, !final.isDirectory else { return nil }
+        self.init(name: final.name, bytes: size, confirmedAt: now, etag: final.etag, modifiedAt: final.modifiedAt)
+    }
+}
+
+extension UploadCloudCheck {
+    static func compare(_ entry: DAVEntry?, expectedBytes: Int64, initial: UploadConfirmation?,
+                        at now: Date = Date()) -> Self {
+        let result: Result
+        if let entry {
+            if entry.isDirectory { result = .changed }
+            else if let size = entry.size {
+                if size != expectedBytes { result = .changed }
+                else if let initial, let previous = initial.etag, !previous.isEmpty,
+                        let current = entry.etag, !current.isEmpty {
+                    // 123 may briefly present the same validator with a weak prefix.
+                    func normalized(_ tag: String) -> String { tag.hasPrefix("W/") ? String(tag.dropFirst(2)) : tag }
+                    result = normalized(previous) == normalized(current) ? .matched : .changed
+                } else if let initial, let previous = initial.modifiedAt, let current = entry.modifiedAt {
+                    result = previous == current ? .matched : .changed
+                } else { result = .sizeOnly }
+            } else { result = .unavailable }
+        } else { result = .missing }
+        return Self(result: result, checkedAt: now, name: entry?.name)
+    }
+}
+
 struct DAVQuota: Equatable, Sendable {
     let used: Int64?
     let available: Int64?
@@ -84,8 +113,8 @@ enum DAVFiles {
         throw DAVFileError.pendingDelete
     }
 
-    static func metadata(at target: URL, credentials: DAVAccessCredentials) async throws -> DAVEntry? {
-        try await metadata(at: target, endpoint: credentials.endpoint, username: credentials.username, password: credentials.password)
+    static func metadata(at target: URL, credentials: DAVAccessCredentials, timeout: TimeInterval = 90) async throws -> DAVEntry? {
+        try await metadata(at: target, endpoint: credentials.endpoint, username: credentials.username, password: credentials.password, timeout: timeout)
     }
 
     private static func metadata(at target: URL, endpoint: URL, username: String, password: String, timeout: TimeInterval = 90) async throws -> DAVEntry? {

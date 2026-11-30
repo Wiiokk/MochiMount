@@ -19,9 +19,12 @@ actor LocalFileCache {
 
     private let root: URL
     private let clock: @Sendable () -> Date
+    private let availableSpace: @Sendable (URL) -> Int64?
     private let fm = FileManager.default
 
-    init(root: URL? = nil, clock: @escaping @Sendable () -> Date = { Date() }) {
+    init(root: URL? = nil, clock: @escaping @Sendable () -> Date = { Date() },
+         availableSpace: @escaping @Sendable (URL) -> Int64? = { CacheDiskPressure.available(at: $0) }) {
+        self.availableSpace = availableSpace
         self.root = root ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("KCloud+/FileCache-v1", isDirectory: true)
         self.clock = clock
@@ -221,6 +224,34 @@ actor LocalFileCache {
         try fm.removeItem(at: manifest(directory))
     }
 
+    /// Resolve a recorded remote target only inside the private offline cache.
+    func recentUploadCopy(id: UUID, remote: URL, account: String, endpoint: URL, username: String,
+                          evict shouldEvict: Bool) async throws -> UploadCopyResult {
+        let accountPath = accountDirectory(account: account, endpoint: endpoint, username: username)
+        let directory = accountPath.appendingPathComponent(try itemKey(remote, under: endpoint), isDirectory: true)
+        guard existingDirectory(directory) else { return .init(id: id, state: .cloudOnly) }
+        guard let lock = try tryLock(directory) else {
+            return .init(id: id, state: .protected, message: "应用正在使用本地副本。")
+        }
+        defer { release(lock) }
+        guard let record = try active(directory), let local = fileStat(path(record, directory)) else {
+            return .init(id: id, state: .cloudOnly)
+        }
+        guard try itemKey(record.entry.url, under: endpoint) == directory.lastPathComponent else {
+            return .init(id: id, state: .protected, message: "本机索引无法确认副本身份。")
+        }
+        let bytes = max(0, Int64(local.st_blocks)) * 512
+        guard record.pinned == false else { return .init(id: id, state: .retained, bytes: bytes) }
+        guard Identity(local) == record.file, local.st_nlink == 1 else {
+            return .init(id: id, state: .protected, bytes: bytes, message: "副本有本地更改或其他链接，已保留。")
+        }
+        guard shouldEvict else { return .init(id: id, state: .available, bytes: bytes) }
+        try Task.checkCancellation()
+        try await discardVerified(record, directory: directory)
+        try fm.removeItem(at: manifest(directory))
+        return .init(id: id, state: .released, bytes: bytes)
+    }
+
     func status(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws -> LocalCacheStatus? {
         let directory = try location(entry.url, credentials)
         return try currentStatus(directory)
@@ -248,36 +279,111 @@ actor LocalFileCache {
         return item.entry
     }
 
-    /// Cleanup never enumerates cloud directories or writes to the cloud. Busy downloads remain untouched.
-    func prune() async throws {
+    /// Count active payloads, unfinished transfers and retained previous generations without opening their contents.
+    func diskUsage(credentials: DAVAccessCredentials) async throws -> CacheDiskUsage {
+        try await diskUsage(account: credentials.connectionID, endpoint: credentials.endpoint, username: credentials.username)
+    }
+
+    func diskUsage(account: String, endpoint: URL, username: String) async throws -> CacheDiskUsage {
+        let bucket = accountDirectory(account: account, endpoint: endpoint, username: username)
+        var allocation = CacheAllocation()
+        var metadata = stat()
+        guard lstat(bucket.path, &metadata) == 0 else {
+            if errno == ENOENT { return allocation.usage(available: availableSpace(bucket)) }
+            throw FileCacheError.unavailable
+        }
+        guard (metadata.st_mode & S_IFMT) == S_IFDIR, metadata.st_uid == getuid() else { throw FileCacheError.unsafe }
+        for directory in try directories(bucket) {
+            try Task.checkCancellation()
+            do {
+                let access: Int32?
+                do { access = try tryLock(directory) }
+                catch { access = nil; allocation.partial = true }
+                defer { if let access { release(access) } }
+                let record: Record?
+                do { record = try active(directory) }
+                catch { record = nil; allocation.partial = true }
+                let current = record.flatMap { record in
+                    (try? itemKey(record.entry.url, under: endpoint)) == directory.lastPathComponent ? record : nil
+                }
+                for member in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                    let name = member.lastPathComponent
+                    if name.hasPrefix("incoming-"), UUID(uuidString: String(name.dropFirst(9))) != nil,
+                       let status = fileStat(member) {
+                        allocation.add(status, as: .protected)
+                    } else if name.hasPrefix("version-"), UUID(uuidString: String(name.dropFirst(8))) != nil, existingDirectory(member) {
+                        for payload in try fm.contentsOfDirectory(at: member, includingPropertiesForKeys: nil) {
+                            guard let info = fileStat(payload) else { allocation.partial = true; continue }
+                            if let record = current, name == "version-" + record.generation.uuidString, payload.lastPathComponent == record.localName {
+                                let clean = access != nil && Identity(info) == record.file && (info.st_flags & UInt32(SF_DATALESS)) == 0
+                                let kind: CacheAllocation.Kind = record.pinned ? .held : (clean ? .reclaimable : .protected)
+                                allocation.add(info, as: kind)
+                            } else {
+                                allocation.add(info, as: .protected)
+                            }
+                        }
+                    }
+                }
+            } catch { allocation.partial = true }
+        }
+        return allocation.usage(available: availableSpace(bucket))
+    }
+
+    /// Discover local candidates, then recheck the record and free space under its lock before removal.
+    func prune(reserveGiB: Int = 0) async throws {
+        let threshold = CacheDiskPressure.bytes(reserveGiB)
+        var candidates: [(directory: URL, access: Date)] = []
         for bucket in try directories(root) {
             for directory in try directories(bucket) {
                 try Task.checkCancellation()
                 guard let lock = try tryLock(directory) else { continue }
-                do {
-                    defer { release(lock) }
-                    cleanInterruptedDownloads(directory)
-                    guard let record = try active(directory), !record.pinned,
-                          let info = try currentStatus(directory), let expiry = info.expiresAt, expiry <= clock() else { continue }
-                    try await discardVerified(record, directory: directory)
-                    try fm.removeItem(at: manifest(directory))
-                } catch FileCacheError.locallyEdited { continue }
-                catch FileCacheError.unsafe { continue }
+                defer { release(lock) }
+                cleanInterruptedDownloads(directory)
+                guard let status = try? currentStatus(directory), let expiry = status.expiresAt else { continue }
+                if expiry <= clock() || threshold > 0 && (availableSpace(directory) ?? .max) < threshold {
+                    candidates.append((directory, status.lastAccess))
+                }
             }
+        }
+        for candidate in candidates.sorted(by: { $0.access < $1.access }) {
+            try Task.checkCancellation()
+            let directory = candidate.directory
+            guard let lock = try tryLock(directory) else { continue }
+            defer { release(lock) }
+            do {
+                guard let record = try active(directory), !record.pinned,
+                      let status = try currentStatus(directory), status.lastAccess == candidate.access,
+                      let expiry = status.expiresAt,
+                      expiry <= clock() || threshold > 0 && (availableSpace(directory) ?? .max) < threshold else { continue }
+                if expiry > clock() {
+                    guard let local = fileStat(status.url), Identity(local) == record.file else { continue }
+                }
+                try await discardVerified(record, directory: directory)
+                try fm.removeItem(at: manifest(directory))
+            } catch let error as POSIXError where error.code == .EBUSY { continue }
+            catch FileCacheError.locallyEdited { continue }
+            catch FileCacheError.unsafe { continue }
         }
     }
 
     private func accountDirectory(_ c: DAVAccessCredentials) -> URL {
-        let key = [c.connectionID, c.endpoint.absoluteString, c.username].joined(separator: "\0")
+        accountDirectory(account: c.connectionID, endpoint: c.endpoint, username: c.username)
+    }
+
+    private func accountDirectory(account: String, endpoint: URL, username: String) -> URL {
+        let key = [account, endpoint.absoluteString, username].joined(separator: "\0")
         return root.appendingPathComponent(digestText(key), isDirectory: true)
     }
 
     private func location(_ url: URL, _ c: DAVAccessCredentials) throws -> URL {
-        try DAVFiles.validateTarget(url, under: c.endpoint)
+        accountDirectory(c).appendingPathComponent(try itemKey(url, under: c.endpoint), isDirectory: true)
+    }
+
+    private func itemKey(_ url: URL, under endpoint: URL) throws -> String {
+        try DAVFiles.validateTarget(url, under: endpoint)
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { throw DAVFileError.invalidPath }
-        // Directory URLs and equivalent percent-escape spellings can vary across DAV responses.
         let key = parts.percentEncodedPath.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }.joined(separator: "/")
-        return accountDirectory(c).appendingPathComponent(digestText(key), isDirectory: true)
+        return digestText(key)
     }
 
     private func digestText(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
@@ -401,7 +507,7 @@ actor LocalFileCache {
     private func cleanInterruptedDownloads(_ directory: URL) {
         let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         for item in items where item.lastPathComponent.hasPrefix("incoming-") {
-            if UUID(uuidString: String(item.lastPathComponent.dropFirst("incoming-".count))) != nil { _ = Darwin.unlink(item.path) }
+            if UUID(uuidString: String(item.lastPathComponent.dropFirst("incoming-".count))) != nil { _ = unlinkat(AT_FDCWD, item.path, AT_NODELETEBUSY) }
         }
     }
 
@@ -441,11 +547,16 @@ actor LocalFileCache {
 
     private func discardVerified(_ record: Record, directory: URL) async throws {
         let file = path(record, directory)
-        guard let before = fileStat(file), before.st_size == record.file.size else { throw FileCacheError.locallyEdited }
+        guard let before = fileStat(file), before.st_size == record.file.size, before.st_nlink == 1,
+              (before.st_flags & UInt32(SF_DATALESS)) == 0 else { throw FileCacheError.locallyEdited }
         // Hash before every deliberate removal, even if length and timestamps appear unchanged.
         let digest = try await hashFile(file)
         guard digest == record.digest, let after = fileStat(file), Identity(after) == Identity(before) else { throw FileCacheError.locallyEdited }
-        guard Darwin.unlink(file.path) == 0 else { throw FileCacheError.unavailable }
+        // Atomically refuse deletion if another process still has the payload open.
+        guard unlinkat(AT_FDCWD, file.path, AT_NODELETEBUSY) == 0 else {
+            if errno == EBUSY { throw POSIXError(.EBUSY) }
+            throw FileCacheError.unavailable
+        }
         _ = Darwin.rmdir(file.deletingLastPathComponent().path)
     }
 }

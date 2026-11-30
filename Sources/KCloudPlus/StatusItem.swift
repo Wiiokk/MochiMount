@@ -13,13 +13,15 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     private var cancellingForQuit = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        workspace.installIssueNotifications { [weak self] in self?.show("issues") }
         maintenance = Task {
             while !Task.isCancelled {
                 do {
                     if let id = self.cloud.savedConnectionID {
-                        try? await NativeProviderHost.prune(account: id, maxAgeHours: self.cloud.savedFinderCacheHours)
+                        try? await NativeProviderHost.prune(account: id, maxAgeHours: self.cloud.savedFinderCacheHours,
+                                                            reserveGiB: self.cloud.savedDiskReserveGiB)
                     }
-                    try await LocalFileCache.shared.prune()
+                    try await LocalFileCache.shared.prune(reserveGiB: self.cloud.savedDiskReserveGiB)
                     NotificationCenter.default.post(name: .init("KCloudOfflineFilesChanged"), object: nil)
                     try await Task.sleep(for: .seconds(900))
                 } catch is CancellationError { break }
@@ -83,6 +85,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private let mount = NSMenuItem()
     private let health = NSMenuItem()
     private let transfers = NSMenuItem()
+    private let issues = NSMenuItem()
     private let extraCount = NSMenuItem()
     private let activeRows = (0..<3).map { _ in NSMenuItem() }
 
@@ -114,6 +117,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         created.menu = menu
         cloud.objectWillChange.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$jobs.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$syncIssues.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         render()
     }
 
@@ -155,6 +159,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             row.isEnabled = false
             row.indentationLevel = 1
         }
+        add(issues, "同步问题", #selector(openIssues))
         menu.addItem(.separator())
         menu.addItem(health)
         health.isEnabled = false
@@ -179,6 +184,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         guard let button = item?.button else { return }
         let running = workspace.jobs.filter { $0.state == .running }
         let count = running.count
+        let problems = workspace.syncIssues.count
         let state: String
         if cloud.nativeFinderEnabled { state = "123云盘 · 已启用" }
         else if cloud.nativeFinderRegistered { state = "123云盘 · 等待访达启用" }
@@ -194,18 +200,23 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             } else {
                 title = "\(direction)\(count)"
             }
+        } else if problems > 0 {
+            title = "! \(problems)"
         }
         button.title = title
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
         let counts = [uploads > 0 ? "\(uploads) 个上传" : nil, downloads > 0 ? "\(downloads) 个下载" : nil]
             .compactMap { $0 }.joined(separator: "、")
-        let label = count == 0 ? "MochiMount · \(state)" : "MochiMount · \(counts)进行中 · \(title)"
+        var label = count == 0 ? "MochiMount · \(state)" : "MochiMount · \(counts)进行中 · \(title)"
+        if problems > 0 { label += " · \(problems) 项同步问题待处理" }
         button.toolTip = label
         button.setAccessibilityLabel(label)
 
         volumeSummary.title = state
         files.isEnabled = cloud.isConfigured
         transfers.title = count == 0 ? "传输队列" : "传输队列（\(count) 项进行中）"
+        issues.title = problems == 0 ? "同步问题" : "同步问题（\(problems) 项）"
+        issues.image = problems == 0 ? nil : NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "有同步问题")
         let rows = count > 0 ? running : Array(workspace.jobs.filter { $0.state != .queued }.prefix(1))
         for (index, row) in activeRows.enumerated() {
             row.isHidden = index >= rows.count
@@ -221,6 +232,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             case .failed: detail = operation + "失败"
             case .cancelled: detail = operation + "已取消"
             case .queued: detail = "等待" + operation
+            case .paused: detail = operation + "已暂停"
             }
             let done = WorkspaceFormat.bytes(job.bytesDone)
             let total = job.state == .running ? job.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? "" : ""
@@ -245,6 +257,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     @objc private func openOverview() { show("overview") }
     @objc private func openFiles() { show("files") }
     @objc private func openTransfers() { show("transfers") }
+    @objc private func openIssues() { show("issues") }
     @objc private func openSettings() { show("connection") }
     @objc private func openFinder() { cloud.openVolume() }
     @objc private func toggleMount() {

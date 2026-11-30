@@ -41,6 +41,8 @@ struct MountPreferences: Codable, Equatable {
     var reconnectAfterInterruption = true
     var finderCacheHours = defaultFinderCacheHours
     var healthIntervalSeconds = defaultHealthIntervalSeconds
+    var diskReserveGiB = 0
+    var issueNotifications = false
 
     private static func healthSeconds(_ value: Int?) -> Int {
         guard let value, healthIntervalChoices.contains(value) else { return defaultHealthIntervalSeconds }
@@ -62,6 +64,7 @@ struct MountPreferences: Codable, Equatable {
         clean.directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
         clean.finderCacheHours = FinderCacheRetention.validated(finderCacheHours)
         clean.healthIntervalSeconds = Self.healthSeconds(healthIntervalSeconds)
+        clean.diskReserveGiB = CacheDiskPressure.validated(diskReserveGiB)
         return clean
     }
 
@@ -80,6 +83,8 @@ extension MountPreferences {
         reconnectAfterInterruption = try values.decodeIfPresent(Bool.self, forKey: .reconnectAfterInterruption) ?? true
         finderCacheHours = FinderCacheRetention.validated(try? values.decode(Int.self, forKey: .finderCacheHours))
         healthIntervalSeconds = Self.healthSeconds(try? values.decode(Int.self, forKey: .healthIntervalSeconds))
+        diskReserveGiB = CacheDiskPressure.validated(try? values.decode(Int.self, forKey: .diskReserveGiB))
+        issueNotifications = (try? values.decode(Bool.self, forKey: .issueNotifications)) ?? false
     }
 }
 

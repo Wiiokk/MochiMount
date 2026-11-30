@@ -75,6 +75,46 @@ struct NativeRetentionStore {
         }
     }
 
+    /// A manual release ignores cache age. File Provider checks for open files and
+    /// uncommitted local edits, including every child of a selected directory.
+    func release(_ id: NSFileProviderItemIdentifier,
+                 ancestors: (NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier],
+                 evict: (NSFileProviderItemIdentifier) async throws -> Void,
+                 download: (NSFileProviderItemIdentifier) async throws -> Void) async throws {
+        let retained = NSError(domain: "MochiMount.Retention", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "请先取消此项目或上级文件夹的长期保留，再释放访达本地副本。"
+        ])
+        guard !(try ancestors(id)).contains(where: isPinned) else { throw retained }
+        let previous = Self.lock.withLock { record(id) }
+        try Task.checkCancellation()
+        do {
+            try await evict(id)
+        } catch {
+            let failure = error as NSError
+            let explanation: String
+            switch (failure.domain, failure.code) {
+            case (NSPOSIXErrorDomain, Int(EBUSY)):
+                explanation = "文件正在使用。请关闭预览或打开它的应用，再释放本地副本。"
+            case (NSFileProviderErrorDomain, NSFileProviderError.unsyncedEdits.rawValue):
+                explanation = "本地修改尚未上传。请等待访达同步完成，再释放本地副本。"
+            case (NSFileProviderErrorDomain, NSFileProviderError.nonEvictable.rawValue):
+                explanation = "访达仍在保留此项目。请检查项目和上级文件夹的保留设置，待访达更新后再试。"
+            case (NSFileProviderErrorDomain, NSFileProviderError.nonEvictableChildren.rawValue):
+                explanation = "文件夹中有项目正在使用、尚未同步或被长期保留。请处理这些项目后再试。"
+            default: throw error
+            }
+            throw NSError(domain: failure.domain, code: failure.code, userInfo: [
+                NSLocalizedDescriptionKey: explanation, NSUnderlyingErrorKey: failure
+            ])
+        }
+        if try ancestors(id).contains(where: isPinned) {
+            // Another action retained this file or a parent while the system was releasing it.
+            try await download(id)
+            throw retained
+        }
+        if let previous { removeIfUnchanged(previous) }
+    }
+
     func prune(before cutoff: Date, ancestors: (NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier],
                visibleURL: (NSFileProviderItemIdentifier) async throws -> URL,
                evict: (NSFileProviderItemIdentifier) async throws -> Void,
@@ -86,6 +126,8 @@ struct NativeRetentionStore {
             do {
                 guard stillEvictable(old, ancestors: try ancestors(id)) else { continue }
                 let url = try await visibleURL(id)
+                let scope = url.startAccessingSecurityScopedResource()
+                defer { if scope { url.stopAccessingSecurityScopedResource() } }
                 try Task.checkCancellation()
                 var state = stat()
                 guard lstat(url.path, &state) == 0 else { continue }
@@ -110,6 +152,48 @@ struct NativeRetentionStore {
                 }
                 // File Provider may defer eviction of open or unsynced items. Retry next pass.
             }
+        }
+    }
+
+    struct PressureFile {
+        let id: NSFileProviderItemIdentifier
+        let accessed: Date
+        fileprivate let device: dev_t
+        fileprivate let inode: ino_t
+        fileprivate let recordedAccess: Date?
+    }
+
+    func pressureFile(_ id: NSFileProviderItemIdentifier, info: stat) -> PressureFile {
+        let access = Self.lock.withLock { record(id)?.accessed }
+        let diskAccess = Date(timeIntervalSince1970: Double(info.st_atimespec.tv_sec) + Double(info.st_atimespec.tv_nsec) / 1e9)
+        return PressureFile(id: id, accessed: max(diskAccess, access ?? .distantPast), device: info.st_dev,
+                            inode: info.st_ino, recordedAccess: access)
+    }
+
+    func relievePressure(_ candidates: [PressureFile], threshold: Int64, available: () -> Int64?,
+                         ancestors: (NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier],
+                         visibleURL: (NSFileProviderItemIdentifier) async throws -> URL,
+                         evict: (NSFileProviderItemIdentifier) async throws -> Void) async throws {
+        guard threshold > 0 else { return }
+        for file in candidates.sorted(by: { $0.accessed < $1.accessed }) {
+            try Task.checkCancellation()
+            guard let remaining = available(), remaining < threshold else { break }
+            do {
+                let url = try await visibleURL(file.id)
+                let scope = url.startAccessingSecurityScopedResource()
+                defer { if scope { url.stopAccessingSecurityScopedResource() } }
+                var info = stat()
+                guard lstat(url.path, &info) == 0, info.st_dev == file.device, info.st_ino == file.inode,
+                      (info.st_mode & S_IFMT) == S_IFREG, (info.st_flags & UInt32(SF_DATALESS)) == 0, info.st_nlink == 1,
+                      (try ancestors(file.id)).allSatisfy({ !isPinned($0) }) else { continue }
+                let current = pressureFile(file.id, info: info)
+                guard current.recordedAccess == file.recordedAccess, current.accessed <= file.accessed else { continue }
+                try Task.checkCancellation()
+                // File Provider atomically rejects open items and pending local edits; it owns the bytes.
+                try await evict(file.id)
+                if let access = file.recordedAccess { removeIfUnchanged(Record(identifier: file.id.rawValue, pinned: false, accessed: access)) }
+            } catch is CancellationError { throw CancellationError() }
+            catch { continue }
         }
     }
 

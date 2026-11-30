@@ -40,4 +40,12 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
         do { try NativeProviderVault.remove(domain:domain.identifier.rawValue); reply(nil) }
         catch { reply("无法撤销访达位置的钥匙串授权。\((error as NSError).code)") }
     }
+
+    func cancelDownload(identifier: String, reply: @escaping (String?) -> Void) {
+        guard let id = UUID(uuidString: identifier), ProviderActivity.shared.cancelDownload(domain, id: id) else {
+            reply("这次下载已结束，或已不在运行中。")
+            return
+        }
+        reply(nil)
+    }
 }

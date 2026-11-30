@@ -2,6 +2,7 @@ import Foundation
 
 enum ManagedUploadError: LocalizedError {
     case localFile
+    case sourceRemoved
     case stage(String, String)
     case rename(String)
     case changed
@@ -15,6 +16,7 @@ enum ManagedUploadError: LocalizedError {
         case .stage(let name, let message): return "在“\(name)”阶段，\(message)"
         case .rename(let reason): return "\(reason) 可在传输中心选择“更名后重试…”，本地文件名会保留。"
         case .localFile: return "无法读取选中的本地文件。"
+        case .sourceRemoved: return "源文件已移走或移除，本次上传已停止。"
         case .changed: return "上传期间本地文件发生了变化，请重新选择文件。"
         case .temporaryCollision: return "远端暂存名称发生冲突，请重新上传。"
         case .verification: return "服务器报告的暂存文件大小与本地不符或未提供大小，本次上传未提交。"
@@ -29,8 +31,20 @@ enum ManagedUploadError: LocalizedError {
 enum ManagedUpload {
     static func stagingName(for attempt: UUID) -> String { ".kcloud-upload-\(attempt.uuidString.lowercased()).part" }
 
+    static func missingLocalFile(_ failure: Error) -> Bool {
+        let error = failure as NSError
+        switch error.domain {
+        case NSCocoaErrorDomain: return [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code)
+        case NSPOSIXErrorDomain: return error.code == Int(ENOENT)
+        case NSURLErrorDomain: return error.code == NSURLErrorFileDoesNotExist
+        default: return false
+        }
+    }
+
+    @discardableResult
     static func send(file: URL, name: String, directory: URL, credentials: DAVAccessCredentials, attempt: UUID = UUID(),
-                     progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+                     beforeCommit: @Sendable () throws -> Void = {},
+                     progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
         let destination: URL
         do { destination = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: name) }
         catch let error as Pan123WebDAV.NameError { throw ManagedUploadError.rename(error.localizedDescription) }
@@ -75,6 +89,7 @@ enum ManagedUpload {
             phase = "复核目标名称"
             guard try await DAVFiles.metadata(at: destination, credentials: credentials) == nil else { throw DAVFileError.exists }
             try Task.checkCancellation()
+            try beforeCommit()
 
             // Once the commit starts, finish it even if the user presses Cancel. A cancelled network
             // request at this point could hide a successful MOVE and encourage an accidental retry.
@@ -100,6 +115,7 @@ enum ManagedUpload {
             } catch { throw ManagedUploadError.finalVerification(error.localizedDescription) }
             guard let verified, !verified.isDirectory, verified.size == expected else { throw ManagedUploadError.finalVerification(nil) }
             progress(expected, expected)
+            return verified
         } catch {
             let originalError = diagnostic(error, at: phase)
             if stagingMayExist {
@@ -133,9 +149,14 @@ enum ManagedUpload {
     private static func localMetadata(_ file: URL) throws -> (size: Int64, modified: Date?) {
         var source = file
         source.removeAllCachedResourceValues()
-        guard source.isFileURL,
-              let value = try? source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-              value.isRegularFile == true, let size = value.fileSize, size >= 0 else { throw ManagedUploadError.localFile }
+        guard source.isFileURL else { throw ManagedUploadError.localFile }
+        let value: URLResourceValues
+        do { value = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) }
+        catch {
+            if missingLocalFile(error) { throw ManagedUploadError.sourceRemoved }
+            throw ManagedUploadError.localFile
+        }
+        guard value.isRegularFile == true, let size = value.fileSize, size >= 0 else { throw ManagedUploadError.localFile }
         return (Int64(size), value.contentModificationDate)
     }
 }
@@ -212,7 +233,10 @@ private final class StreamedDAVUpload: NSObject, URLSessionDataDelegate, @unchec
         let stopped = cancelled
         lock.unlock()
         if stopped { result?.resume(throwing: CancellationError()) }
-        else if let error { result?.resume(throwing: DAVProbeError.network((error as NSError).code)) }
+        else if let error {
+            if ManagedUpload.missingLocalFile(error) { result?.resume(throwing: ManagedUploadError.sourceRemoved) }
+            else { result?.resume(throwing: DAVProbeError.network((error as NSError).code)) }
+        }
         else if let response = task.response as? HTTPURLResponse { result?.resume(returning: response.statusCode) }
         else { result?.resume(throwing: DAVFileError.malformed) }
     }

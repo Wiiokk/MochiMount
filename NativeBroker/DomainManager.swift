@@ -91,7 +91,7 @@ enum DomainManager {
         UserDefaults.standard.removeObject(forKey: prefix + ".endpoint")
     }
 
-    static func message(_ domain: NSFileProviderDomain,
+    static func message(_ domain: NSFileProviderDomain, timeout: TimeInterval = 12,
                                 send: @escaping (NativeProviderBootstrap, @escaping (String?) -> Void) -> Void) async throws {
         guard let manager = NSFileProviderManager(for: domain), let plugins = Bundle.main.builtInPlugInsURL else {
             throw CloudFailure("无法找到此访达位置。")
@@ -109,7 +109,7 @@ enum DomainManager {
                 result.finish(CloudFailure("系统未能验证访达位置的配置连接。"))
             }) as? NativeProviderBootstrap else { result.finish(CloudFailure("无法连接访达位置。")); return }
             send(proxy) { message in result.finish(message.map(CloudFailure.init)) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 12) { result.finish(CloudFailure("访达位置配置超时，请稍后重试。")) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { result.finish(CloudFailure("访达位置配置超时，请稍后重试。")) }
         }
     }
 }

@@ -10,19 +10,27 @@ import time
 import uuid
 
 repo = Path(__file__).resolve().parents[2]
-sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "LocalCacheDownload"]
+sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "LocalCacheDownload", "UploadEvidence"]
 with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     root = Path(folder).resolve()
     # Keep Foundation's per-user recovery journals and metadata inside this test run.
     os.environ["CFFIXED_USER_HOME"] = str(root)
+    issues = root / "issues"
+    broker_sources = ["CacheDiskUsage", "UploadEvidence", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "DAVProbe"]
+    subprocess.run(["swiftc", "-parse-as-library",
+                    *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in broker_sources),
+                    *(str(repo / "NativeBroker" / (name + ".swift")) for name in ["DomainManager", "DomainActivity", "DomainIssues"]),
+                    str(repo / "NativeProvider/ProviderLocalMetadata.swift"), str(repo / "Tests/NativeProvider/IssueChecks.swift"),
+                    "-o", str(issues)], check=True)
+    subprocess.run([issues], check=True)
     check = root / "checks"
     subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in sources),
                     str(repo / "NativeProvider/ProviderDAVWrites.swift"), str(repo / "NativeProvider/ProviderRecovery.swift"),
                     str(repo / "Tests/NativeProvider/DAVWriteChecks.swift"), "-o", str(check)], check=True)
-    item_sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "NativeRetentionStore"]
-    provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages"]
-    for name in ["ItemChecks", "EnumerationChecks"]:
+    item_sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "CacheDiskUsage", "NativeRetentionStore", "UploadEvidence"]
+    provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages", "ProviderLastUse", "ProviderCacheDisk"]
+    for name in ["ItemChecks", "EnumerationChecks", "CacheEnumerationChecks"]:
         executable = root / name
         subprocess.run(["swiftc", "-parse-as-library",
                         *(str(repo / "Sources/KCloudPlus" / (value + ".swift")) for value in item_sources),
@@ -45,6 +53,7 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
             server.wait(timeout=5)
     metadata = root / "metadata"
     subprocess.run(["swiftc", "-parse-as-library", str(repo / "NativeProvider/ProviderLocalMetadata.swift"),
+                    str(repo / "Sources/KCloudPlus/UploadEvidence.swift"),
                     str(repo / "Tests/NativeProvider/MetadataChecks.swift"), "-o", str(metadata)], check=True)
     key = str(uuid.uuid4())
     observer = subprocess.Popen([metadata, "watch", key], stdout=subprocess.PIPE, text=True)
