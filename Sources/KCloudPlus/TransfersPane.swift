@@ -303,12 +303,13 @@ struct TransferMeter: View {
                     }.pickerStyle(.segmented).labelsHidden().fixedSize()
                     Spacer()
                     Button("清理已结束任务…") { local.clearingCompleted = true }
+                        .mochiSecondaryControl()
                         .disabled(completedCount == 0)
                         .help("移除已成功和已取消的记录，保留失败记录")
                     Button(action: showFiles) { Label("选择上传位置", systemImage: "folder") }
                         .help("在应用文件浏览器中选择目录").disabled(readOnly)
                 }
-                .controlSize(.small).padding(.horizontal, 15).padding(.vertical, 8).background(.bar)
+                .mochiListToolbar()
                 Divider()
                 if visible.isEmpty {
                     WorkspacePlaceholder(symbol: "arrow.up.arrow.down",

@@ -120,7 +120,7 @@ struct RemoteFilesPane: View {
                         let crumbs = workspace.breadcrumbs
                         if crumbs.count > 1 { workspace.go(to: crumbs[crumbs.count - 2]) }
                     } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(MochiButtonStyle()).disabled(workspace.breadcrumbs.count < 2 || workspace.busy)
+                    .mochiSecondaryControl().disabled(workspace.breadcrumbs.count < 2 || workspace.busy)
                     .accessibilityLabel("上一级目录").help("上一级目录")
                     breadcrumbs
                     if workspace.isListing { ProgressView().controlSize(.small) }
@@ -131,21 +131,24 @@ struct RemoteFilesPane: View {
                         browser.folderName = ""
                         browser.isCreatingFolder = true
                     } label: { Image(systemName: "folder.badge.plus") }
-                    .disabled(!canWrite).accessibilityLabel("新建文件夹").help("新建文件夹")
+                    .mochiSecondaryControl().disabled(!canWrite).accessibilityLabel("新建文件夹").help("新建文件夹")
                     Menu {
                         if let selected { fileCommands(selected) }
                         else { Text("请先选择文件或文件夹") }
-                    } label: { Image(systemName: "ellipsis").frame(width: 14, height: 14) }
-                    .menuStyle(MochiMenuStyle()).fixedSize().help("所选项目的操作").accessibilityLabel("文件操作")
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 23, height: 24)
+                            .mochiGlassSurface(interactive: true)
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("所选项目的操作").accessibilityLabel("文件操作")
                     filterField
                     Button { workspace.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(MochiButtonStyle()).disabled(workspace.busy).help("刷新目录").accessibilityLabel("刷新目录").keyboardShortcut("r")
+                        .mochiSecondaryControl().disabled(workspace.busy).help("刷新目录").accessibilityLabel("刷新目录").keyboardShortcut("r")
                     Button { browser.inspectorOverride = !inspectorVisible } label: {
                         Image(systemName: inspectorVisible ? "sidebar.right" : "rectangle")
-                    }.buttonStyle(MochiButtonStyle()).help("显示或隐藏检查器").accessibilityLabel("显示或隐藏检查器")
+                    }.mochiSecondaryControl().help("显示或隐藏检查器").accessibilityLabel("显示或隐藏检查器")
                 }
-                .controlSize(.small)
-                .padding(.horizontal, 13).frame(height: 40).background(.bar)
+                .mochiListToolbar()
                 Divider()
                 HSplitView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -463,14 +466,31 @@ struct WorkspacePlaceholder<Action: View>: View {
     let symbol: String
     let title: String
     let detail: String
+    var isSuccess = false
     @ViewBuilder let action: () -> Action
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var showsSuccess = false
 
     var body: some View {
         VStack(spacing: 9) {
-            Image(systemName: symbol)
-                .font(.system(size: 30, weight: .light)).foregroundStyle(Workbench.accent)
-                .frame(width: 45, height: 42)
-                .padding(.bottom, 3)
+            ZStack {
+                if isSuccess {
+                    Circle().fill(Workbench.verified.opacity(0.08))
+                        .scaleEffect(showsSuccess || reduceMotion ? 1 : 0.75)
+                        .opacity(showsSuccess || reduceMotion ? 1 : 0)
+                }
+                if !isSuccess || reduceMotion { glyph }
+                else if showsSuccess {
+                    if #available(macOS 26.0, *) {
+                        glyph.transition(.symbolEffect(.drawOn, options: .speed(0.9)))
+                    } else {
+                        glyph.transition(.scale(scale: 0.8).combined(with: .opacity))
+                    }
+                }
+            }
+            .frame(width: isSuccess ? 58 : 45, height: isSuccess ? 58 : 42)
+            .padding(.bottom, 3)
+            .accessibilityHidden(true)
 
             Text(title).font(.headline)
             if !detail.isEmpty {
@@ -478,6 +498,19 @@ struct WorkspacePlaceholder<Action: View>: View {
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
             action()
-        }.padding(20)
+        }
+        .padding(20)
+        .task {
+            guard isSuccess, !reduceMotion else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            withAnimation(.smooth(duration: 0.48)) { showsSuccess = true }
+        }
+    }
+
+    private var glyph: some View {
+        Image(systemName: symbol)
+            .font(.system(size: isSuccess ? 32 : 30, weight: isSuccess ? .regular : .light))
+            .foregroundStyle(isSuccess ? Workbench.verified : Workbench.accent)
     }
 }

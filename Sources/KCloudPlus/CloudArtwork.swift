@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Select the property wrapper when building with Command Line Tools without SwiftUI macros.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 enum Workbench {
     private static func tone(_ day: (CGFloat, CGFloat, CGFloat), _ night: (CGFloat, CGFloat, CGFloat)) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -60,6 +63,13 @@ extension View {
     func mochiSecondaryControl() -> some View { modifier(MochiSecondaryControl()) }
     func mochiGlassSurface(interactive: Bool = false) -> some View { modifier(MochiGlassSurface(interactive: interactive)) }
 
+    func mochiListToolbar() -> some View {
+        controlSize(.small)
+            .padding(.horizontal, 18)
+            .frame(minHeight: 44)
+            .background(.bar)
+    }
+
     @ViewBuilder func mochiScrollEdge() -> some View {
         if #available(macOS 26.0, *) { scrollEdgeEffectStyle(.soft, for: .top) }
         else { self }
@@ -77,14 +87,14 @@ private struct MochiButtonFace: ViewModifier {
         let small = size == .small || size == .mini
         let radius: CGFloat = large ? 8 : 5
         let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let border = Color.white.opacity(scheme == .dark ? (pressed ? 0.76 : 0.46) : 0.12)
         return content
-            .foregroundStyle(.white.opacity(enabled ? (pressed ? 0.75 : 1) : 0.52))
+            .foregroundStyle(enabled ? Color.white.opacity(pressed ? 0.75 : 1) : Color.secondary)
             .padding(.horizontal, large ? 14 : (small ? 7 : 10))
             .frame(minHeight: large ? 34 : (small ? 22 : 26))
-            .background(Color.black, in: outline)
+            .background(enabled ? Color.black : Color.primary.opacity(0.08), in: outline)
             .overlay {
-                outline.strokeBorder(Color.white.opacity(scheme == .dark ? (pressed ? 0.76 : 0.46) : 0.12),
-                                     lineWidth: 1).allowsHitTesting(false)
+                outline.strokeBorder(enabled ? border : .clear, lineWidth: 1).allowsHitTesting(false)
             }
             .contentShape(outline)
     }
@@ -116,7 +126,7 @@ private struct MochiFeedback<Value: Equatable>: ViewModifier {
     let value: Value
 
     func body(content: Content) -> some View {
-        content.animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: value)
+        content.animation(reduceMotion ? nil : .smooth(duration: 0.22), value: value)
     }
 }
 
@@ -128,6 +138,13 @@ extension View {
 
 struct CloudBrandMark: View {
     var side: CGFloat = 44
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var animationCount = 0
+
+    private struct Pose {
+        var squash: CGFloat = 0
+        var lift: CGFloat = 0
+    }
 
     private static let artwork: NSImage? = {
         guard let url = Bundle.main.url(forResource: "MochiMark", withExtension: "png") else { return nil }
@@ -136,6 +153,33 @@ struct CloudBrandMark: View {
 
     var body: some View {
         Group {
+            if reduceMotion { artwork }
+            else {
+                artwork
+                    .keyframeAnimator(initialValue: Pose(), trigger: animationCount) { content, pose in
+                        content
+                            .scaleEffect(x: 1 + pose.squash, y: 1 - pose.squash, anchor: .bottom)
+                            .offset(y: pose.lift)
+                    } keyframes: { _ in
+                        KeyframeTrack(\.squash) {
+                            CubicKeyframe(0.105, duration: 0.10)
+                            CubicKeyframe(-0.06, duration: 0.16)
+                            CubicKeyframe(0, duration: 0.28)
+                        }
+                        KeyframeTrack(\.lift) {
+                            LinearKeyframe(0, duration: 0.10)
+                            CubicKeyframe(-3, duration: 0.16)
+                            CubicKeyframe(0, duration: 0.28)
+                        }
+                    }
+                    .task { animationCount += 1 }
+                    .onHover { if $0 { animationCount += 1 } }
+            }
+        }.accessibilityHidden(true)
+    }
+
+    private var artwork: some View {
+        Group {
             if let image = Self.artwork {
                 Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
             } else {
@@ -143,7 +187,7 @@ struct CloudBrandMark: View {
                     .padding(side * 0.2).foregroundStyle(Workbench.accent)
                     .background(Workbench.sand, in: RoundedRectangle(cornerRadius: side * 0.26))
             }
-        }.frame(width: side, height: side).accessibilityHidden(true)
+        }.frame(width: side, height: side)
     }
 }
 

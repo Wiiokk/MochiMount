@@ -62,6 +62,7 @@ private enum CloudPage: String, Identifiable {
     @StateObject private var navigation = CloudViewState()
     @ObservedObject private var cache: CacheShelf
     @Environment(\.controlActiveState) private var activeState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: CloudModel, workspace: WorkspaceModel) {
         self.model = model
@@ -77,7 +78,10 @@ private enum CloudPage: String, Identifiable {
             ZStack(alignment: .topLeading) {
                 detail
                     .id(navigation.page)
-                    .transition(.opacity)
+                    .transition(reduceMotion ? .identity : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 4)),
+                        removal: .opacity
+                    ))
             }
             .mochiFeedback(navigation.page)
             .buttonStyle(MochiButtonStyle())
@@ -89,6 +93,9 @@ private enum CloudPage: String, Identifiable {
                 if model.isConfigured && navigation.page != .overview && (navigation.page != .connection || model.isMounted) {
                     ToolbarItem(placement: .primaryAction) {
                         FinderEntryControl(model: model).buttonStyle(.automatic)
+                    }
+                    if #available(macOS 26.0, *) {
+                        ToolbarSpacer(.fixed, placement: .primaryAction)
                     }
                 }
             }
@@ -219,11 +226,14 @@ private enum CloudPage: String, Identifiable {
     }
 
     private func sidebarItem(_ page: CloudPage) -> some View {
-        Label {
+        let selected = navigation.page == page
+        return Label {
             Text(page.name)
         } icon: {
             Image(systemName: page.symbol)
-                .foregroundStyle(navigation.page == page ? Workbench.accent : Workbench.stone)
+                .foregroundColor(selected ? nil : Workbench.stone)
+                .symbolEffectsRemoved(reduceMotion || !selected)
+                .symbolEffect(.bounce, options: .speed(1.25), value: selected)
         }
         .badge(page == .transfers ? workspace.activeTransferCount : (page == .issues ? workspace.syncIssues.count : 0))
         .tag(page)
@@ -268,7 +278,7 @@ private enum CloudPage: String, Identifiable {
         HStack {
             if let portal = URL(string: "https://www.123pan.com/thirdPartyMount/?source_page=tool") {
                 Link(destination: portal) { Label("获取应用密码", systemImage: "arrow.up.right.square") }
-                    .buttonStyle(MochiButtonStyle()).controlSize(.small)
+                    .mochiSecondaryControl().controlSize(.small)
             }
             Spacer()
             Button("测试并保存") { navigation.revealPassword = false; model.saveAndTest() }
@@ -306,7 +316,8 @@ private enum CloudPage: String, Identifiable {
                       binding: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItemEnabled($0) }))
             HStack {
                 Spacer()
-                Button("打开系统登录项设置") { model.openLoginItemSettings() }.controlSize(.small)
+                Button("打开系统登录项设置") { model.openLoginItemSettings() }
+                    .mochiSecondaryControl().controlSize(.small)
             }.padding(.horizontal, 2).padding(.bottom, 5)
             Divider()
             switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: $model.mountOnLaunch)
@@ -525,7 +536,7 @@ private enum CloudPage: String, Identifiable {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .toggleStyle(.checkbox)
+        .toggleStyle(.switch)
         .accessibilityLabel(title)
         .accessibilityHint(hint)
         .padding(.horizontal, 2).padding(.vertical, 8)

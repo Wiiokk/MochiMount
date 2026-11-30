@@ -104,7 +104,7 @@ import SwiftUI
                 }
             }
         }
-        .controlSize(.small).padding(.horizontal, 15).padding(.vertical, 9).background(.bar)
+        .mochiListToolbar()
     }
 
     @ViewBuilder private var activeList: some View {
@@ -184,7 +184,8 @@ import SwiftUI
                 Button("清除筛选") { local.query = "" }.controlSize(.small)
             }
         } else if isConfigured {
-            WorkspacePlaceholder(symbol: "checkmark.circle", title: "暂无待处理的同步问题", detail: "") { EmptyView() }
+            WorkspacePlaceholder(symbol: "checkmark.circle", title: "暂无待处理的同步问题", detail: "",
+                                 isSuccess: true) { EmptyView() }
         } else {
             WorkspacePlaceholder(symbol: "link", title: "尚未连接云盘", detail: "连接云盘后，可以在这里查看同步失败原因和冲突副本。") {
                 Button("连接管理", action: openConnection)

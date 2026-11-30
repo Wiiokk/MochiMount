@@ -195,8 +195,8 @@ struct OfflineFilesPane: View {
                     if let selected { cache.perform(.offlineOpen, entry: selected.entry, model: model) }
                 }.disabled(selected == nil || cache.workingURL != nil)
                 Button { Task { await cache.reload(model) } } label: { Image(systemName: "arrow.clockwise") }
-                    .help("重新读取本地索引").accessibilityLabel("刷新离线副本")
-            }.controlSize(.small).padding(.horizontal, 15).padding(.vertical, 9).background(.bar)
+                    .mochiSecondaryControl().help("重新读取本地索引").accessibilityLabel("刷新离线副本")
+            }.mochiListToolbar()
             Divider()
             if items.isEmpty {
                 WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "尚无本地副本") : "连接账号以查看副本",
