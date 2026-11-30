@@ -2,7 +2,7 @@
 
 MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边栏中的 **123云盘**，可以直接浏览、上传、改名和删除文件。云端文件先显示为占位文件，打开时下载，也可以提前固定在本机。
 
-**v0.3 · Apple Silicon · macOS 14 或更高版本。** 主程序和两个访达组件均为原生 arm64。界面使用 SwiftUI 和 AppKit，在 macOS 26 和后续版本采用原生 Liquid Glass 工具栏与辅助控件。
+**v0.3.1 · Apple Silicon · macOS 14 或更高版本。** 主程序和两个访达组件均为原生 arm64。界面使用 SwiftUI 和 AppKit，在 macOS 26 和后续版本采用原生 Liquid Glass 窗口和工具栏。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
@@ -11,7 +11,7 @@ MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边
 
 ## 安装并连接 123 云盘
 
-1. 下载 `MochiMount-v0.3-arm64.zip`，解压后将 `MochiMount.app` 放进「应用程序」或当前用户的「应用程序」目录，再打开应用。本试用包采用本地签名，尚未通过 Apple 公证。
+1. 下载 `MochiMount-v0.3.1-arm64.zip`，解压后将 `MochiMount.app` 放进「应用程序」或当前用户的「应用程序」目录，再打开应用。本试用包采用本地签名，尚未通过 Apple 公证。
 2. 打开「连接管理」，点击「获取应用密码」。在 123 云盘选择允许访问的目录与读写权限，将 WebDAV 授权页显示的账号和应用密码填回 MochiMount。默认地址为 `https://webdav.123pan.cn/webdav`，也可以填写服务商为该账号提供的地址。[123 云盘第三方挂载管理](https://www.123pan.com/thirdPartyMount/?source_page=tool)
 3. 点击「测试并保存」，回到「我的云盘」点击「启用访达位置」。首次打开访达侧边栏的「123云盘」时，按系统横幅中的「启用」。随后可在这里打开云端文件，或把本机文件拖进去上传。
 4. 需要开机使用时，到「偏好设置」选择「登录 Mac 时启动 MochiMount」及「打开 MochiMount 时启用访达位置」。关闭主窗口后，菜单栏仍会显示上传与下载状态。
@@ -68,4 +68,4 @@ python3 Tests/NativeProvider/test_writes.py
 ./Scripts/build-app.sh
 ```
 
-构建产物为 `dist/v0.3/MochiMount.app` 和 `dist/MochiMount-v0.3-arm64.zip`。首版的真实访达上传、离线读取、扩展重启和模拟回归结果见 [v0.1 验收记录](docs/v0.1-验收记录.md)。
+构建产物为 `dist/v0.3.1/MochiMount.app` 和 `dist/MochiMount-v0.3.1-arm64.zip`。打包时会校验主程序的链接 SDK。首版的真实访达上传、离线读取、扩展重启和模拟回归结果见 [v0.1 验收记录](docs/v0.1-验收记录.md)。

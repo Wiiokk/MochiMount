@@ -62,7 +62,6 @@ private enum CloudPage: String, Identifiable {
     @StateObject private var navigation = CloudViewState()
     @ObservedObject private var cache: CacheShelf
     @Environment(\.controlActiveState) private var activeState
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     init(model: CloudModel, workspace: WorkspaceModel) {
         self.model = model
@@ -88,16 +87,13 @@ private enum CloudPage: String, Identifiable {
             .toolbar {
                 if model.isBusy { ToolbarItem(placement: .automatic) { ProgressView().controlSize(.small) } }
                 if model.isConfigured && navigation.page != .overview && (navigation.page != .connection || model.isMounted) {
-                    if #available(macOS 26.0, *) {
-                        ToolbarItem(placement: .primaryAction) { finderToolbarAction }.sharedBackgroundVisibility(.hidden)
-                    } else {
-                        ToolbarItem(placement: .primaryAction) { finderToolbarAction }
+                    ToolbarItem(placement: .primaryAction) {
+                        FinderEntryControl(model: model).buttonStyle(.automatic)
                     }
                 }
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .mochiWindowToolbar()
         .frame(minWidth: 800, minHeight: 505)
         .onAppear {
             handleNavigation(model.pendingPage)
@@ -121,10 +117,6 @@ private enum CloudPage: String, Identifiable {
             Button("取消", role: .cancel) {}
             Button("移除连接", role: .destructive) { model.forgetConnection() }
         } message: { Text("MochiMount 将移除本机保存的账号和钥匙串凭证。云盘文件会保留。") }
-    }
-
-    private var finderToolbarAction: some View {
-        FinderEntryControl(model: model).mochiSecondaryControl().controlSize(.small)
     }
 
     @ViewBuilder private var detail: some View {
@@ -222,10 +214,6 @@ private enum CloudPage: String, Identifiable {
             .font(.caption).foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 17).padding(.vertical, 16)
-        }
-        .background {
-            if #available(macOS 26.0, *), !reduceTransparency { Color.clear }
-            else { Rectangle().fill(.bar) }
         }
         .accessibilityElement(children: .contain).accessibilityLabel("工作区导航")
     }

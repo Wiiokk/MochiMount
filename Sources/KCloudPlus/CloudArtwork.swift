@@ -56,25 +56,9 @@ private struct MochiGlassSurface: ViewModifier {
     }
 }
 
-private struct MochiWindowToolbar: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), !reduceTransparency { content }
-        else {
-            content
-                .toolbarBackground(colorScheme == .dark ? Color(white: 0.15) : Color(red: 0.96, green: 0.96, blue: 0.955),
-                                   for: .windowToolbar)
-                .toolbarBackground(.visible, for: .windowToolbar)
-        }
-    }
-}
-
 extension View {
     func mochiSecondaryControl() -> some View { modifier(MochiSecondaryControl()) }
     func mochiGlassSurface(interactive: Bool = false) -> some View { modifier(MochiGlassSurface(interactive: interactive)) }
-    func mochiWindowToolbar() -> some View { modifier(MochiWindowToolbar()) }
 
     @ViewBuilder func mochiScrollEdge() -> some View {
         if #available(macOS 26.0, *) { scrollEdgeEffectStyle(.soft, for: .top) }
