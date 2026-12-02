@@ -61,6 +61,7 @@ private enum CloudPage: String, Identifiable {
     @ObservedObject var workspace: WorkspaceModel
     @StateObject private var navigation = CloudViewState()
     @ObservedObject private var cache: CacheShelf
+    @AppStorage(LoginWindowPreference.key) private var hideMainWindowAtLogin = LoginWindowPreference.defaultValue
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -217,16 +218,44 @@ private enum CloudPage: String, Identifiable {
             .scrollContentBackground(.hidden)
             .tint(Workbench.accent)
             Divider().mochiTrayEdge().padding(.horizontal, 13)
-            HStack(spacing: 7) {
-                Image(systemName: model.isConfigured ? "checkmark.circle" : "link")
-                Text(model.isConfigured ? "已保存 WebDAV 连接" : "尚未设置连接")
-            }
-            .font(.caption).foregroundStyle(Workbench.stone)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 15).padding(.vertical, 13)
+            connectionIndicator
         }
         .background { MochiBinder().ignoresSafeArea(.container, edges: .top) }
         .accessibilityElement(children: .contain).accessibilityLabel("工作区导航")
+    }
+
+    private var connectionIndicator: some View {
+        let health = model.connectionHealth
+        let configured = model.isConfigured
+        let title = configured ? (health == .idle ? "已保存连接" : health.title) : "尚未设置连接"
+        let destination: CloudPage = !configured || health == .needsAttention ? .connection : .diagnostics
+        let light: Color = switch health {
+        case .healthy: Workbench.verified
+        case .offline, .recovering, .needsAttention: .orange
+        case .checking: .blue
+        case .idle: Workbench.stone
+        }
+        return Button { navigation.page = destination } label: {
+            HStack(spacing: 8) {
+                Circle().fill(light)
+                    .frame(width: 7, height: 7).padding(2)
+                    .overlay { Circle().strokeBorder(Workbench.border) }
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.caption.weight(.semibold)).foregroundStyle(Workbench.ink)
+                    if configured {
+                        Text(model.nativeFinderEnabled ? "访达位置已启用" : "访达位置未启用")
+                            .font(.caption2).foregroundStyle(Workbench.stone)
+                    }
+                }
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Workbench.stone)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(destination == .connection ? "打开连接管理" : "查看连接诊断")
     }
 
     private func sidebarHeading(_ title: LocalizedStringKey) -> some View {
@@ -332,6 +361,8 @@ private enum CloudPage: String, Identifiable {
             }
             .buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(Workbench.accent)
             .padding(.bottom, 10)
+            settingRule
+            switchRow("登录时隐藏主窗口", hint: "登录后仅显示菜单栏图标，可从菜单栏或程序坞打开主窗口。", binding: $hideMainWindowAtLogin)
             settingRule
             switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: $model.mountOnLaunch)
             settingRule

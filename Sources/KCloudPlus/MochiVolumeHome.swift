@@ -32,7 +32,7 @@ import SwiftUI
             }
         }
         if waitingForFinder { return "等待访达授权" }
-        return model.isConfigured ? "已保存连接" : "尚未连接"
+        return model.isConfigured ? "访达位置未启用" : "尚未连接"
     }
     private var stateColor: Color {
         if model.connectionHealth == .needsAttention { return .orange }
@@ -40,12 +40,18 @@ import SwiftUI
         return Workbench.stone
     }
     private var hint: String {
-        if !model.isConfigured { return "在访达里使用你的 WebDAV 授权目录。" }
+        if !model.isConfigured { return "连接 WebDAV 账号后，可在访达侧边栏打开云盘。" }
         if waitingForFinder { return "在访达的「123云盘」横幅中点按「启用」。" }
         if model.nativeFinderEnabled {
-            return model.savedReadOnly ? "当前以只读方式打开云盘。" : "在访达中浏览、上传和保留离线文件。"
+            switch model.connectionHealth {
+            case .offline: return "仍可打开本机已有的下载。"
+            case .recovering: return "正在重新连接云盘，可先使用本机已有的下载。"
+            case .needsAttention: return model.healthMessage.isEmpty ? "请在连接管理中检查云盘授权。" : model.healthMessage
+            default: return (model.actualReadOnly ?? model.savedReadOnly)
+                ? "访达中的「123云盘」当前为只读。" : "在访达侧边栏的「123云盘」中浏览和上传文件。"
+            }
         }
-        return "从访达侧边栏打开云盘。"
+        return "连接已保存。启用后，「123云盘」会出现在访达侧边栏。"
     }
 
     private var disabled: Bool { model.nativeFinderBusy || model.isBusy }
@@ -61,8 +67,9 @@ import SwiftUI
         GeometryReader { geometry in
             let narrow = geometry.size.width < 655
             ScrollView {
-                VStack(alignment: .leading, spacing: 23) {
+                VStack(alignment: .leading, spacing: 20) {
                     archiveCover(narrow: narrow)
+                    overview(narrow: narrow)
                     if narrow {
                         VStack(alignment: .leading, spacing: 17) {
                             recentActivity
@@ -113,12 +120,14 @@ import SwiftUI
 
             VStack(spacing: 0) {
                 cover(narrow: narrow)
-                    .padding(.horizontal, margin).padding(.vertical, narrow ? 16 : 19)
+                    .padding(.horizontal, margin).padding(.vertical, narrow ? 14 : 16)
                     .background(alignment: .trailing) { illustrationGrid }
-                Rectangle().fill(Workbench.border).frame(height: 1)
-                overview(narrow: narrow)
-                    .padding(.horizontal, narrow ? 8 : 10).padding(.vertical, 7)
-                    .background(Workbench.inset)
+                if model.isConfigured {
+                    Divider().mochiTrayEdge()
+                    uploadReceipt
+                        .padding(.horizontal, margin).padding(.vertical, 12)
+                        .background(Workbench.inset)
+                }
             }
             .background(LinearGradient(colors: [Workbench.inset, Workbench.sand.opacity(0.58)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -154,7 +163,7 @@ import SwiftUI
         HStack(alignment: .center, spacing: narrow ? 8 : 18) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("123云盘")
-                    .font(.custom("Songti SC", fixedSize: narrow ? 43 : 52).weight(.bold))
+                    .font(.custom("Songti SC", fixedSize: narrow ? 39 : 47).weight(.bold))
                     .foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
                 Text(hint).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 3)
@@ -186,50 +195,104 @@ import SwiftUI
                     Image(systemName: "folder.fill").resizable().scaledToFit().foregroundStyle(Workbench.sand).padding(25)
                 }
             }
-            .frame(width: narrow ? 145 : 198)
+            .frame(width: narrow ? 128 : 170)
             .accessibilityHidden(true)
         }
     }
 
-    private func overview(narrow: Bool) -> some View {
+    private var uploadReceipt: some View {
         let last = lastConfirmation
-        let controls = [GridItem(.flexible(minimum: 100), spacing: 1), GridItem(.flexible(minimum: 100), spacing: 1)]
-        let columns = narrow ? controls : controls + controls
-        return LazyVGrid(columns: columns, spacing: 3) {
-            metric("云端已确认", divided: false, value: last.map { $0.date.formatted(date: .omitted, time: .shortened) } ?? "—",
-                   symbol: "checkmark.icloud", tint: Workbench.verified, hint: last?.name ?? "查看上传记录", action: {
-                       if let last, workspace.jobs.contains(where: { $0.id == last.id }) { openTransfer(last.id) }
-                       else { openTransfers() }
-                   })
-            metric("文件传输", divided: true, value: workspace.activeTransferCount == 0 ? "空闲" : "\(workspace.activeTransferCount) 项",
+        let receipt = last?.confirmation
+        let job = last.flatMap { item in workspace.jobs.first { $0.id == item.id } }
+        let check = last.flatMap { workspace.cloudUploadChecks[$0.id] }
+        let warning = receiptWarning(check, receipt: receipt)
+        let ink = warning != nil ? Color.orange : (receipt == nil ? Workbench.stone : Workbench.verified)
+        return Button {
+            if let job { openTransfer(job.id) } else { openTransfers() }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: warning != nil ? "exclamationmark.icloud" : (receipt == nil ? "icloud" : "checkmark.icloud"))
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 35, height: 35)
+                    .foregroundStyle(ink)
+                    .background(Circle().fill(ink.opacity(0.07)))
+                    .overlay { Circle().inset(by: 1).stroke(ink.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [2, 2])) }
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(warning ?? (receipt == nil ? "云端上传回执" : (job?.hasConflictCopy == true ? "最近一次冲突副本确认" : "最近一次云端确认")))
+                        .font(.caption.weight(.medium)).foregroundStyle(ink)
+                    Text(receipt?.name ?? "暂无近期确认记录")
+                        .font(.body.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(Workbench.ink)
+                    if let receipt {
+                        Text("确认于 " + receipt.confirmedAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if let receipt {
+                    Path { path in
+                        path.move(to: .zero)
+                        path.addLine(to: CGPoint(x: 0, y: 33))
+                    }
+                    .stroke(Workbench.border, style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                    .frame(width: 1, height: 33).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("确认时大小").font(.caption2).foregroundStyle(.secondary)
+                        Text(WorkspaceFormat.bytes(receipt.bytes)).font(.callout.monospacedDigit().weight(.medium))
+                            .foregroundStyle(Workbench.ink)
+                    }
+                    .fixedSize().help("\(receipt.bytes.formatted()) 字节")
+                }
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityElement(children: .combine)
+        .accessibilityHint(job == nil ? "打开传输队列" : "查看上传详情")
+    }
+
+    private func receiptWarning(_ check: UploadCloudCheck?, receipt: UploadConfirmation?) -> String? {
+        guard let check, let receipt, check.checkedAt >= receipt.confirmedAt else { return nil }
+        switch check.result {
+        case .changed: return "复查时云端版本已变化"
+        case .missing: return "复查时未找到云端文件"
+        case .unavailable: return "暂时无法复查云端文件"
+        case .matched, .sizeOnly: return nil
+        }
+    }
+
+    private func overview(narrow: Bool) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            metric("文件传输", divided: false, value: workspace.activeTransferCount == 0 ? "空闲" : "\(workspace.activeTransferCount) 项",
                    symbol: "arrow.up.arrow.down", tint: Workbench.accent,
                    hint: workspace.activeTransferCount == 0 ? "查看传输队列" : "上传 \(workspace.activeUploadCount) · 下载 \(workspace.activeDownloadCount)",
                    action: openTransfers)
-            metric("本机缓存", divided: !narrow, value: workspace.combinedCacheUsage.map { WorkspaceFormat.bytes($0.totalBytes) } ?? "—",
+            metric("本机缓存", divided: true, value: workspace.combinedCacheUsage.map { WorkspaceFormat.bytes($0.totalBytes) } ?? "—",
                    symbol: "internaldrive", tint: Workbench.storageFreeable,
                    hint: workspace.combinedCacheUsage.map { WorkspaceFormat.bytes($0.reclaimableBytes) + " 可尝试释放" } ?? "查看本机存储",
                    action: openStorage)
             metric("同步问题", divided: true, value: workspace.syncIssues.isEmpty ? "无待处理" : "\(workspace.syncIssues.count) 项",
                    symbol: "exclamationmark.bubble", tint: workspace.syncIssues.isEmpty ? Workbench.stone : .orange,
                    hint: "查看问题与处理记录", action: openIssues)
-        }
+        }.padding(.horizontal, narrow ? 0 : 4)
+            .overlay(alignment: .bottom) { Divider().mochiTrayEdge() }
     }
 
     private func metric(_ name: String, divided: Bool, value: String, symbol: String, tint: Color, hint: String,
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Image(systemName: symbol).foregroundStyle(tint)
                     Text(name).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     Spacer(minLength: 1)
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true)
                 }
-                Text(value).font(.system(size: 22, weight: .medium, design: .rounded)).monospacedDigit()
+                Text(value).font(.system(size: 19, weight: .medium, design: .rounded)).monospacedDigit()
                     .foregroundStyle(Workbench.ink).lineLimit(1).minimumScaleFactor(0.70)
                 Text(hint).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 12).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 11).frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) {
                 if divided {
                     Rectangle().fill(Workbench.border).frame(width: 1).padding(.vertical, 9)
@@ -247,7 +310,7 @@ import SwiftUI
                 Text("最近活动").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action: openTransfers) { Label("查看全部", systemImage: "arrow.right") }
-                    .buttonStyle(MochiButtonStyle()).controlSize(.small)
+                    .mochiSecondaryControl().controlSize(.small)
             }
             let jobs = Array(workspace.jobs.prefix(4))
             if jobs.isEmpty {
@@ -306,7 +369,7 @@ import SwiftUI
                 Text("连接与存储").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action: openSettings) { Image(systemName: "slider.horizontal.3") }
-                    .buttonStyle(MochiButtonStyle()).controlSize(.small).accessibilityLabel("调整缓存与连接设置").help("偏好设置")
+                    .mochiSecondaryControl().controlSize(.small).accessibilityLabel("调整缓存与连接设置").help("偏好设置")
             }
             VStack(alignment: .leading, spacing: 8) {
                 detail("连接状态", model.connectionHealth.title)

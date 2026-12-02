@@ -3,34 +3,72 @@ import SwiftUI
 
 @main
 struct KCloudApp: App {
+    // A distinct restoration ID keeps pre-background-launch workspace snapshots
+    // from opening the old window before AppKit delivers the initial Apple event.
+    static let workspaceWindowID = "workspace"
     @NSApplicationDelegateAdaptor(KCloudRuntime.self) private var runtime
+    @Environment(\.openWindow) private var openWindow
+
+    init() {
+        let defaults = UserDefaults.standard
+        let frameKey = "NSWindow Frame " + Self.workspaceWindowID
+        if defaults.object(forKey: frameKey) == nil,
+           let previousFrame = defaults.string(forKey: "NSWindow Frame main") {
+            defaults.set(previousFrame, forKey: frameKey)
+        }
+    }
 
     var body: some Scene {
-        Window("MochiMount", id: "main") {
+        Window("MochiMount", id: Self.workspaceWindowID) {
             CloudWindowRoot(runtime: runtime)
         }
         .defaultSize(width: 990, height: 700)
+        .launchFromRuntime()
+        .onChange(of: Self.workspaceWindowID, initial: true) { _, id in
+            // The scene exists at login even when its content has never appeared.
+            let open = openWindow
+            runtime.setWindowOpener { open(id: id) }
+        }
         .commands { CloudCommands(model: runtime.cloud, show: runtime.show) }
+    }
+}
+
+private extension Scene {
+    func launchFromRuntime() -> some Scene {
+        if #available(macOS 15.0, *) {
+            return defaultLaunchBehavior(.suppressed).restorationBehavior(.disabled)
+        }
+        return self
     }
 }
 
 @MainActor
 struct CloudWindowRoot: View {
     let runtime: KCloudRuntime
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         CloudRootView(model: runtime.cloud, workspace: runtime.workspace)
             .mochiWindowBacking()
-            .onAppear {
-                let action = openWindow
-                runtime.setWindowOpener { action(id: "main") }
+            .background {
+                if #unavailable(macOS 15.0) { SonomaWindowRestoration() }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 runtime.cloud.refreshState()
                 runtime.cloud.refreshLoginItem()
             }
     }
+}
+
+private struct SonomaWindowRestoration: NSViewRepresentable {
+    final class Attachment: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.isRestorable = false
+        }
+    }
+
+    func makeNSView(context: Context) -> Attachment { Attachment() }
+    func updateNSView(_ view: Attachment, context: Context) {}
 }
 
 @MainActor
@@ -42,7 +80,7 @@ private struct CloudCommands: Commands {
             Button("关于 MochiMount") { BuildInfoPanel.show(model: model) }
         }
         CommandGroup(replacing: .appSettings) {
-            Button("连接设置…") { show("connection") }
+            Button("偏好设置…") { show("advanced") }
                 .keyboardShortcut(",", modifiers: .command)
         }
         CommandMenu("云盘") {

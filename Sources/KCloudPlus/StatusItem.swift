@@ -10,9 +10,12 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     })
     private var maintenance: Task<Void, Never>?
     private var openMainWindow: (() -> Void)?
+    private var awaitingMainWindow = false
     private var cancellingForQuit = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // AppKit only exposes the initial Apple event during this callback.
+        let quietLogin = LoginLaunchContext.currentIsLoginItem && LoginWindowPreference.isEnabled()
         workspace.installIssueNotifications { [weak self] in self?.show("issues") }
         maintenance = Task {
             while !Task.isCancelled {
@@ -30,12 +33,24 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         }
         status.install()
         cloud.start()
+        if !quietLogin {
+            presentMainWindow()
+        } else if #unavailable(macOS 15.0) {
+            // Sonoma can restore a window saved by an older release before didFinishLaunching.
+            for window in NSApp.windows where ["main", KCloudApp.workspaceWindowID].contains(window.identifier?.rawValue ?? "") {
+                window.orderOut(nil)
+            }
+        }
     }
+
+    // On Sonoma the window scene has no defaultLaunchBehavior modifier. The launch
+    // delegate presents the main window for explicit opens on all supported versions.
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !flag, openMainWindow != nil else { return true }
+        guard !flag else { return true }
         show("overview")
         return false
     }
@@ -63,11 +78,21 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
 
     func setWindowOpener(_ open: @escaping () -> Void) {
         openMainWindow = open
+        if awaitingMainWindow { presentMainWindow() }
+    }
+
+    private func presentMainWindow() {
+        guard let openMainWindow else {
+            awaitingMainWindow = true
+            return
+        }
+        awaitingMainWindow = false
+        openMainWindow()
     }
 
     func show(_ page: String) {
         cloud.pendingPage = page
-        openMainWindow?()
+        presentMainWindow()
         NSApp.activate()
     }
 }
@@ -180,7 +205,8 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         health.isEnabled = false
         add(files, "应用文件浏览器", #selector(openFiles))
         add(mount, "启用访达位置", #selector(toggleMount))
-        add(NSMenuItem(), "连接设置…", #selector(openSettings))
+        add(NSMenuItem(), "连接管理…", #selector(openConnection))
+        add(NSMenuItem(), "偏好设置…", #selector(openSettings))
         menu.addItem(.separator())
         let quit = NSMenuItem()
         add(quit, "退出 MochiMount", #selector(quitApp))
@@ -284,7 +310,8 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     @objc private func openFiles() { show("files") }
     @objc private func openTransfers() { show("transfers") }
     @objc private func openIssues() { show("issues") }
-    @objc private func openSettings() { show("connection") }
+    @objc private func openConnection() { show("connection") }
+    @objc private func openSettings() { show("advanced") }
     @objc private func openFinder() { cloud.openVolume() }
     @objc private func toggleMount() {
         guard cloud.isMounted else { cloud.mount(); return }
