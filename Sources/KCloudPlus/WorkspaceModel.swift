@@ -1163,6 +1163,14 @@ extension WorkspaceModel {
         }
     }
 
+    func conflictCredentials(for issue: SyncIssue) throws -> DAVAccessCredentials {
+        guard issue.canOpenConflict, let account, account == cloud.savedConnectionID,
+              cloud.nativeFinderEnabled, syncIssues.contains(where: { $0.eventKey == issue.eventKey }) else {
+            throw CloudFailure("账号、访达位置或同步记录已经变化，请重新打开比较窗口。")
+        }
+        return try cloud.accessCredentials()
+    }
+
     func openConflict(_ issue: SyncIssue) {
         guard issue.canOpenConflict, let id = issue.jobID else { return }
         runIssueAction(issue) { key in try await NativeProviderHost.revealIssue(account: key, job: id, conflict: true) }
@@ -1464,6 +1472,26 @@ extension WorkspaceModel {
             checkingUploadIDs.remove(id)
             guard jobs.contains(where: { $0.id == id }) else { return }
             cloudUploadChecks[id] = result
+        }
+    }
+}
+
+extension WorkspaceModel {
+    func dropEndpoint(account: String) throws -> URL {
+        guard cloud.savedConnectionID == account, let endpoint = cloud.savedProfile?.endpoint,
+              cloud.nativeFinderEnabled, !cloud.savedReadOnly, cloud.actualReadOnly != true else {
+            throw CloudFailure("当前云盘未启用、只读或账号已切换，请重新选择投递位置。")
+        }
+        return endpoint
+    }
+
+    func validateDropDomain(account: String, root: URL) async throws {
+        _ = try dropEndpoint(account: account)
+        let state = try await NativeProviderHost.state(account: account)
+        _ = try dropEndpoint(account: account)
+        guard state.enabled, let live = state.root,
+              live.standardizedFileURL.path == root.standardizedFileURL.path else {
+            throw CloudFailure("访达位置已更换或停用，请重新选择投递位置。")
         }
     }
 }

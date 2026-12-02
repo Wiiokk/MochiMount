@@ -163,6 +163,18 @@ final class ProviderActivity: @unchecked Sendable {
         return try JSONEncoder().encode(load(domain).filter { $0.recoveryOnly != true || $0.state == "failed" })
     }
 
+    func conflictItems(_ domain: NSFileProviderDomain, id: UUID) throws -> (original: NSFileProviderItemIdentifier, copy: NSFileProviderItemIdentifier)? {
+        try lock.withLock {
+            guard let row = try load(domain).first(where: { $0.id == id }), row.direction == "upload",
+                  row.issueKind == "conflictCopy", row.resolvedBy == nil,
+                  let original = row.itemID, let copy = row.conflictItemID, original != copy else { return nil }
+            let reserved: Set<String> = ["", NSFileProviderItemIdentifier.rootContainer.rawValue,
+                                         NSFileProviderItemIdentifier.workingSet.rawValue, NSFileProviderItemIdentifier.trashContainer.rawValue]
+            guard !reserved.contains(original), !reserved.contains(copy) else { return nil }
+            return (.init(original), .init(copy))
+        }
+    }
+
     func uploadTargets(_ domain: NSFileProviderDomain, ids: [UUID]) throws -> [UUID: ProviderUploadTarget] {
         try lock.withLock {
             let requested = Set(ids)

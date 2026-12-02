@@ -15,7 +15,7 @@ private actor DownloadStarts {
     func record() { count += 1 }
 }
 
-private struct CacheDAVServer {
+struct CacheDAVServer {
     let process: Process
     let origin: URL
     var root: URL { origin.appendingPathComponent("dav") }

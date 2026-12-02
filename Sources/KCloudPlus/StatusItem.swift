@@ -81,6 +81,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private var observations = Set<AnyCancellable>()
     private var updateScheduled = false
     private let menu = NSMenu(title: "MochiMount")
+    private lazy var dropTray = DropTrayController(cloud: cloud, workspace: workspace)
     private let volumeSummary = NSMenuItem()
     private let files = NSMenuItem()
     private let finder = NSMenuItem()
@@ -116,17 +117,20 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             logo?.accessibilityDescription = "MochiMount"
             button.image = logo
             button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+            dropTray.install(on: button)
         }
         created.menu = menu
         cloud.objectWillChange.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$jobs.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$syncIssues.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$uploadBatches.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$recentUploads.sink { [weak self] uploads in self?.dropTray.acknowledge(uploads) }.store(in: &observations)
         render()
     }
 
     func remove() {
         observations.removeAll()
+        dropTray.dismiss()
         guard let item else { return }
         NSStatusBar.system.removeStatusItem(item)
         self.item = nil
@@ -147,7 +151,10 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) { render() }
-    func menuWillOpen(_ menu: NSMenu) { workspace.refreshFinderActivity() }
+    func menuWillOpen(_ menu: NSMenu) {
+        dropTray.refreshMenu()
+        workspace.refreshFinderActivity()
+    }
 
     private func prepareMenu() {
         menu.autoenablesItems = false
@@ -156,6 +163,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         volumeSummary.isEnabled = false
         menu.addItem(.separator())
         add(finder, "在访达中打开「123云盘」", #selector(openFinder))
+        menu.addItem(dropTray.menuItem)
         add(NSMenuItem(), "我的云盘", #selector(openOverview))
         add(transfers, "传输队列", #selector(openTransfers))
         for row in activeRows + [extraCount] {

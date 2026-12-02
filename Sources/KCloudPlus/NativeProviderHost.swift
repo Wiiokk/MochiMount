@@ -50,6 +50,9 @@ import Foundation
         let response = try await send(.init(operation: .state, account: account))
         return (response.root, response.flag)
     }
+    static func runtimeBuild(account: String) async throws -> MochiBuild? {
+        try await send(.init(operation: .runtimeBuild, account: account)).runtimeBuild
+    }
     static func enable(account: String, endpoint: URL) async throws -> URL {
         guard let root = try await send(.init(operation: .enable, account: account, endpoint: endpoint)).root else {
             throw CloudFailure("系统未能创建访达位置。")
@@ -81,6 +84,12 @@ import Foundation
     }
     static func retryIssue(account: String, job: UUID) async throws {
         _ = try await send(.init(operation: .retryIssue, account: account, transferID: job))
+    }
+    static func conflictLocations(account: String, id: UUID) async throws -> ConflictLocations {
+        guard let pair = try await send(.init(operation: .conflictLocations, account: account, transferID: id)).conflictLocations else {
+            throw CloudFailure("访达没有返回文件位置。")
+        }
+        return pair
     }
     static func checkUpload(account: String, id: UUID) async throws -> UploadCloudCheck {
         guard let result = try await send(.init(operation: .verifyUpload, account: account, transferID: id)).uploadCheck else {

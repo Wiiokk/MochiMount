@@ -14,6 +14,12 @@ struct UploadFingerprint: Codable, Equatable, Sendable {
     let sha256: Data
 }
 
+/// Resolved by the active extension from a recorded pair of File Provider identifiers.
+struct ConflictLocations: Codable, Equatable, Sendable {
+    let original: URL?
+    let copy: URL?
+}
+
 /// Written before PUT starts and again before the non-overwriting MOVE.
 struct InterruptedUpload: Codable, Equatable, Sendable {
     let attempt: UUID

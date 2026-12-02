@@ -15,6 +15,14 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
         listener.resume()
     }
     func makeListenerEndpoint() throws -> NSXPCListenerEndpoint { listener.endpoint }
+    func runtimeBuild(reply: @escaping (Data?, String?) -> Void) {
+        guard let current = MochiBuild(info: Bundle.main.infoDictionary, url: Bundle.main.bundleURL),
+              let data = try? JSONEncoder().encode(current) else {
+            reply(nil, "无法读取当前访达扩展版本。")
+            return
+        }
+        reply(data, nil)
+    }
     func invalidate() { listener.invalidate() }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard connection.effectiveUserIdentifier == geteuid() else { return false }

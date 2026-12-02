@@ -1,0 +1,181 @@
+import AppKit
+import QuickLook
+import SwiftUI
+
+@MainActor private final class ComparisonState: ObservableObject {
+    @Published var files: [ConflictSide: ConflictFileInfo] = [:]
+    @Published var loading = true
+    @Published var refreshID = UUID()
+    @Published var message = ""
+    @Published var request: ComparisonRequest?
+    @Published var preview: URL?
+    @Published var previewSnapshot: ConflictSnapshot?
+}
+
+private struct ComparisonRequest: Identifiable {
+    let id = UUID()
+    let side: ConflictSide
+    let file: DAVEntry
+    let saveTo: URL?
+}
+
+@MainActor struct ConflictComparisonSheet: View {
+    let issue: SyncIssue
+    @ObservedObject var workspace: WorkspaceModel
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var review = ComparisonState()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("比较冲突版本").font(.title2.bold())
+                    Text(issue.name).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer()
+                Button { review.refreshID = UUID() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless).help("重新读取两份文件的云端信息")
+                    .accessibilityLabel("刷新版本信息").disabled(review.loading || review.request != nil)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(ConflictSide.allCases) { side in card(side) }
+            }
+            if review.loading || review.request != nil {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(review.loading ? "正在读取云端文件信息…" : "正在读取所选版本…")
+                    if review.request != nil { Button("取消") { review.request = nil }.controlSize(.small) }
+                }.font(.callout)
+            } else if !review.message.isEmpty {
+                Label(review.message, systemImage: "info.circle").font(.callout).textSelection(.enabled)
+            }
+            Divider()
+            HStack {
+                Text("比较的是当前云端文件。另存会创建新文件。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保留两份并清除记录") {
+                    workspace.clearIssues([issue.eventKey])
+                    if workspace.syncIssues.contains(where: { $0.eventKey == issue.eventKey }) {
+                        review.message = workspace.issueActionMessage
+                    } else { dismiss() }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(review.loading || review.request != nil || !ConflictSide.allCases.allSatisfy { review.files[$0]?.entry != nil })
+            }
+        }
+        .padding(22).frame(width: 620).background(Workbench.background)
+        .task(id: review.refreshID) { await load() }
+        .task(id: review.request?.id) { if let request = review.request { await perform(request) } }
+        .quickLookPreview($review.preview)
+        .onChange(of: review.preview) { _, new in if new == nil { review.previewSnapshot = nil } }
+        .onChange(of: workspace.syncIssues) { _, issues in
+            if !issues.contains(where: { $0.eventKey == issue.eventKey }) { dismiss() }
+        }
+        .onDisappear { review.preview = nil; review.previewSnapshot = nil }
+    }
+
+    private func card(_ side: ConflictSide) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Label(side.title, systemImage: side.symbol).font(.headline)
+            if let file = review.files[side]?.entry {
+                HStack(alignment: .center, spacing: 7) {
+                    FileGlyph(name: file.name, directory: false, side: 25)
+                    Text(file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                }
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
+                    GridRow { Text("大小"); Text(WorkspaceFormat.bytes(file.size)).monospacedDigit() }
+                    GridRow { Text("修改"); Text(file.modifiedAt?.formatted(date: .abbreviated, time: .standard) ?? "—") }
+                }.font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if ConflictSnapshot.sameRevision(file, file) {
+                    HStack {
+                        Button("预览", systemImage: "eye") {
+                            review.request = ComparisonRequest(side: side, file: file, saveTo: nil)
+                        }.help("从 123 云盘读取并用快速查看预览")
+                        Button("另存此版本…") { chooseDestination(for: file, side: side) }
+                    }.controlSize(.small).disabled(review.request != nil || review.loading)
+                } else {
+                    Text("123 未提供可核对的版本信息，请在访达中查看。").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(review.files[side]?.message ?? "正在读取…").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minHeight: 150, alignment: .topLeading)
+        .padding(14).mochiPaper()
+    }
+
+    private func load() async {
+        review.loading = true
+        review.files = [:]
+        review.message = ""
+        defer { if !Task.isCancelled { review.loading = false } }
+        do {
+            let credentials = try workspace.conflictCredentials(for: issue)
+            let locations = try await currentLocations(credentials)
+            async let original = ConflictFileInfo.inspect(locations.original, using: credentials)
+            async let copy = ConflictFileInfo.inspect(locations.copy, using: credentials)
+            let pair = await (original, copy)
+            try Task.checkCancellation()
+            try validateAccount(credentials)
+            review.files = [.original: pair.0, .copy: pair.1]
+        } catch {
+            guard !Task.isCancelled else { return }
+            for side in ConflictSide.allCases { review.files[side] = ConflictFileInfo(entry: nil, message: error.localizedDescription) }
+        }
+    }
+
+    private func currentLocations(_ credentials: DAVAccessCredentials) async throws -> ConflictLocations {
+        guard let id = issue.jobID else { throw CloudFailure("这条记录缺少文件标识。") }
+        let result = try await NativeProviderHost.conflictLocations(account: credentials.connectionID, id: id)
+        try Task.checkCancellation()
+        try validateAccount(credentials)
+        return result
+    }
+
+    private func validateAccount(_ credentials: DAVAccessCredentials) throws {
+        let live = try workspace.conflictCredentials(for: issue)
+        guard credentials.connectionID == live.connectionID, credentials.endpoint == live.endpoint else {
+            throw CloudFailure("云盘连接已经变化，请重新打开比较窗口。")
+        }
+    }
+
+    private func chooseDestination(for file: DAVEntry, side: ConflictSide) {
+        let panel = NSSavePanel()
+        panel.title = "另存\(side.title)"
+        let name = (review.files[.original]?.entry?.name ?? file.name) as NSString
+        let suffix = name.pathExtension
+        panel.nameFieldStringValue = name.deletingPathExtension + "（选用版本）" + (suffix.isEmpty ? "" : "." + suffix)
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard !FileManager.default.fileExists(atPath: url.path) else {
+            review.message = "请选择一个新文件名，目标位置已有同名文件。"
+            return
+        }
+        review.request = ComparisonRequest(side: side, file: file, saveTo: url)
+    }
+
+    private func perform(_ job: ComparisonRequest) async {
+        review.message = ""
+        defer { if review.request?.id == job.id { review.request = nil } }
+        do {
+            let credentials = try workspace.conflictCredentials(for: issue)
+            guard try await job.side.url(in: currentLocations(credentials)) == job.file.url else { throw FileCacheError.remoteChanged }
+            let snapshot = try await ConflictSnapshot.read(job.file, using: credentials)
+            guard try await job.side.url(in: currentLocations(credentials)) == job.file.url else { throw FileCacheError.remoteChanged }
+            if let target = job.saveTo {
+                try await snapshot.saveNewFile(at: target) {
+                    try await MainActor.run { try validateAccount(credentials) }
+                }
+                review.message = "已另存到 \(target.path)"
+            } else {
+                review.previewSnapshot = snapshot
+                review.preview = snapshot.file
+            }
+        } catch {
+            if !Task.isCancelled { review.message = error.localizedDescription }
+        }
+    }
+}

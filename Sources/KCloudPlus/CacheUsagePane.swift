@@ -131,7 +131,7 @@ struct CacheStorageBar: View {
                           missing: finderEnabled ? "暂不可读" : "访达位置未启用")
                 Divider()
                 sourceRow("应用离线副本", symbol: "arrow.down.to.line", usage: workspace.appDiskUsage, missing: "暂不可读")
-            }.padding(.horizontal, 14).background(Workbench.inset, in: RoundedRectangle(cornerRadius: 12))
+            }.padding(.horizontal, 14).mochiPaper()
             if !workspace.cacheUsageMessage.isEmpty {
                 Label(workspace.cacheUsageMessage, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -197,7 +197,7 @@ struct CacheStorageBar: View {
                         uploadRow(entry)
                         if entry.id != shown.last?.id { Divider().padding(.leading, 44) }
                     }
-                }.padding(.horizontal, 11).background(Workbench.inset, in: RoundedRectangle(cornerRadius: 12))
+                }.padding(.horizontal, 11).mochiPaper()
                 if workspace.recentUploads.count > 9 {
                     Button(local.showAll ? "收起" : "显示全部 \(workspace.recentUploads.count) 项") { local.showAll.toggle() }
                         .mochiSecondaryControl().controlSize(.small)

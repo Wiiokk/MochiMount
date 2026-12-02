@@ -3,6 +3,25 @@ import FileProvider
 import Foundation
 
 extension ProviderService {
+    func conflictLocations(identifier: String, reply: @escaping (Data?, String?) -> Void) {
+        do {
+            guard let id = UUID(uuidString: identifier),
+                  let items = try ProviderActivity.shared.conflictItems(domain, id: id) else {
+                reply(nil, "找不到与这条问题记录对应的两个文件。")
+                return
+            }
+            let account = domain.identifier.rawValue
+            let endpoint = try NativeProviderVault.read(domain: account).endpoint
+            let index = NativeProviderIndex(account: account)
+            func locate(_ id: NSFileProviderItemIdentifier) throws -> URL? {
+                guard let node = try index.cachedEntry(for: id), !node.entry.isDirectory else { return nil }
+                return try index.url(for: id, endpoint: endpoint)
+            }
+            let paths = try ConflictLocations(original: locate(items.original), copy: locate(items.copy))
+            reply(try JSONEncoder().encode(paths), nil)
+        } catch { reply(nil, error.localizedDescription) }
+    }
+
     func uploadCloudCheck(identifier: String, reply: @escaping (Data?, String?) -> Void) {
         let work = Task {
             do {

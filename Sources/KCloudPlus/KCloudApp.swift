@@ -36,8 +36,10 @@ struct CloudWindowRoot: View {
 private struct CloudCommands: Commands {
     @ObservedObject var model: CloudModel
     let show: (String) -> Void
-
     var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("关于 MochiMount") { BuildInfoPanel.show(model: model) }
+        }
         CommandGroup(replacing: .appSettings) {
             Button("连接设置…") { show("connection") }
                 .keyboardShortcut(",", modifiers: .command)

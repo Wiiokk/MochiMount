@@ -62,6 +62,7 @@ private struct MochiGlassSurface: ViewModifier {
 extension View {
     func mochiSecondaryControl() -> some View { modifier(MochiSecondaryControl()) }
     func mochiGlassSurface(interactive: Bool = false) -> some View { modifier(MochiGlassSurface(interactive: interactive)) }
+    func mochiPaper(cornerRadius: CGFloat = 12) -> some View { modifier(PaperSurface(radius: cornerRadius)) }
 
     func mochiListToolbar() -> some View {
         controlSize(.small)
@@ -76,25 +77,50 @@ extension View {
     }
 }
 
+private struct PaperSurface: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let radius: CGFloat
+
+    func body(content: Content) -> some View {
+        let edge = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let strong = contrast == .increased
+        return content.background {
+            edge.fill(Workbench.inset)
+                .overlay {
+                    edge.inset(by: 1).strokeBorder(
+                        LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.08 : 0.85), .clear],
+                                       startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                }
+                .overlay { edge.strokeBorder(strong ? Color.primary.opacity(0.68) : Workbench.border.opacity(0.8)) }
+                .shadow(color: .black.opacity(scheme == .dark ? 0.18 : 0.07), radius: 2, y: 1)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 private struct MochiButtonFace: ViewModifier {
     @Environment(\.controlSize) private var size
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorSchemeContrast) private var contrast
     var pressed = false
 
     func body(content: Content) -> some View {
         let large = size == .large || size == .extraLarge
         let small = size == .small || size == .mini
-        let radius: CGFloat = large ? 8 : 5
+        let radius: CGFloat = large ? 9 : 6
         let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let border = Color.white.opacity(scheme == .dark ? (pressed ? 0.76 : 0.46) : 0.12)
+        let border = Color.white.opacity(contrast == .increased ? 0.9 : (scheme == .dark ? 0.42 : 0.18))
         return content
             .foregroundStyle(enabled ? Color.white.opacity(pressed ? 0.75 : 1) : Color.secondary)
             .padding(.horizontal, large ? 14 : (small ? 7 : 10))
             .frame(minHeight: large ? 34 : (small ? 22 : 26))
-            .background(enabled ? Color.black : Color.primary.opacity(0.08), in: outline)
-            .overlay {
-                outline.strokeBorder(enabled ? border : .clear, lineWidth: 1).allowsHitTesting(false)
+            .background {
+                outline.fill(enabled ? Color.black : Color.primary.opacity(0.08))
+                    .overlay { outline.strokeBorder(enabled ? border : .clear, lineWidth: 1) }
+                    .shadow(color: enabled && !pressed ? .black.opacity(scheme == .dark ? 0.28 : 0.14) : .clear,
+                            radius: 1, y: 1)
             }
             .contentShape(outline)
     }

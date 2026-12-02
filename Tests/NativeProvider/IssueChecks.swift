@@ -55,6 +55,10 @@ private final class PendingFixture: NSObject, NSFileProviderEnumerator {
         copy.finish() // A verified copy from an earlier attempt requires no second PUT.
         let initial = try rows()
         let problem = initial[0]
+        let pair = try store.conflictItems(domain, id: problem.id)
+        precondition(pair?.original == item.itemIdentifier && pair?.copy == conflict.itemIdentifier)
+        let unrelated = try store.conflictItems(domain, id: UUID())
+        precondition(unrelated == nil)
         precondition(problem.isIssue && problem.state == "succeeded" && problem.issueKind == "conflictCopy")
         precondition(problem.targets(conflict: true).map(\.id) == [conflict.itemIdentifier] && problem.retryKind == nil)
         precondition(problem.targets(conflict: false).map(\.id) == [item.itemIdentifier, parent])

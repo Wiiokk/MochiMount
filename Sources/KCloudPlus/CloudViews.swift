@@ -423,6 +423,7 @@ private enum CloudPage: String, Identifiable {
                 Text("导出用于反馈问题的摘要，自动省略账号、文件名和路径。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
+                Button("版本自检…") { BuildInfoPanel.show(model: model) }
                 Button("导出摘要…") { model.exportDiagnostics() }
             }.padding(15)
         }
@@ -496,8 +497,9 @@ private enum CloudPage: String, Identifiable {
     private func settingsSection<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle(title)
-            Divider()
             VStack(alignment: .leading, spacing: 0, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .mochiPaper()
         }
     }
 

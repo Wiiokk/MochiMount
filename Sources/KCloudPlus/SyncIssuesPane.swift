@@ -5,6 +5,7 @@ import SwiftUI
     @Published var selection = Set<String>()
     @Published var showingCleared = false
     @Published var historySelection: String?
+    @Published var comparison: SyncIssue?
 }
 
 @MainActor struct SyncIssuesPane: View {
@@ -45,6 +46,7 @@ import SwiftUI
             }
         }
         .mochiFeedback(local.showingCleared)
+        .sheet(item: $local.comparison) { ConflictComparisonSheet(issue: $0, workspace: workspace) }
         .task(id: isConfigured) { if isConfigured { workspace.refreshFinderActivity() } }
         .onChange(of: filtered.map(\.id), initial: true) { _, ids in
             local.selection.formIntersection(ids)
@@ -218,7 +220,10 @@ import SwiftUI
     }
 
     @ViewBuilder private func commands(_ issue: SyncIssue) -> some View {
-        if issue.canOpenConflict { Button("在访达显示冲突副本") { workspace.openConflict(issue) } }
+        if issue.canOpenConflict {
+            Button("比较版本", systemImage: "rectangle.split.2x1") { local.comparison = issue }
+            Button("在访达显示冲突副本") { workspace.openConflict(issue) }
+        }
         if issue.canRetry { Button("重试") { workspace.retryIssue(issue) } }
         if issue.isAuthorization { Button("管理连接", action: openConnection) }
         if issue.canReveal { Button("在访达中显示") { workspace.revealIssue(issue) } }

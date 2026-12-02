@@ -1,0 +1,115 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+enum BuildInfoPanel {
+    private static var controller: NSWindowController?
+
+    static func show(model: CloudModel) {
+        if controller == nil {
+            let view = NSHostingController(rootView: BuildInfoPane(model: model))
+            let window = NSWindow(contentViewController: view)
+            window.title = "关于 MochiMount"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            controller = NSWindowController(window: window)
+        }
+        controller?.showWindow(nil)
+        NSApp.activate()
+    }
+}
+
+@MainActor private final class BuildProbeState: ObservableObject {
+    @Published var extensionBuild: MochiBuild?
+    @Published var note = ""
+    @Published var checking = false
+    @Published var revision = 0
+}
+
+@MainActor
+private struct BuildInfoPane: View {
+    @ObservedObject var model: CloudModel
+    @StateObject private var state = BuildProbeState()
+
+    private let host = MochiBuild(info: Bundle.main.infoDictionary, url: Bundle.main.bundleURL)
+    private var expectedExtension: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LoginItems/123云盘.app/Contents/PlugIns/KCloudProvider.appex")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 62, height: 62)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("MochiMount").font(.title.bold())
+                    Text(host?.label ?? "开发构建").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("当前启动位置", systemImage: "macwindow").font(.headline)
+                    Text(Bundle.main.bundleURL.path).font(.callout).textSelection(.enabled)
+                        .foregroundStyle(.secondary).lineLimit(3)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(state.extensionBuild?.reportedBySystem == true ? "macOS 指定的访达扩展" : "响应中的访达扩展", systemImage: "externaldrive.badge.icloud").font(.headline)
+                    if state.checking {
+                        HStack { ProgressView().controlSize(.small); Text("正在查询访达…") }
+                    } else if let stamp = state.extensionBuild, let host {
+                        let matches = host.sameRelease(as: stamp)
+                        let sameCopy = stamp.bundleURL.resolvingSymlinksInPath().path == expectedExtension.resolvingSymlinksInPath().path
+                        Label(stamp.label, systemImage: matches && sameCopy ? "checkmark.circle" : "exclamationmark.triangle")
+                        if !matches || !sameCopy {
+                            Text(matches ? "访达正在使用另一份 MochiMount。" : "访达扩展与主程序的版本不一致。")
+                                .fontWeight(.medium)
+                            Text(stamp.bundleURL.path).textSelection(.enabled)
+                            Text("请等当前传输结束，退出各副本，从要使用的「应用程序」副本重新打开，然后再次检查。")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(state.note).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.callout)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .mochiPaper()
+            HStack {
+                Button("在访达显示主程序") { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+                Spacer()
+                Button("重新检查") { state.revision += 1 }.buttonStyle(MochiButtonStyle()).disabled(state.checking)
+            }
+        }
+        .padding(24)
+        .background(Workbench.background)
+        .frame(width: 455, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .task(id: Probe(revision: state.revision, account: model.savedConnectionID, enabled: model.nativeFinderEnabled)) {
+            state.checking = true
+            state.extensionBuild = nil
+            let account = model.savedConnectionID
+            do {
+                let result: MochiBuild?
+                if let account { result = try await NativeProviderHost.runtimeBuild(account: account) }
+                else { result = nil }
+                guard !Task.isCancelled else { return }
+                state.extensionBuild = result
+                state.note = account == nil ? "设置连接并启用「123云盘」后，可以检查扩展版本。" : "访达位置尚未启用或已断开。"
+            } catch {
+                guard !Task.isCancelled else { return }
+                state.note = error.localizedDescription
+            }
+            state.checking = false
+        }
+    }
+
+    private struct Probe: Equatable {
+        let revision: Int
+        let account: String?
+        let enabled: Bool
+    }
+}

@@ -34,6 +34,7 @@ struct CloudFailure: LocalizedError {
         let account = request.account
         guard !account.isEmpty else { throw CloudFailure("缺少访达账号标识。") }
         switch request.operation {
+        case .runtimeBuild: response.runtimeBuild = try await DomainManager.runtimeBuild(account: account)
         case .state:
             let state = try await DomainManager.state(account: account)
             response.root = state.root
@@ -53,6 +54,9 @@ struct CloudFailure: LocalizedError {
         case .verifyUpload:
             guard let id = request.transferID else { throw CloudFailure("缺少上传记录标识。") }
             response.uploadCheck = try await DomainManager.checkUpload(account: account, id: id)
+        case .conflictLocations:
+            guard let id = request.transferID else { throw CloudFailure("缺少同步问题记录标识。") }
+            response.conflictLocations = try await DomainManager.conflictLocations(account: account, id: id)
         case .inspectUploadCopies, .releaseUploadCopies:
             response.uploadCopies = try await DomainManager.uploadCopies(account: account, ids: request.transferIDs ?? [],
                 release: request.operation == .releaseUploadCopies)

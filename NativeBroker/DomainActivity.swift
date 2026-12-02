@@ -48,8 +48,14 @@ extension DomainManager {
         try await message(domain) { proxy, done in proxy.cancelDownload(identifier: id.uuidString, reply: done) }
     }
 
+    static func conflictLocations(account: String, id: UUID) async throws -> ConflictLocations {
+        try await providerResponse(account: account) { proxy, reply in
+            proxy.conflictLocations(identifier: id.uuidString, reply: reply)
+        }
+    }
+
     static func checkUpload(account: String, id: UUID) async throws -> UploadCloudCheck {
-        try await uploadResponse(account: account) { proxy, reply in
+        try await providerResponse(account: account) { proxy, reply in
             proxy.uploadCloudCheck(identifier: id.uuidString, reply: reply)
         }
     }
@@ -57,12 +63,12 @@ extension DomainManager {
     static func uploadCopies(account: String, ids: [UUID], release: Bool) async throws -> [UploadCopyResult] {
         guard ids.count <= UploadCopyResult.limit else { throw CloudFailure("已超过单次操作的文件数量。") }
         let payload = try JSONEncoder().encode(ids)
-        return try await uploadResponse(account: account, timeout: 105) { proxy, reply in
+        return try await providerResponse(account: account, timeout: 105) { proxy, reply in
             proxy.uploadCopies(request: payload, release: release, reply: reply)
         }
     }
 
-    private static func uploadResponse<T: Decodable>(account: String, timeout: TimeInterval = 23,
+    static func providerResponse<T: Decodable>(account: String, timeout: TimeInterval = 23,
                     send: @escaping (NativeProviderBootstrap, @escaping (Data?, String?) -> Void) -> Void) async throws -> T {
         guard let domain = try await domain(account), domain.userEnabled, !domain.isDisconnected else {
             throw CloudFailure("访达位置当前不可用。")

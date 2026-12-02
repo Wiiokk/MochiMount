@@ -89,86 +89,199 @@ private struct ByteTrack: View {
     let running: Bool
     let color: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Group {
             if let fraction {
                 ZStack(alignment: .leading) {
-                    Rectangle().fill(.primary.opacity(0.11))
+                    Rectangle().fill(.primary.opacity(contrast == .increased ? 0.26 : 0.13))
                     FilledFraction(fraction: fraction).fill(color)
                         .animation(reduceMotion ? nil : .linear(duration: 0.13), value: fraction)
                     Canvas { context, size in
                         guard size.width >= 85 else { return }
-                        for mark in 1...3 {
-                            let x = (size.width * CGFloat(mark) / 4).rounded()
-                            context.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)),
-                                         with: .color(Workbench.inset.opacity(0.67)))
+                        let steps = size.width > 280 ? 20 : 8
+                        for mark in 1..<steps {
+                            let x = (size.width * CGFloat(mark) / CGFloat(steps)).rounded()
+                            let major = mark.isMultiple(of: steps / 4)
+                            let height = major ? size.height : size.height * 0.4
+                            let tick = CGRect(x: x, y: size.height - height, width: 1, height: height)
+                            context.fill(Path(tick), with: .color(Workbench.inset.opacity(major ? 0.8 : 0.55)))
                         }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0.15), lineWidth: 0.5))
             } else if running && !reduceMotion {
                 ProgressView().progressViewStyle(.linear).tint(color)
             } else {
                 Capsule().fill(.quaternary)
             }
         }
-        .frame(height: 5)
+        .frame(height: 6)
         .accessibilityHidden(true)
     }
 }
 
+private enum InstrumentInk {
+    static let upload = Color(red: 1, green: 0.79, blue: 0.48)
+    static let download = Color(red: 0.57, green: 0.88, blue: 0.83)
+    static let label = Color(white: 0.83)
+    static let screen = Color(red: 0.12, green: 0.145, blue: 0.145)
+}
+
 private struct ThroughputHistory: View {
-    let samples: [Double?]
-    let maximum: Double
-    let tint: Color
-    let upload: Bool
+    let uploads: [Double?]
+    let downloads: [Double?]
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        Canvas { context, size in
-            let baseline = size.height - 2
-            let plotWidth = max(1, size.width - 4)
-            let height = max(1, baseline - 3)
-            var guide = Path()
-            guide.move(to: CGPoint(x: 2, y: baseline))
-            guide.addLine(to: CGPoint(x: size.width - 2, y: baseline))
-            context.stroke(guide, with: .color(.secondary.opacity(0.22)), lineWidth: 0.7)
-
-            let slots = Array(samples.suffix(30))
-            var run: [CGPoint] = []
-            func drawRun() {
-                guard let first = run.first, let last = run.last else { return }
-                if run.count == 1 {
-                    context.fill(Path(ellipseIn: CGRect(x: first.x - 1.5, y: first.y - 1.5, width: 3, height: 3)),
-                                 with: .color(tint))
-                    return
+        let peak = (uploads + downloads).compactMap { $0 }.filter { $0.isFinite && $0 >= 0 }.max()
+        let scale = max(1, peak ?? 1)
+        VStack(spacing: 3) {
+            Canvas { context, size in
+                let plot = CGRect(origin: .zero, size: size).insetBy(dx: 3, dy: 4)
+                var grid = Path()
+                for i in 0...6 {
+                    let x = plot.minX + plot.width * CGFloat(i) / 6
+                    grid.move(to: CGPoint(x: x, y: plot.minY))
+                    grid.addLine(to: CGPoint(x: x, y: plot.maxY))
                 }
-                var line = Path()
-                line.move(to: first)
-                for point in run.dropFirst() { line.addLine(to: point) }
-                var area = line
-                area.addLine(to: CGPoint(x: last.x, y: baseline))
-                area.addLine(to: CGPoint(x: first.x, y: baseline))
-                area.closeSubpath()
-                context.fill(area, with: .linearGradient(Gradient(colors: [tint.opacity(0.22), tint.opacity(0.035)]),
-                                                         startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: 0, y: baseline)))
-                context.stroke(line, with: .color(tint), style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
-            }
-            for (index, sample) in slots.enumerated() {
-                guard let sample, sample.isFinite, sample >= 0 else {
-                    drawRun()
-                    run.removeAll(keepingCapacity: true)
-                    continue
+                for i in 0...2 {
+                    let y = plot.minY + plot.height * CGFloat(i) / 2
+                    grid.move(to: CGPoint(x: plot.minX, y: y))
+                    grid.addLine(to: CGPoint(x: plot.maxX, y: y))
                 }
-                let x = 2 + CGFloat(30 - slots.count + index) * plotWidth / 29
-                let y = baseline - CGFloat(min(1, sample / maximum)) * height
-                run.append(CGPoint(x: x, y: y))
+                context.stroke(grid, with: .color(.white.opacity(contrast == .increased ? 0.32 : 0.14)), lineWidth: 0.5)
+                trace(uploads, upload: true, scale: scale, in: plot, context: context)
+                trace(downloads, upload: false, scale: scale, in: plot, context: context)
             }
-            drawRun()
+            HStack {
+                Text("30 秒前")
+                Spacer()
+                Text("现在")
+            }
+            .font(.caption2.monospacedDigit()).foregroundStyle(InstrumentInk.label)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(upload ? "近 30 秒上传速率" : "近 30 秒下载速率")
-        .accessibilityValue(samples.compactMap { $0 }.max().flatMap(TransferReadout.rate).map { "峰值 " + $0 } ?? "暂无采样")
+        .accessibilityLabel("近 30 秒传输速率")
+        .accessibilityValue("上传峰值 " + peakDescription(uploads) + "，下载峰值 " + peakDescription(downloads))
+        .help("近 30 秒 · 上传实线、下载虚线" + (peak.flatMap(TransferReadout.rate).map { " · 峰值 " + $0 } ?? ""))
+    }
+
+    private func peakDescription(_ samples: [Double?]) -> String {
+        samples.compactMap { $0 }.filter { $0.isFinite && $0 >= 0 }.max().flatMap(TransferReadout.rate) ?? "暂无采样"
+    }
+
+    private func trace(_ samples: [Double?], upload: Bool, scale: Double, in plot: CGRect, context: GraphicsContext) {
+        let slots = samples.suffix(30)
+        let ink = upload ? InstrumentInk.upload : InstrumentInk.download
+        let style = StrokeStyle(lineWidth: contrast == .increased ? 2.2 : 1.6, lineCap: .round,
+                                lineJoin: .round, dash: upload ? [] : [3.5, 3])
+        var line = Path()
+        var previous: CGPoint?
+        for (index, sample) in slots.enumerated() {
+            guard let sample, sample.isFinite, sample >= 0 else {
+                previous = nil
+                continue
+            }
+            let x = plot.minX + CGFloat(30 - slots.count + index) * plot.width / 29
+            let y = plot.maxY - CGFloat(min(1, sample / scale)) * plot.height
+            let point = CGPoint(x: x, y: y)
+            if previous == nil {
+                line.move(to: point)
+                context.fill(Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)), with: .color(ink))
+            } else { line.addLine(to: point) }
+            previous = point
+        }
+        context.stroke(line, with: .color(ink), style: style)
+        if let latest = previous {
+            let marker = CGRect(x: latest.x - 2, y: latest.y - 2, width: 4, height: 4)
+            context.fill(upload ? Path(ellipseIn: marker) : Path(marker), with: .color(ink))
+        }
+    }
+}
+
+private struct TransferInstrument: View {
+    let jobs: [CloudTransferItem]
+    let uploads: [Double?]
+    let downloads: [Double?]
+    let showsChart: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var flat
+
+    var body: some View {
+        let dark = scheme == .dark
+        let rim = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        let lens = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        HStack(spacing: 0) {
+            channel(upload: true)
+            seam
+            channel(upload: false)
+            if showsChart {
+                seam
+                ThroughputHistory(uploads: uploads, downloads: downloads)
+                    .frame(maxWidth: .infinity).frame(height: 51).padding(.horizontal, 15)
+            }
+        }
+        .padding(.vertical, 11)
+        .foregroundStyle(Color.white)
+        .background {
+            if flat {
+                lens.fill(InstrumentInk.screen)
+            } else {
+                lens.fill(LinearGradient(colors: [Color(red: 0.20, green: 0.225, blue: 0.22), InstrumentInk.screen],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+        }
+        .overlay(lens.strokeBorder(.black.opacity(0.7), lineWidth: 1))
+        .padding(3)
+        .background {
+            if flat { rim.fill(dark ? Color(white: 0.29) : Color(white: 0.76)) }
+            else {
+                rim.fill(LinearGradient(colors: dark ? [Color(white: 0.35), Color(white: 0.20)] :
+                                             [Color(white: 0.94), Color(white: 0.75)],
+                                        startPoint: .top, endPoint: .bottom))
+            }
+        }
+        .overlay(rim.strokeBorder(dark ? .white.opacity(contrast == .increased ? 0.6 : 0.18) :
+                                    .black.opacity(contrast == .increased ? 0.6 : 0.22), lineWidth: 0.75))
+    }
+
+    private var seam: some View {
+        Rectangle().fill(.white.opacity(contrast == .increased ? 0.38 : 0.17)).frame(width: 1, height: 41)
+            .accessibilityHidden(true)
+    }
+
+    private func channel(upload: Bool) -> some View {
+        let active = jobs.filter { $0.state == .running && $0.isUpload == upload }
+        let samples = active.compactMap(\.speedBytesPerSecond)
+        let complete = !active.isEmpty && samples.count == active.count && samples.allSatisfy { $0.isFinite && $0 >= 0 }
+        let speed = complete ? TransferReadout.rate(samples.reduce(0, +)) : nil
+        let parts = speed?.split(separator: " ", maxSplits: 1)
+        let ink = upload ? InstrumentInk.upload : InstrumentInk.download
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: upload ? "arrow.up.right" : "arrow.down.left").font(.caption.bold())
+                Text(upload ? "上传速率" : "下载速率").font(.caption.weight(.semibold))
+                Spacer(minLength: 3)
+                Text(active.isEmpty ? "空闲" : "\(active.count) 项")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(InstrumentInk.label)
+            }
+            .foregroundStyle(ink)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verbatim: parts?.first.map(String.init) ?? "—")
+                    .font(.system(size: 27, weight: .medium, design: .monospaced))
+                if let parts, parts.count == 2 {
+                    Text(verbatim: String(parts[1])).font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(ink)
+                }
+            }.lineLimit(1).minimumScaleFactor(0.72)
+        }
+        .padding(.horizontal, 15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -283,20 +396,9 @@ struct TransferMeter: View {
     var body: some View {
         GeometryReader { size in
             VStack(alignment: .leading, spacing: 0) {
-                let peak = (workspace.uploadRateHistory + workspace.downloadRateHistory).compactMap { $0 }
-                    .filter { $0.isFinite && $0 >= 0 }.max()
-                let showHistory = size.size.width >= 650 && peak != nil
-                VStack(alignment: .trailing, spacing: 0) {
-                    HStack(spacing: 0) {
-                        throughput(upload: true, showHistory: showHistory, peak: max(1, peak ?? 1))
-                        Divider().frame(height: 43)
-                        throughput(upload: false, showHistory: showHistory, peak: max(1, peak ?? 1))
-                    }
-                    if showHistory {
-                        Text("近 30 秒").font(.caption2.monospacedDigit()).foregroundStyle(.secondary).padding(.trailing, 13)
-                    }
-                }
-                .padding(.vertical, 15).padding(.horizontal, 8)
+                TransferInstrument(jobs: workspace.jobs, uploads: workspace.uploadRateHistory,
+                                   downloads: workspace.downloadRateHistory, showsChart: size.size.width >= 650)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
                 if let batch = workspace.uploadBatches.first {
                     Divider()
                     HStack(spacing: 10) {
@@ -407,41 +509,6 @@ struct TransferMeter: View {
                 }
             }.padding(20).frame(width: 360).buttonStyle(MochiButtonStyle())
         }
-    }
-
-    private func throughput(upload: Bool, showHistory: Bool, peak: Double) -> some View {
-        let active = workspace.jobs.filter { $0.state == .running && $0.isUpload == upload }
-        let samples = active.compactMap(\.speedBytesPerSecond)
-        let complete = !active.isEmpty && samples.count == active.count && samples.allSatisfy { $0.isFinite && $0 >= 0 }
-        let speed = complete ? TransferReadout.rate(samples.reduce(0, +)) : nil
-        return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: upload ? "arrow.up.right" : "arrow.down.left")
-                .font(.system(size: 23, weight: .medium))
-                .foregroundStyle(upload ? Workbench.accent : TransferReadout.downloadColor)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(upload ? "上传速率" : "下载速率").font(.caption).foregroundStyle(.secondary)
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    if let speed, let space = speed.firstIndex(of: " ") {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text(verbatim: String(speed[..<space]))
-                                .font(.system(size: 27, weight: .medium, design: .monospaced))
-                            Text(verbatim: String(speed[speed.index(after: space)...]))
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        }
-                    } else {
-                        Text(verbatim: speed ?? "—").font(.system(size: 27, weight: .medium, design: .monospaced))
-                    }
-                    Text(active.isEmpty ? "空闲" : "\(active.count) 项")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 2)
-            if showHistory {
-                ThroughputHistory(samples: upload ? workspace.uploadRateHistory : workspace.downloadRateHistory,
-                                  maximum: peak, tint: upload ? Workbench.accent : TransferReadout.downloadColor, upload: upload)
-                    .frame(minWidth: 45, idealWidth: 102, maxWidth: 138).frame(height: 33)
-            }
-        }.padding(.horizontal, 13)
     }
 
     private func row(_ job: CloudTransferItem, spacious: Bool) -> some View {

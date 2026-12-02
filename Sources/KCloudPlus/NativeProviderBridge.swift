@@ -18,6 +18,7 @@ enum FinderCacheRetention {
 
 @objc(KCloudProviderBootstrap)
 protocol NativeProviderBootstrap {
+    func runtimeBuild(reply: @escaping (Data?, String?) -> Void)
     func configure(endpoint: String, username: String, password: String, readOnly: Bool, reply: @escaping (String?) -> Void)
     func checkConfiguration(reply: @escaping (String?) -> Void)
     func retentionAction(identifier: String, action: String, reply: @escaping (String?) -> Void)
@@ -27,9 +28,28 @@ protocol NativeProviderBootstrap {
     func cacheDiskUsage(reply: @escaping (Data?, String?) -> Void)
     func transferActivity(reply: @escaping (Data?, String?) -> Void)
     func uploadCloudCheck(identifier: String, reply: @escaping (Data?, String?) -> Void)
+    func conflictLocations(identifier: String, reply: @escaping (Data?, String?) -> Void)
     func uploadCopies(request: Data, release: Bool, reply: @escaping (Data?, String?) -> Void)
     func cancelDownload(identifier: String, reply: @escaping (String?) -> Void)
     func revoke(reply: @escaping (String?) -> Void)
+}
+
+struct MochiBuild: Codable, Equatable, Sendable {
+    let version: String
+    let build: String
+    let bundleURL: URL
+    var reportedBySystem: Bool?
+
+    init?(info: [String: Any]?, url: URL) {
+        guard let version = info?["CFBundleShortVersionString"] as? String, !version.isEmpty,
+              let build = info?["CFBundleVersion"] as? String, !build.isEmpty else { return nil }
+        self.version = version
+        self.build = build
+        self.bundleURL = url.standardizedFileURL
+    }
+
+    var label: String { "v\(version) · 构建 \(build)" }
+    func sameRelease(as other: Self) -> Bool { version == other.version && build == other.build }
 }
 
 enum ProviderBridge {
