@@ -16,6 +16,7 @@ enum Workbench {
     static let accent = tone((0.425, 0.310, 0.195), (0.849, 0.741, 0.588))
     static let background = tone((0.977, 0.970, 0.951), (0.122, 0.117, 0.107))
     static let inset = tone((0.999, 0.995, 0.982), (0.157, 0.148, 0.136))
+    static let binder = tone((0.944, 0.930, 0.905), (0.143, 0.137, 0.126))
     static let sand = tone((0.930, 0.897, 0.819), (0.255, 0.231, 0.190))
     static let stone = tone((0.425, 0.403, 0.355), (0.72, 0.70, 0.635))
     static let ink = tone((0.185, 0.158, 0.124), (0.944, 0.916, 0.847))
@@ -37,15 +38,6 @@ struct MochiGlassControls<Content: View>: View {
     }
 }
 
-private struct MochiSecondaryControl: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), !reduceTransparency { content.buttonStyle(.glass) }
-        else { content.buttonStyle(.bordered) }
-    }
-}
-
 private struct MochiGlassSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var interactive: Bool
@@ -60,20 +52,101 @@ private struct MochiGlassSurface: ViewModifier {
 }
 
 extension View {
-    func mochiSecondaryControl() -> some View { modifier(MochiSecondaryControl()) }
+    func mochiCollectionTray() -> some View {
+        clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .mochiPaper(cornerRadius: 11)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+}
+
+struct CollectionSearchField: View {
+    let title: String
+    let accessibilityTitle: String
+    @Binding var text: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Workbench.stone)
+                .accessibilityHidden(true)
+            TextField(title, text: $text).textFieldStyle(.plain)
+                .focused($focused).accessibilityLabel(accessibilityTitle)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    focused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }.buttonStyle(.plain).foregroundStyle(.secondary)
+                    .accessibilityLabel("清除筛选").help("清除筛选")
+            }
+        }
+        .padding(.horizontal, 8).frame(minHeight: 26)
+        .background { Capsule().fill(Workbench.inset) }
+        .overlay {
+            Capsule().strokeBorder(focused ? Color.accentColor : Workbench.border,
+                                   lineWidth: focused ? 2 : 1).allowsHitTesting(false)
+        }
+    }
+}
+
+extension View {
+    func mochiSecondaryControl() -> some View { buttonStyle(MochiButtonStyle(paper: true)) }
     func mochiGlassSurface(interactive: Bool = false) -> some View { modifier(MochiGlassSurface(interactive: interactive)) }
     func mochiPaper(cornerRadius: CGFloat = 12) -> some View { modifier(PaperSurface(radius: cornerRadius)) }
 
     func mochiListToolbar() -> some View {
         controlSize(.small)
-            .padding(.horizontal, 18)
-            .frame(minHeight: 44)
-            .background(.bar)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 45)
+            .background(Workbench.inset)
+    }
+
+    func mochiTrayEdge() -> some View { modifier(TrayEdge()) }
+
+    @ViewBuilder func mochiWindowBacking() -> some View {
+        if #available(macOS 15.0, *) { containerBackground(Workbench.background, for: .window) }
+        else { background(Workbench.background) }
     }
 
     @ViewBuilder func mochiScrollEdge() -> some View {
-        if #available(macOS 26.0, *) { scrollEdgeEffectStyle(.soft, for: .top) }
+        if #available(macOS 26.0, *) { scrollEdgeEffectHidden(true, for: .top) }
         else { self }
+    }
+}
+
+private struct TrayEdge: ViewModifier {
+    @Environment(\.displayScale) private var scale
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        Rectangle().fill(contrast == .increased ? Workbench.stone : Workbench.border)
+            .frame(height: 1 / max(scale, 1))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A stationary binding behind the sidebar. Its edge remains crisp while pages and selections change.
+struct MochiBinder: View {
+    @Environment(\.displayScale) private var scale
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        Workbench.binder
+            .overlay(alignment: .trailing) {
+                if !reduceTransparency && contrast != .increased {
+                    Canvas { context, size in
+                        var stitch = Path()
+                        stitch.move(to: CGPoint(x: 1, y: 0))
+                        stitch.addLine(to: CGPoint(x: 1, y: size.height))
+                        context.stroke(stitch, with: .color(Workbench.stone.opacity(0.30)),
+                                       style: StrokeStyle(lineWidth: 1 / max(scale, 1), dash: [2, 3]))
+                    }
+                    .frame(width: 6)
+                }
+            }
+            .accessibilityHidden(true).allowsHitTesting(false)
     }
 }
 
@@ -105,20 +178,24 @@ private struct MochiButtonFace: ViewModifier {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorSchemeContrast) private var contrast
     var pressed = false
+    var paper = false
 
     func body(content: Content) -> some View {
         let large = size == .large || size == .extraLarge
         let small = size == .small || size == .mini
         let radius: CGFloat = large ? 9 : 6
         let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let border = Color.white.opacity(contrast == .increased ? 0.9 : (scheme == .dark ? 0.42 : 0.18))
+        let lightRim = Color.white.opacity(contrast == .increased ? 0.9 : (scheme == .dark ? 0.42 : 0.18))
+        let border = paper ? (contrast == .increased ? Workbench.stone : Workbench.border) : lightRim
+        let face = paper ? (pressed ? Workbench.sand : Workbench.inset) : Color.black
+        let lettering = paper ? Workbench.ink : Color.white.opacity(pressed ? 0.75 : 1)
         return content
-            .foregroundStyle(enabled ? Color.white.opacity(pressed ? 0.75 : 1) : Color.secondary)
+            .foregroundStyle(enabled ? lettering : Workbench.stone)
             .padding(.horizontal, large ? 14 : (small ? 7 : 10))
             .frame(minHeight: large ? 34 : (small ? 22 : 26))
             .background {
-                outline.fill(enabled ? Color.black : Color.primary.opacity(0.08))
-                    .overlay { outline.strokeBorder(enabled ? border : .clear, lineWidth: 1) }
+                outline.fill(enabled ? face : Workbench.background)
+                    .overlay { outline.strokeBorder(enabled ? border : Workbench.border, lineWidth: 1) }
                     .shadow(color: enabled && !pressed ? .black.opacity(scheme == .dark ? 0.28 : 0.14) : .clear,
                             radius: 1, y: 1)
             }
@@ -128,10 +205,11 @@ private struct MochiButtonFace: ViewModifier {
 
 struct MochiButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var paper = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .modifier(MochiButtonFace(pressed: configuration.isPressed))
+            .modifier(MochiButtonFace(pressed: configuration.isPressed, paper: paper))
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.976 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
     }

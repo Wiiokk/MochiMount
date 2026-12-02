@@ -398,71 +398,79 @@ struct TransferMeter: View {
             VStack(alignment: .leading, spacing: 0) {
                 TransferInstrument(jobs: workspace.jobs, uploads: workspace.uploadRateHistory,
                                    downloads: workspace.downloadRateHistory, showsChart: size.size.width >= 650)
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                if let batch = workspace.uploadBatches.first {
-                    Divider()
-                    HStack(spacing: 10) {
-                        Image(systemName: batch.needsAttentionCount > 0 ? "exclamationmark.icloud" : "square.stack.3d.up")
-                            .foregroundStyle(batch.needsAttentionCount > 0 ? Color.orange : Color.secondary)
-                        Text(batch.summary).font(.callout).monospacedDigit().lineLimit(1)
-                        Spacer(minLength: 5)
-                        Button("上传批次…") { local.batch = batch }.mochiSecondaryControl()
+                    .padding(.horizontal, 12).padding(.top, 10)
+                VStack(alignment: .leading, spacing: 0) {
+                    if let batch = workspace.uploadBatches.first {
+                        HStack(spacing: 10) {
+                            Image(systemName: batch.needsAttentionCount > 0 ? "exclamationmark.icloud" : "square.stack.3d.up")
+                                .foregroundStyle(batch.needsAttentionCount > 0 ? Color.orange : Color.secondary)
+                            Text(batch.summary).font(.callout).monospacedDigit().lineLimit(1)
+                            Spacer(minLength: 5)
+                            Button("上传批次…") { local.batch = batch }.mochiSecondaryControl()
+                        }
+                        .mochiListToolbar()
+                        Divider().mochiTrayEdge()
+                    }
+                    HStack {
+                        Picker("筛选传输", selection: $local.filter) {
+                            ForEach(TransferFilter.allCases) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                        Spacer()
+                        Button(size.size.width >= 640 ? "清理已结束任务…" : "清理记录…") { local.clearingCompleted = true }
+                            .mochiSecondaryControl()
+                            .disabled(completedCount == 0)
+                            .help("移除已成功和已取消的记录，保留失败记录")
+                        Button(action: showFiles) {
+                            Label(size.size.width >= 640 ? "选择上传位置" : "上传位置", systemImage: "folder")
+                                .lineLimit(1).fixedSize()
+                        }
+                        .help("在应用文件浏览器中选择目录").disabled(readOnly)
                     }
                     .mochiListToolbar()
-                }
-                Divider()
-                HStack {
-                    Picker("筛选传输", selection: $local.filter) {
-                        ForEach(TransferFilter.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                    Spacer()
-                    Button("清理已结束任务…") { local.clearingCompleted = true }
-                        .mochiSecondaryControl()
-                        .disabled(completedCount == 0)
-                        .help("移除已成功和已取消的记录，保留失败记录")
-                    Button(action: showFiles) { Label("选择上传位置", systemImage: "folder") }
-                        .help("在应用文件浏览器中选择目录").disabled(readOnly)
-                }
-                .mochiListToolbar()
-                Divider()
-                if visible.isEmpty {
-                    WorkspacePlaceholder(symbol: "arrow.up.arrow.down",
-                                         title: workspace.jobs.isEmpty ? "还没有传输记录" : "没有符合筛选条件的传输",
-                                         detail: workspace.jobs.isEmpty ? "向访达中的“123云盘”拷入文件，或打开尚未下载的云端文件，可在此查看进度。" : "") { EmptyView() }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List(visible, selection: $local.selectedID) { job in
-                        row(job, spacious: size.size.width > 675)
-                            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                            .tag(job.id)
-                    }.listStyle(.inset)
-                    .contextMenu(forSelectionType: UUID.self) { ids in
-                        if let id = ids.first, let job = visible.first(where: { $0.id == id }) {
-                            actions(for: job, inMenu: true)
+                    Divider().mochiTrayEdge()
+                    if visible.isEmpty {
+                        WorkspacePlaceholder(symbol: "arrow.up.arrow.down",
+                                             title: workspace.jobs.isEmpty ? "还没有传输记录" : "没有符合筛选条件的传输",
+                                             detail: workspace.jobs.isEmpty ? "向访达中的“123云盘”拷入文件，或打开尚未下载的云端文件，可在此查看进度。" : "") { EmptyView() }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(visible, selection: $local.selectedID) { job in
+                            row(job, spacious: size.size.width > 675)
+                                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                                .tag(job.id)
+                        }.listStyle(.inset)
+                        .scrollContentBackground(.hidden)
+                        .contextMenu(forSelectionType: UUID.self) { ids in
+                            if let id = ids.first, let job = visible.first(where: { $0.id == id }) {
+                                actions(for: job, inMenu: true)
+                            }
+                        }
+                        .onDeleteCommand {
+                            if let selected, selected.canRemoveRecord { local.removal = selected }
+                        }
+                        if let selected {
+                            Divider().mochiTrayEdge()
+                            details(selected).id(selected.id).transition(.opacity)
+                                .padding(.horizontal, 18).padding(.vertical, 12)
+                                .background(Workbench.background)
                         }
                     }
-                    .onDeleteCommand {
-                        if let selected, selected.canRemoveRecord { local.removal = selected }
-                    }
-                    if let selected {
-                        Divider()
-                        details(selected).id(selected.id).transition(.opacity).padding(.horizontal, 20).padding(.vertical, 14).background(Workbench.inset)
-                    }
-                }
-                Divider()
-                HStack(spacing: 7) {
-                    Text("\(workspace.activeTransferCount) 项传输中")
-                    Text("·")
-                    Text("\(workspace.jobs.filter { $0.state == .queued }.count) 项等待")
-                    let paused = workspace.jobs.filter { $0.state == .paused }.count
-                    if paused > 0 {
+                    Divider().mochiTrayEdge()
+                    HStack(spacing: 7) {
+                        Text("\(workspace.activeTransferCount) 项传输中")
                         Text("·")
-                        Text("\(paused) 项已暂停")
-                    }
-                    Spacer()
-                    Text("\(workspace.jobs.count) 条记录")
-                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    .padding(.horizontal, 14).padding(.vertical, 7)
+                        Text("\(workspace.jobs.filter { $0.state == .queued }.count) 项等待")
+                        let paused = workspace.jobs.filter { $0.state == .paused }.count
+                        if paused > 0 {
+                            Text("·")
+                            Text("\(paused) 项已暂停")
+                        }
+                        Spacer()
+                        Text("\(workspace.jobs.count) 条记录")
+                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .padding(.horizontal, 18).padding(.vertical, 7)
+                }
+                .mochiCollectionTray()
             }
         }
         .mochiFeedback(local.selectedID)

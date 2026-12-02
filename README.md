@@ -2,7 +2,7 @@
 
 MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边栏中的 **123云盘**，可以直接浏览、上传、改名和删除文件。云端文件先显示为占位文件，打开时下载，也可以提前固定在本机。
 
-**v0.5 · Apple Silicon · macOS 14 或更高版本。** 主程序与内置组件均为原生 arm64。界面使用 SwiftUI 和 AppKit，在 macOS 26 和后续版本采用原生 Liquid Glass 窗口和工具栏。
+**v0.5.1 · Apple Silicon · macOS 14 或更高版本。** 主程序与内置组件均为原生 arm64。界面使用 SwiftUI 和 AppKit，在 macOS 26 和后续版本采用原生 Liquid Glass 窗口和工具栏。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
@@ -13,7 +13,7 @@ MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边
 
 ## 安装并连接 123 云盘
 
-1. 解压 `MochiMount-v0.5-arm64.zip`，将 `MochiMount.app` 放进「应用程序」或当前用户的「应用程序」目录，再打开应用。升级前请等传输结束并退出旧版。此安装包采用本地签名，尚未通过 Apple 公证。
+1. 解压 `MochiMount-v0.5.1-arm64.zip`，将 `MochiMount.app` 放进「应用程序」或当前用户的「应用程序」目录，再打开应用。升级前请等传输结束并退出旧版。此安装包采用本地签名，尚未通过 Apple 公证。
 2. 打开「连接管理」，点击「获取应用密码」。在 123 云盘选择允许访问的目录与读写权限，将 WebDAV 授权页显示的账号和应用密码填回 MochiMount。默认地址为 `https://webdav.123pan.cn/webdav`，也可以填写服务商为该账号提供的地址。[123 云盘第三方挂载管理](https://www.123pan.com/thirdPartyMount/?source_page=tool)
 3. 点击「测试并保存」，回到「我的云盘」点击「启用访达位置」。首次打开访达侧边栏的「123云盘」时，按系统横幅中的「启用」。随后可在这里打开云端文件，或把本机文件拖进去上传。
 4. 需要开机使用时，到「偏好设置」选择「登录 Mac 时启动 MochiMount」及「打开 MochiMount 时启用访达位置」。关闭主窗口后，菜单栏仍会显示上传与下载状态。
@@ -21,6 +21,17 @@ MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边
 应用密码存入登录钥匙串。密码轮换后，可在「连接管理」为同一账号重新保存。若 macOS 已锁定钥匙串，或应用签名变化导致旧条目无法读取，界面会提示重新输入 123 应用密码。安装到当前用户的「应用程序」目录即可使用，无需管理员权限、第三方驱动或 Rosetta。系统按需启动访达扩展；包内的注册组件完成请求后退出。
 
 使用早期 KCloud+ WebDAV 卷的用户，请先等待旧传输结束，在访达推出旧卷并退出旧应用，再启用 MochiMount。改名沿用原有技术标识，主应用 Bundle ID 为 `app.kcloudplus.desktop`。在「偏好设置」启用「只读模式」可限制访达和应用内的写入；关闭后，实际可写范围由 123 的授权目录决定。
+
+### 偏好设置
+
+「启动与通知」「访问与恢复」「下载与磁盘」分别管理登录项、断线检查和本机空间。各项的说明与对应的开关或选单放在同一行。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
+  <img src="docs/images/settings.png" alt="MochiMount 偏好设置，显示启动、恢复、缓存和磁盘选项" width="850">
+</picture>
+
+*偏好设置 · 演示连接*
 
 ## 在访达省下本机空间
 
@@ -94,4 +105,4 @@ python3 Tests/NativeProvider/test_writes.py
 ./Scripts/build-app.sh
 ```
 
-构建产物为 `dist/v0.5/MochiMount.app` 和 `dist/MochiMount-v0.5-arm64.zip`。打包时会校验主程序的链接 SDK。首版的真实访达上传、离线读取、扩展重启和模拟回归结果见 [v0.1 验收记录](docs/v0.1-验收记录.md)。
+构建产物为 `dist/v0.5.1/MochiMount.app` 和 `dist/MochiMount-v0.5.1-arm64.zip`。打包时会校验主程序的链接 SDK。首版的真实访达上传、离线读取、扩展重启和模拟回归结果见 [v0.1 验收记录](docs/v0.1-验收记录.md)。

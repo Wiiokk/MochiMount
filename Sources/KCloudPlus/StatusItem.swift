@@ -82,7 +82,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private var updateScheduled = false
     private let menu = NSMenu(title: "MochiMount")
     private lazy var dropTray = DropTrayController(cloud: cloud, workspace: workspace)
-    private let volumeSummary = NSMenuItem()
+    private let volumeSummary = NSMenuItem.sectionHeader(title: "123云盘")
     private let files = NSMenuItem()
     private let finder = NSMenuItem()
     private let mount = NSMenuItem()
@@ -161,11 +161,12 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(volumeSummary)
         volumeSummary.isEnabled = false
-        menu.addItem(.separator())
         add(finder, "在访达中打开「123云盘」", #selector(openFinder))
+        finder.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         menu.addItem(dropTray.menuItem)
         add(NSMenuItem(), "我的云盘", #selector(openOverview))
         add(transfers, "传输队列", #selector(openTransfers))
+        transfers.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil)
         for row in activeRows + [extraCount] {
             menu.addItem(row)
             row.isEnabled = false
@@ -173,6 +174,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         }
         add(issues, "同步问题", #selector(openIssues))
         add(uploadBatch, "上传批次", #selector(openUploadBatch))
+        uploadBatch.image = NSImage(systemSymbolName: "tray.full", accessibilityDescription: nil)
         menu.addItem(.separator())
         menu.addItem(health)
         health.isEnabled = false
@@ -200,7 +202,11 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         let problems = workspace.syncIssues.count
         let batch = workspace.uploadBatches.first
         uploadBatch.isHidden = batch == nil
-        if let batch { uploadBatch.title = "最近上传 · " + batch.summary }
+        if let batch {
+            uploadBatch.title = "最近上传 · \(batch.items.count) 项"
+            if batch.needsAttentionCount > 0 { uploadBatch.title += "（\(batch.needsAttentionCount) 项待处理）" }
+            uploadBatch.toolTip = batch.summary
+        }
         let state: String
         if cloud.nativeFinderEnabled { state = "123云盘 · 已启用" }
         else if cloud.nativeFinderRegistered { state = "123云盘 · 等待访达启用" }

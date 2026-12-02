@@ -3,12 +3,13 @@ import SwiftUI
 struct CacheStorageBar: View {
     let usage: CacheDiskUsage
     var height: CGFloat = 16
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Canvas { context, size in
             let bounds = CGRect(origin: .zero, size: size)
             let outline = Path(roundedRect: bounds, cornerRadius: height / 2)
-            context.fill(outline, with: .color(.primary.opacity(0.09)))
+            context.fill(outline, with: .color(Workbench.border.opacity(0.45)))
             guard usage.totalBytes > 0 else { return }
             context.clip(to: outline)
             let portions: [(Int64, Color)] = [
@@ -27,7 +28,11 @@ struct CacheStorageBar: View {
                 offset += width
             }
         }
-        .frame(height: height).accessibilityHidden(true)
+        .frame(height: height)
+        .overlay {
+            Capsule().strokeBorder(contrast == .increased ? Color.primary : Workbench.ink.opacity(0.24), lineWidth: 1)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -62,18 +67,17 @@ struct CacheStorageBar: View {
                     Button("连接管理", action: openConnection)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .mochiCollectionTray()
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 16) {
                         overview
-                        Divider()
                         recent
                     }
                     .frame(maxWidth: 930, alignment: .leading)
-                    .padding(.horizontal, 30).padding(.top, 26).padding(.bottom, 33)
+                    .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 24)
                     .frame(maxWidth: .infinity)
                 }
-                .mochiScrollEdge()
             }
         }
         .task(id: account) { refresh() }
@@ -126,12 +130,13 @@ struct CacheStorageBar: View {
                     datum("受保护", usage.protectedBytes, Workbench.storageProtected)
                 }
             }
+            Divider().mochiTrayEdge()
             VStack(spacing: 0) {
                 sourceRow("访达下载", symbol: "externaldrive", usage: workspace.finderDiskUsage,
                           missing: finderEnabled ? "暂不可读" : "访达位置未启用")
                 Divider()
                 sourceRow("应用离线副本", symbol: "arrow.down.to.line", usage: workspace.appDiskUsage, missing: "暂不可读")
-            }.padding(.horizontal, 14).mochiPaper()
+            }
             if !workspace.cacheUsageMessage.isEmpty {
                 Label(workspace.cacheUsageMessage, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -139,6 +144,8 @@ struct CacheStorageBar: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .padding(18)
+        .mochiPaper()
     }
 
     private func datum(_ label: String, _ bytes: Int64, _ color: Color) -> some View {
@@ -183,6 +190,7 @@ struct CacheStorageBar: View {
                     releaseControls
                 }
             }
+            Divider().mochiTrayEdge()
             if !workspace.uploadCopySummary.isEmpty {
                 Label(workspace.uploadCopySummary, systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -197,13 +205,16 @@ struct CacheStorageBar: View {
                         uploadRow(entry)
                         if entry.id != shown.last?.id { Divider().padding(.leading, 44) }
                     }
-                }.padding(.horizontal, 11).mochiPaper()
+                }
                 if workspace.recentUploads.count > 9 {
                     Button(local.showAll ? "收起" : "显示全部 \(workspace.recentUploads.count) 项") { local.showAll.toggle() }
                         .mochiSecondaryControl().controlSize(.small)
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .mochiPaper()
     }
 
     private var recentHeading: some View {

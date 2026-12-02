@@ -35,16 +35,17 @@ import SwiftUI
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            Divider()
+            Divider().mochiTrayEdge()
             if local.showingCleared { clearedList }
             else { activeList }
             if !workspace.issueActionMessage.isEmpty && !local.showingCleared {
-                Divider()
+                Divider().mochiTrayEdge()
                 Label(workspace.issueActionMessage, systemImage: "info.circle")
                     .font(.callout).textSelection(.enabled)
                     .padding(.horizontal, 16).padding(.vertical, 8)
             }
         }
+        .mochiCollectionTray()
         .mochiFeedback(local.showingCleared)
         .sheet(item: $local.comparison) { ConflictComparisonSheet(issue: $0, workspace: workspace) }
         .task(id: isConfigured) { if isConfigured { workspace.refreshFinderActivity() } }
@@ -76,13 +77,8 @@ import SwiftUI
                 Text("\(workspace.syncIssues.count) 项待处理").font(.callout.weight(.semibold)).monospacedDigit()
             }
             Spacer(minLength: 3)
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("筛选问题", text: $local.query).textFieldStyle(.plain)
-                    .accessibilityLabel("按名称、来源或原因筛选同步问题")
-            }
-            .padding(.horizontal, 9).frame(minWidth: 95, maxWidth: 160, minHeight: 26)
-            .background(.quaternary.opacity(0.6), in: Capsule())
+            CollectionSearchField(title: "筛选问题", accessibilityTitle: "按名称、来源或原因筛选同步问题", text: $local.query)
+                .frame(minWidth: 95, maxWidth: 160)
 
             if !local.showingCleared {
                 MochiGlassControls {
@@ -117,6 +113,7 @@ import SwiftUI
                 issueRow(title: issue.name, subtitle: issue.sourceTitle + " · " + issue.operationTitle, date: issue.date, icon: icon(issue))
                     .tag(issue.id)
             }.listStyle(.inset)
+                .scrollContentBackground(.hidden)
                 .contextMenu(forSelectionType: String.self) { ids in
                     if ids.count == 1, let id = ids.first, let issue = filtered.first(where: { $0.id == id }) {
                         commands(issue)
@@ -128,10 +125,10 @@ import SwiftUI
                 }
                 .onDeleteCommand { clear(local.selection) }
             if let selected {
-                Divider()
+                Divider().mochiTrayEdge()
                 inspector(selected).id(selected.id).transition(.opacity)
             } else if local.selection.count > 1 {
-                Divider()
+                Divider().mochiTrayEdge()
                 Text("已选中 \(local.selection.count) 项").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 11)
             }
@@ -150,18 +147,19 @@ import SwiftUI
                          date: issue.clearedAt ?? issue.date, icon: "clock")
                     .tag(issue.id)
             }.listStyle(.inset)
+                .scrollContentBackground(.hidden)
                 .onChange(of: history.map(\.id), initial: true) { _, ids in
                     if let current = local.historySelection, ids.contains(current) { return }
                     local.historySelection = ids.first
                 }
             if let item = history.first(where: { $0.id == local.historySelection }) {
-                Divider()
+                Divider().mochiTrayEdge()
                 VStack(alignment: .leading, spacing: 7) {
                     Label(item.name, systemImage: "clock").font(.headline).textSelection(.enabled)
                     reasonText(item.reason)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18).padding(.vertical, 13).background(Workbench.inset)
+                .padding(.horizontal, 18).padding(.vertical, 13).background(Workbench.background)
             }
         }
     }
@@ -216,7 +214,7 @@ import SwiftUI
             }.controlSize(.small).padding(.top, 3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 18).padding(.vertical, 13).background(Workbench.inset)
+        .padding(.horizontal, 18).padding(.vertical, 13).background(Workbench.background)
     }
 
     @ViewBuilder private func commands(_ issue: SyncIssue) -> some View {

@@ -74,7 +74,7 @@ struct RemoteFilesPane: View {
                     Button("设置连接", action: configure).buttonStyle(MochiButtonStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Workbench.background)
+                .mochiCollectionTray()
             }
         }
         .task(id: model.savedConnectionID) {
@@ -149,7 +149,7 @@ struct RemoteFilesPane: View {
                     }.mochiSecondaryControl().help("显示或隐藏检查器").accessibilityLabel("显示或隐藏检查器")
                 }
                 .mochiListToolbar()
-                Divider()
+                Divider().mochiTrayEdge()
                 HSplitView {
                     VStack(alignment: .leading, spacing: 0) {
                         ZStack {
@@ -158,7 +158,8 @@ struct RemoteFilesPane: View {
                         }.frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay {
                             if browser.dropTarget && canWrite {
-                                Rectangle().strokeBorder(Workbench.accent, style: StrokeStyle(lineWidth: 2, dash: [5, 3])).allowsHitTesting(false)
+                                RoundedRectangle(cornerRadius: 6).strokeBorder(Workbench.accent, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                                    .padding(3).allowsHitTesting(false).accessibilityHidden(true)
                             }
                         }
                         .dropDestination(for: URL.self) { urls, _ in
@@ -171,23 +172,24 @@ struct RemoteFilesPane: View {
                     .frame(minWidth: 300)
                     if inspectorVisible {
                         inspector.frame(minWidth: 165, idealWidth: 200, maxWidth: 250)
-                            .background(.bar)
+                            .background(Workbench.background)
                     }
                 }
                 if !workspace.listingMessage.isEmpty {
-                    Divider()
+                    Divider().mochiTrayEdge()
                     Label(workspace.listingMessage, systemImage: "info.circle").font(.callout).textSelection(.enabled)
                         .padding(.horizontal, 12).padding(.vertical, 7)
                 }
                 CacheOperationBar(cache: cache, workspace: workspace)
-                Divider()
+                Divider().mochiTrayEdge()
                 HStack(spacing: 8) {
                     Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "\(browser.rows.count) / \(workspace.entries.count) 个项目")
                     if model.savedReadOnly { Label("只读", systemImage: "lock") }
                     Spacer()
                     Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.controlSize(.small)
-                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 13).padding(.vertical, 7)
+                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 7)
             }
+            .mochiCollectionTray()
         }
     }
 
@@ -263,18 +265,8 @@ struct RemoteFilesPane: View {
     }
 
     private var filterField: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("筛选文件", text: $browser.filter).textFieldStyle(.plain)
-                .accessibilityLabel("按名称筛选当前目录")
-            if !browser.filter.isEmpty {
-                Button { browser.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(MochiButtonStyle()).controlSize(.mini).accessibilityLabel("清除筛选")
-            }
-        }
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .frame(minWidth: 74, idealWidth: 100, maxWidth: 118)
-        .background(.quaternary.opacity(0.55), in: Capsule())
+        CollectionSearchField(title: "筛选文件", accessibilityTitle: "按名称筛选当前目录", text: $browser.filter)
+            .frame(minWidth: 84, idealWidth: 108, maxWidth: 130)
     }
 
     private var breadcrumbs: some View {
@@ -346,6 +338,7 @@ struct RemoteFilesPane: View {
         }
         .environment(\.defaultMinListRowHeight, 29)
         .alternatingRowBackgrounds(.disabled)
+        .scrollContentBackground(.hidden)
         .frame(minHeight: 140)
         .accessibilityLabel("云端文件列表")
     }
@@ -386,7 +379,7 @@ struct RemoteFilesPane: View {
         VStack(alignment: .leading, spacing: 16) {
             Label("新建云端文件夹", systemImage: "folder.badge.plus").font(.title3.weight(.semibold))
             TextField("文件夹名称", text: $browser.folderName).textFieldStyle(.roundedBorder)
-                .accessibilityLabel("文件夹名称")
+                .controlSize(.large).accessibilityLabel("文件夹名称")
             HStack {
                 Spacer()
                 Button("取消") { browser.isCreatingFolder = false }.keyboardShortcut(.cancelAction)
@@ -397,7 +390,7 @@ struct RemoteFilesPane: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canWrite || browser.folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(22).frame(width: 354)
+        }.padding(20).frame(width: 354).background(Workbench.background)
     }
 
     private func informationSheet(_ entry: CloudRemoteEntry) -> some View {
@@ -406,15 +399,15 @@ struct RemoteFilesPane: View {
                 Image(systemName: entry.isDirectory ? "folder.fill" : "doc.fill").font(.title2).foregroundStyle(Workbench.accent)
                 Text(entry.name).font(.headline).textSelection(.enabled).lineLimit(3)
             }
-            Divider()
             Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 8) {
                 infoRow("种类", value: entry.isDirectory ? "文件夹" : "文件")
                 infoRow("大小", value: entry.isDirectory ? "—" : entry.size.map { "\(WorkspaceFormat.bytes($0))（\($0.formatted()) 字节）" } ?? "—")
                 infoRow("创建时间", value: entry.created?.formatted(date: .complete, time: .standard) ?? "—")
                 infoRow("修改时间", value: entry.modified?.formatted(date: .complete, time: .standard) ?? "—")
             }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(13).mochiPaper()
             HStack { Spacer(); Button("完成") { browser.info = nil }.keyboardShortcut(.defaultAction) }
-        }.padding(22).frame(minWidth: 330, maxWidth: 440)
+        }.padding(20).frame(minWidth: 350, maxWidth: 440).background(Workbench.background)
     }
 
     private func infoRow(_ label: String, value: String) -> some View {
@@ -436,20 +429,23 @@ private struct AccountCapacitySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("查询 123 账号容量", systemImage: "externaldrive").font(.title3.weight(.semibold))
-            Text("此查询需要 123 开放平台单独签发的 access token。WebDAV 应用密码用于云盘连接。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            SecureField("开放平台 access token", text: $draft.token)
-                .textFieldStyle(.roundedBorder)
-            Label("令牌仅用于本次请求，查询结果保留到本次会话结束。", systemImage: "lock")
-                .font(.caption).foregroundStyle(.secondary)
-            if !workspace.openCapacitySummary.isEmpty {
-                Text(workspace.openCapacitySummary).font(.callout).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 11) {
+                Text("此查询需要 123 开放平台单独签发的 access token。WebDAV 应用密码用于云盘连接。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SecureField("开放平台 access token", text: $draft.token)
+                    .textFieldStyle(.roundedBorder).controlSize(.large)
+                Label("令牌仅用于本次请求，查询结果保留到本次会话结束。", systemImage: "lock")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !workspace.openCapacitySummary.isEmpty {
+                    Text(workspace.openCapacitySummary).font(.callout).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(14).mochiPaper()
             HStack {
                 if workspace.openCapacityBusy { ProgressView().controlSize(.small).accessibilityLabel("正在查询") }
                 Spacer()
-                Button("关闭") { draft.token = ""; close() }.keyboardShortcut(.cancelAction)
+                Button("关闭") { draft.token = ""; close() }.mochiSecondaryControl().keyboardShortcut(.cancelAction)
                 Button("查询容量") {
                     let token = draft.token
                     draft.token = ""
@@ -458,7 +454,7 @@ private struct AccountCapacitySheet: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(workspace.openCapacityBusy || draft.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(22).frame(width: 424)
+        }.padding(20).frame(width: 424).background(Workbench.background)
     }
 }
 
@@ -474,8 +470,10 @@ struct WorkspacePlaceholder<Action: View>: View {
     var body: some View {
         VStack(spacing: 9) {
             ZStack {
+                Circle().fill(Workbench.background)
+                    .overlay { Circle().strokeBorder(Workbench.border, lineWidth: 1) }
                 if isSuccess {
-                    Circle().fill(Workbench.verified.opacity(0.08))
+                    Circle().inset(by: 4).fill(Workbench.verified.opacity(0.10))
                         .scaleEffect(showsSuccess || reduceMotion ? 1 : 0.75)
                         .opacity(showsSuccess || reduceMotion ? 1 : 0)
                 }
@@ -488,7 +486,7 @@ struct WorkspacePlaceholder<Action: View>: View {
                     }
                 }
             }
-            .frame(width: isSuccess ? 58 : 45, height: isSuccess ? 58 : 42)
+            .frame(width: isSuccess ? 62 : 54, height: isSuccess ? 62 : 54)
             .padding(.bottom, 3)
             .accessibilityHidden(true)
 
@@ -510,7 +508,7 @@ struct WorkspacePlaceholder<Action: View>: View {
 
     private var glyph: some View {
         Image(systemName: symbol)
-            .font(.system(size: isSuccess ? 32 : 30, weight: isSuccess ? .regular : .light))
+            .font(.system(size: isSuccess ? 31 : 24, weight: isSuccess ? .regular : .medium))
             .foregroundStyle(isSuccess ? Workbench.verified : Workbench.accent)
     }
 }

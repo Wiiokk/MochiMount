@@ -10,6 +10,7 @@ enum BuildInfoPanel {
             let view = NSHostingController(rootView: BuildInfoPane(model: model))
             let window = NSWindow(contentViewController: view)
             window.title = "关于 MochiMount"
+            window.backgroundColor = NSColor(Workbench.background)
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
             window.center()
@@ -40,10 +41,10 @@ private struct BuildInfoPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 62, height: 62)
-                    .accessibilityHidden(true)
+                CloudBrandMark(side: 60)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("MochiMount").font(.title.bold())
+                    Text("MochiMount").font(.title.weight(.semibold)).foregroundStyle(Workbench.ink)
+                        .accessibilityAddTraits(.isHeader)
                     Text(host?.label ?? "开发构建").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
@@ -51,7 +52,8 @@ private struct BuildInfoPane: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Label("当前启动位置", systemImage: "macwindow").font(.headline)
                     Text(Bundle.main.bundleURL.path).font(.callout).textSelection(.enabled)
-                        .foregroundStyle(.secondary).lineLimit(3)
+                        .foregroundStyle(.secondary).lineLimit(3).truncationMode(.middle)
+                        .help(Bundle.main.bundleURL.path)
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
@@ -62,6 +64,7 @@ private struct BuildInfoPane: View {
                         let matches = host.sameRelease(as: stamp)
                         let sameCopy = stamp.bundleURL.resolvingSymlinksInPath().path == expectedExtension.resolvingSymlinksInPath().path
                         Label(stamp.label, systemImage: matches && sameCopy ? "checkmark.circle" : "exclamationmark.triangle")
+                            .foregroundStyle(matches && sameCopy ? Workbench.verified : Workbench.ink)
                         if !matches || !sameCopy {
                             Text(matches ? "访达正在使用另一份 MochiMount。" : "访达扩展与主程序的版本不一致。")
                                 .fontWeight(.medium)
@@ -78,15 +81,16 @@ private struct BuildInfoPane: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .mochiPaper()
-            HStack {
+            HStack(spacing: 10) {
                 Button("在访达显示主程序") { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+                    .mochiSecondaryControl()
                 Spacer()
                 Button("重新检查") { state.revision += 1 }.buttonStyle(MochiButtonStyle()).disabled(state.checking)
             }
         }
-        .padding(24)
-        .background(Workbench.background)
+        .padding(20)
         .frame(width: 455, alignment: .leading)
+        .background(Workbench.background)
         .fixedSize(horizontal: false, vertical: true)
         .task(id: Probe(revision: state.revision, account: model.savedConnectionID, enabled: model.nativeFinderEnabled)) {
             state.checking = true

@@ -41,6 +41,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         let controller = NSHostingController(rootView: UploadPreflightReview(session: self))
         let window = NSWindow(contentViewController: controller)
         window.title = "投递前检查"
+        window.backgroundColor = NSColor(Workbench.background)
         window.setContentSize(.init(width: 620, height: 486))
         window.minSize = .init(width: 460, height: 335)
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
@@ -162,16 +163,14 @@ private struct UploadPreflightReview: View {
                     .accessibilityHidden(true)
                 phaseContent
             }
-            .background(Workbench.inset)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(stroke, lineWidth: contrast == .increased ? 1.5 : 0.7).allowsHitTesting(false) }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .mochiPaper()
             .background(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 11).fill(Workbench.inset)
                     .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(stroke, lineWidth: 0.7) }
                     .padding(.horizontal, 3).offset(y: 3).accessibilityHidden(true)
             }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.07), radius: 3, y: 2)
-            .padding(.horizontal, 15).padding(.top, 14)
+            .padding(.horizontal, 16).padding(.top, 16)
             controls
         }
         .background(Workbench.background)
@@ -263,7 +262,7 @@ private struct UploadPreflightReview: View {
             switch session.phase {
             case .scanning, .review:
                 Button("取消") { session.close() }.keyboardShortcut(.cancelAction)
-                    .buttonStyle(.plain).padding(.horizontal, 7)
+                    .mochiSecondaryControl()
                 if let plan = session.plan, session.phase == .review {
                     let selected = plan.items.filter { $0.canSelect && $0.selected }
                     Button { session.deliver() } label: { Label("投递 \(selected.count) 项", systemImage: "tray.and.arrow.down") }
@@ -275,7 +274,7 @@ private struct UploadPreflightReview: View {
             case .done:
                 Button("完成") { session.close() }.keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
             }
-        }.padding(.horizontal, 18).padding(.vertical, 13)
+        }.padding(.horizontal, 16).padding(.vertical, 14)
     }
 
     private func item(_ row: DropReviewItem, plan: UploadPreflight) -> some View {
@@ -297,7 +296,7 @@ private struct UploadPreflightReview: View {
                     Spacer(minLength: 3)
                     if row.canSelect || row.bytes > 0 {
                         Text(row.isDirectory ? "\(row.fileCount) 个文件" : WorkspaceFormat.bytes(row.bytes))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                     }
                 }
                 if row.selected && row.canSelect {

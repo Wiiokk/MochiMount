@@ -26,19 +26,24 @@ private struct ComparisonRequest: Identifiable {
     @StateObject private var review = ComparisonState()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                FileGlyph(name: issue.name, directory: false, side: 38)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("比较冲突版本").font(.title2.bold())
-                    Text(issue.name).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Text("比较冲突版本").font(.title2.weight(.semibold)).foregroundStyle(Workbench.ink)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(issue.name).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(issue.name)
                 }
                 Spacer()
                 Button { review.refreshID = UUID() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless).help("重新读取两份文件的云端信息")
+                    .mochiSecondaryControl().help("重新读取两份文件的云端信息")
                     .accessibilityLabel("刷新版本信息").disabled(review.loading || review.request != nil)
             }
-            HStack(alignment: .top, spacing: 12) {
-                ForEach(ConflictSide.allCases) { side in card(side) }
+            ScrollView {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(ConflictSide.allCases) { side in card(side) }
+                }.padding(2)
             }
             if review.loading || review.request != nil {
                 HStack {
@@ -49,21 +54,26 @@ private struct ComparisonRequest: Identifiable {
             } else if !review.message.isEmpty {
                 Label(review.message, systemImage: "info.circle").font(.callout).textSelection(.enabled)
             }
-            Divider()
-            HStack {
-                Text("比较的是当前云端文件。另存会创建新文件。").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保留两份并清除记录") {
-                    workspace.clearIssues([issue.eventKey])
-                    if workspace.syncIssues.contains(where: { $0.eventKey == issue.eventKey }) {
-                        review.message = workspace.issueActionMessage
-                    } else { dismiss() }
-                }.keyboardShortcut(.defaultAction)
-                    .disabled(review.loading || review.request != nil || !ConflictSide.allCases.allSatisfy { review.files[$0]?.entry != nil })
+            VStack(alignment: .leading, spacing: 10) {
+                Divider()
+                Text("比较的是当前云端文件。另存会创建新文件。")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Spacer()
+                    Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).mochiSecondaryControl()
+                    Button("保留两份并清除记录") {
+                        workspace.clearIssues([issue.eventKey])
+                        if workspace.syncIssues.contains(where: { $0.eventKey == issue.eventKey }) {
+                            review.message = workspace.issueActionMessage
+                        } else { dismiss() }
+                    }.keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
+                        .disabled(review.loading || review.request != nil || !ConflictSide.allCases.allSatisfy { review.files[$0]?.entry != nil })
+                }
             }
         }
-        .padding(22).frame(width: 620).background(Workbench.background)
+        .padding(20)
+        .frame(minWidth: 410, idealWidth: 610, maxWidth: 700, minHeight: 330, idealHeight: 350, maxHeight: 620)
+        .background(Workbench.background)
         .task(id: review.refreshID) { await load() }
         .task(id: review.request?.id) { if let request = review.request { await perform(request) } }
         .quickLookPreview($review.preview)
@@ -76,7 +86,9 @@ private struct ComparisonRequest: Identifiable {
 
     private func card(_ side: ConflictSide) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            Label(side.title, systemImage: side.symbol).font(.headline)
+            Label(side.title, systemImage: side.symbol)
+                .font(.headline).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
+            Divider()
             if let file = review.files[side]?.entry {
                 HStack(alignment: .center, spacing: 7) {
                     FileGlyph(name: file.name, directory: false, side: 25)
@@ -84,27 +96,35 @@ private struct ComparisonRequest: Identifiable {
                 }
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
                     GridRow { Text("大小"); Text(WorkspaceFormat.bytes(file.size)).monospacedDigit() }
-                    GridRow { Text("修改"); Text(file.modifiedAt?.formatted(date: .abbreviated, time: .standard) ?? "—") }
+                    GridRow {
+                        Text("修改")
+                        Text(file.modifiedAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+                            .help(file.modifiedAt?.formatted(date: .complete, time: .standard) ?? "—")
+                    }
                 }.font(.caption).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
                 if ConflictSnapshot.sameRevision(file, file) {
-                    HStack {
-                        Button("预览", systemImage: "eye") {
-                            review.request = ComparisonRequest(side: side, file: file, saveTo: nil)
-                        }.help("从 123 云盘读取并用快速查看预览")
-                        Button("另存此版本…") { chooseDestination(for: file, side: side) }
-                    }.controlSize(.small).disabled(review.request != nil || review.loading)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { fileActions(file, side: side) }
+                        VStack(alignment: .leading, spacing: 6) { fileActions(file, side: side) }
+                    }.controlSize(.small).mochiSecondaryControl().disabled(review.request != nil || review.loading)
                 } else {
                     Text("123 未提供可核对的版本信息，请在访达中查看。").font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 Text(review.files[side]?.message ?? "正在读取…").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer(minLength: 0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(minHeight: 150, alignment: .topLeading)
+        .frame(minHeight: 132, alignment: .topLeading)
         .padding(14).mochiPaper()
+    }
+
+    @ViewBuilder private func fileActions(_ file: DAVEntry, side: ConflictSide) -> some View {
+        Button("预览", systemImage: "eye") {
+            review.request = ComparisonRequest(side: side, file: file, saveTo: nil)
+        }.help("从 123 云盘读取并用快速查看预览")
+        Button("另存…") { chooseDestination(for: file, side: side) }
+            .help("另存此版本").accessibilityLabel("另存" + side.title)
     }
 
     private func load() async {

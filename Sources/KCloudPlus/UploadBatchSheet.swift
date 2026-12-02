@@ -16,68 +16,91 @@ struct UploadBatchSheet: View {
     private var current: UploadBatch? { workspace.uploadBatches.first { $0.id == selection } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("上传批次").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            Picker("批次", selection: $selection) {
-                ForEach(workspace.uploadBatches) { batch in
-                    Text(batch.targetName + " · " + batch.began.formatted(date: .abbreviated, time: .shortened))
-                        .tag(batch.id)
-                }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Text("上传批次").font(.title2.weight(.semibold)).foregroundStyle(Workbench.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 12)
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(MochiButtonStyle())
             }
             if let batch = current {
-                Text(batch.summary).font(.callout.weight(.medium)).monospacedDigit()
-                if batch.origin == .finder {
-                    Text("访达项目按目标目录和相近时间汇总，计数随系统上报更新。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                HStack {
-                    Picker("筛选批次项目", selection: $attentionOnly) {
-                        Text("全部项目").tag(false)
-                        Text("待处理").tag(true)
-                    }.labelsHidden().pickerStyle(.segmented)
-                    Spacer()
-                    Button("重试可处理项") { workspace.retryUploadBatch(batch.id) }
-                        .disabled(workspace.retryableUploadBatchIssues(batch).isEmpty)
-                }
-                let visible = attentionOnly ? batch.items.filter { $0.result.needsAttention } : batch.items
-                if visible.isEmpty {
-                    Text("这一批没有待处理的项目。")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .foregroundStyle(.secondary)
-                } else {
-                    List(visible) { item in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                                if !item.detail.isEmpty {
-                                    Text(item.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .top, spacing: 12) {
+                        FileGlyph(name: batch.targetName, directory: true, side: 38)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Picker("批次", selection: $selection) {
+                                ForEach(workspace.uploadBatches) { batch in
+                                    Text(batch.targetName + " · " + batch.began.formatted(date: .abbreviated, time: .shortened))
+                                        .lineLimit(1).truncationMode(.middle).tag(batch.id)
                                 }
                             }
-                            Spacer()
-                            Text(item.result.title).font(.caption)
-                                .foregroundStyle(item.result == .verified ? Workbench.verified : Color.secondary)
-                            if workspace.jobs.contains(where: { $0.id == item.id }) {
-                                Button {
-                                    dismiss()
-                                    workspace.requestedTransferID = item.id
-                                } label: { Image(systemName: "chevron.right") }
-                                .mochiSecondaryControl().help("查看传输详情").accessibilityLabel("查看 \(item.name) 的详情")
+                            .labelsHidden().pickerStyle(.menu).controlSize(.regular)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(batch.summary).font(.callout.monospacedDigit()).foregroundStyle(Workbench.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if batch.origin == .finder {
+                                Text("访达项目按目标目录和相近时间汇总，计数随系统上报更新。")
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
-                        }.padding(.vertical, 3)
-                    }.listStyle(.inset)
+                        }
+                    }
+                    .padding(14)
+                    Divider()
+                    HStack(spacing: 12) {
+                        Picker("筛选批次项目", selection: $attentionOnly) {
+                            Text("全部项目").tag(false)
+                            Text("待处理").tag(true)
+                        }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                        Spacer(minLength: 8)
+                        Button("重试可处理项") { workspace.retryUploadBatch(batch.id) }
+                            .mochiSecondaryControl().disabled(workspace.retryableUploadBatchIssues(batch).isEmpty)
+                    }
+                    .controlSize(.small).padding(.horizontal, 14).padding(.vertical, 10)
+                    Divider()
+                    let visible = attentionOnly ? batch.items.filter { $0.result.needsAttention } : batch.items
+                    if visible.isEmpty {
+                        Text("这一批没有待处理的项目。")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).foregroundStyle(.secondary)
+                    } else {
+                        List(visible) { item in
+                            HStack(spacing: 10) {
+                                FileGlyph(name: item.name, directory: item.folderID != nil, side: 26)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.name).font(.callout.weight(.medium)).lineLimit(1)
+                                        .truncationMode(.middle).help(item.name)
+                                    if !item.detail.isEmpty {
+                                        Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                                            .lineLimit(2).help(item.detail)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Text(item.result.title).font(.caption).fixedSize()
+                                    .foregroundStyle(item.result == .verified ? Workbench.verified : Color.secondary)
+                                if workspace.jobs.contains(where: { $0.id == item.id }) {
+                                    Button {
+                                        dismiss()
+                                        workspace.requestedTransferID = item.id
+                                    } label: { Image(systemName: "chevron.right") }
+                                    .controlSize(.small).mochiSecondaryControl()
+                                    .help("查看传输详情").accessibilityLabel("查看 \(item.name) 的详情")
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .listRowBackground(Color.clear)
+                        }
+                        .listStyle(.plain).scrollContentBackground(.hidden)
+                    }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .mochiPaper()
             } else {
                 Text("暂无上传批次").frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary).mochiPaper()
             }
         }
         .padding(20)
-        .frame(width: 610, height: 448)
-        .buttonStyle(MochiButtonStyle())
+        .frame(minWidth: 420, idealWidth: 560, maxWidth: 600, minHeight: 330, idealHeight: 450, maxHeight: 600)
+        .background(Workbench.background)
         .onChange(of: selection) { _, _ in attentionOnly = (current?.needsAttentionCount ?? 0) > 0 }
     }
 }

@@ -197,7 +197,7 @@ struct OfflineFilesPane: View {
                 Button { Task { await cache.reload(model) } } label: { Image(systemName: "arrow.clockwise") }
                     .mochiSecondaryControl().help("重新读取本地索引").accessibilityLabel("刷新离线副本")
             }.mochiListToolbar()
-            Divider()
+            Divider().mochiTrayEdge()
             if items.isEmpty {
                 WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "尚无本地副本") : "连接账号以查看副本",
                                      detail: model.isConfigured ? "在云端文件中选择“保留到应用离线库”，断网后可从这里打开。" : "离线副本按连接账号分开存储。") {
@@ -218,6 +218,7 @@ struct OfflineFilesPane: View {
                     }.padding(.vertical, 3).tag(file.entry.url)
                 }
                 .listStyle(.inset)
+                .scrollContentBackground(.hidden)
                 .contextMenu(forSelectionType: URL.self) { ids in
                     if let file = items.first(where: { ids.contains($0.entry.url) }) {
                         Button("打开应用副本") { cache.perform(.offlineOpen, entry: file.entry, model: model) }
@@ -234,23 +235,25 @@ struct OfflineFilesPane: View {
                     }
                 }
                 if let file = selected {
-                    Divider()
+                    Divider().mochiTrayEdge()
                     HStack(spacing: 15) {
                         WorkbenchDatum(title: "最近打开", value: WorkspaceFormat.date(file.lastAccess))
                         WorkbenchDatum(title: "保留期限", value: file.isPinned ? "长期保留" : WorkspaceFormat.date(file.expiresAt))
                         Button(file.isPinned ? "取消长期保留" : "长期保留") { cache.perform(file.isPinned ? .unpin : .pinLocal, entry: file.entry, model: model) }
                         Button("释放空间…") { state.evict = file.entry }
-                    }.disabled(cache.workingURL != nil).padding(13).background(Workbench.inset)
+                    }.disabled(cache.workingURL != nil)
+                    .padding(.horizontal, 18).padding(.vertical, 12).background(Workbench.background)
                 }
             }
             CacheOperationBar(cache: cache, workspace: workspace)
-            Divider()
+            Divider().mochiTrayEdge()
             HStack {
                 Text("\(items.count) 个副本")
                 Spacer()
                 Text("临时副本闲置 24 小时后可清理。访达下载由 macOS 单独管理。")
-            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.vertical, 7)
+            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 7)
         }
+        .mochiCollectionTray()
         .task(id: model.savedConnectionID) { await cache.reload(model) }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("KCloudOfflineFilesChanged"))) { _ in Task { await cache.reload(model) } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await cache.reload(model) } }

@@ -21,6 +21,7 @@ struct CloudWindowRoot: View {
 
     var body: some View {
         CloudRootView(model: runtime.cloud, workspace: runtime.workspace)
+            .mochiWindowBacking()
             .onAppear {
                 let action = openWindow
                 runtime.setWindowOpener { action(id: "main") }

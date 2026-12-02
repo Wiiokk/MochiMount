@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
 
 private final class DropSources {
@@ -63,10 +64,10 @@ private final class DropSurface: NSView {
         guard highlights else { return }
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 2), xRadius: 7, yRadius: 7)
-        let face = accepting ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.22) : NSColor.controlBackgroundColor
+        let face = accepting ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.22) : NSColor(Workbench.inset)
         face.setFill()
         edge.fill()
-        let border = accepting ? NSColor.controlAccentColor : (highContrast ? .secondaryLabelColor : .separatorColor)
+        let border = accepting ? NSColor.controlAccentColor : (highContrast ? .secondaryLabelColor : NSColor(Workbench.border))
         border.setStroke()
         edge.lineWidth = accepting || highContrast ? 1.5 : 0.75
         edge.stroke()
@@ -233,14 +234,13 @@ final class DropTrayController: NSObject {
         backing.layer?.cornerRadius = 13
         backing.layer?.masksToBounds = true
         panel.contentView = backing
-        let dark = backing.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let paper = dark ? NSColor(srgbRed: 0.16, green: 0.15, blue: 0.14, alpha: 1)
-                         : NSColor(srgbRed: 0.96, green: 0.94, blue: 0.89, alpha: 1)
-        backing.layer?.backgroundColor = paper.withAlphaComponent(reduceTransparency ? 1 : 0.82).cgColor
-        backing.layer?.borderWidth = highContrast ? 1.5 : 0.7
-        backing.layer?.borderColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(highContrast ? 0.65 : 0.22).cgColor
+        backing.effectiveAppearance.performAsCurrentDrawingAppearance {
+            backing.layer?.backgroundColor = NSColor(Workbench.binder).withAlphaComponent(reduceTransparency ? 1 : 0.9).cgColor
+            backing.layer?.borderWidth = highContrast ? 1.5 : 1
+            backing.layer?.borderColor = NSColor(highContrast ? Workbench.stone : Workbench.border).cgColor
+        }
         let header = NSTextField(labelWithString: "投递到")
         header.font = .systemFont(ofSize: 12, weight: .semibold)
         header.frame = NSRect(x: 15, y: height - 30, width: width - 76, height: 17)
@@ -268,6 +268,7 @@ final class DropTrayController: NSObject {
             let label = NSTextField(labelWithString: choice.title)
             label.font = .systemFont(ofSize: 13, weight: .medium)
             label.lineBreakMode = .byTruncatingMiddle
+            row.toolTip = choice.title
             label.frame = NSRect(x: 40, y: 9, width: row.frame.width - 51, height: 18)
             row.addSubview(icon)
             row.addSubview(label)
