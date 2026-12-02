@@ -51,6 +51,7 @@ final class CloudModel: ObservableObject {
     var savedDiskReserveGiB: Int { configuration.mount.diskReserveGiB }
     var issueNotificationsEnabled: Bool { configuration.mount.issueNotifications }
     var savedMountDirectory: String { configuration.mount.directory }
+    var readyForManagedUpload: Bool { !sleeping && canReachNetwork && connectionHealth != .needsAttention }
 
     private let file: URL
     private var observers = Set<AnyCancellable>()

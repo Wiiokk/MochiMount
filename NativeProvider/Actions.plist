@@ -4,6 +4,22 @@
 <array>
 	<dict>
 		<key>NSExtensionFileProviderActionIdentifier</key>
+		<string>app.kcloudplus.bandizipExtract</string>
+		<key>NSExtensionFileProviderActionName</key>
+		<string>用 Bandizip 智能解压</string>
+		<key>NSExtensionFileProviderActionActivationRule</key>
+		<string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.isFolder != YES AND $file.isTrashed != YES AND $file.userInfo.kcloudBandizipWritable != NO AND $file.filename MATCHES[c] '.*[.](zip|zipx|rar|7z|alz|egg|cab|tar|tgz|tbz|tbz2|txz|gz|bz2|xz|zst|lzh|lha|arj|iso|wim|xar|cbz|cbr)').@count == fileproviderItems.@count</string>
+	</dict>
+	<dict>
+		<key>NSExtensionFileProviderActionIdentifier</key>
+		<string>app.kcloudplus.bandizipCompress</string>
+		<key>NSExtensionFileProviderActionName</key>
+		<string>用 Bandizip 智能压缩</string>
+		<key>NSExtensionFileProviderActionActivationRule</key>
+		<string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.isTrashed != YES AND $file.userInfo.kcloudBandizipWritable != NO).@count == fileproviderItems.@count</string>
+	</dict>
+	<dict>
+		<key>NSExtensionFileProviderActionIdentifier</key>
 		<string>app.kcloudplus.keep</string>
 		<key>NSExtensionFileProviderActionName</key>
 		<string>长期保留</string>

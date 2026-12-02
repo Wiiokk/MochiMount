@@ -49,6 +49,7 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, name, bytesDone, totalBytes, state, message, date, isFinder, direction, attempt, bookmark, file, directory, account
         case downloadEntry, pinAfterDownload, uploadConfirmation, finalUploadURL, sourceWithdrawn
+        case interruptedUpload, recoveryCount, retryAfter, uploadBatchID
     }
     fileprivate var attempt: UUID?
     fileprivate var bookmark: Data?
@@ -58,6 +59,10 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     fileprivate var pinAfterDownload: Bool?
     fileprivate var finalUploadURL: URL?
     fileprivate var sourceWithdrawn: Bool?
+    fileprivate var interruptedUpload: InterruptedUpload?
+    fileprivate var recoveryCount: Int?
+    fileprivate var retryAfter: Date?
+    fileprivate var uploadBatchID: UUID?
     fileprivate var account: String
     fileprivate var itemID: String?
     fileprivate var parentID: String?
@@ -66,6 +71,19 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     fileprivate var retryKind: String?
     fileprivate var resolvedBy: UUID?
     fileprivate var operation: String?
+    fileprivate var parentName: String?
+    fileprivate var activityDate: Date?
+
+    var hasConflictCopy: Bool { conflictItemID != nil || issueKind == "conflictCopy" }
+    var needsFileReview: Bool { hasConflictCopy || issueKind == "warning" }
+    var reviewTitle: String? {
+        if hasConflictCopy { return "已保留冲突副本" }
+        return issueKind == "warning" ? "备份待核对" : nil
+    }
+
+    fileprivate var issueEventKey: String {
+        "transfer:" + id.uuidString + (attempt.map { ":" + $0.uuidString } ?? "")
+    }
 
     fileprivate var finalFinderUploadID: String? {
         guard isFinder, direction == "upload", state == .succeeded else { return nil }
@@ -109,6 +127,8 @@ private struct FinderActivity: Decodable {
     let resolvedBy: UUID?
     let operation: String?
     let uploadConfirmation: UploadConfirmation?
+    let parentName: String?
+    let updated: Double?
 }
 
 private struct TransferSampleKey: Hashable {
@@ -273,21 +293,26 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var cloudUploadChecks: [UUID: UploadCloudCheck] = [:]
     @Published private(set) var checkingUploadIDs: Set<UUID> = []
     @Published var requestedTransferID: UUID?
+    @Published private(set) var uploadBatches: [UploadBatch] = []
+    @Published var requestedUploadBatchID: UUID?
     var failureNotificationsEnabled: Bool { cloud.issueNotificationsEnabled }
     @Published private var isMutating = false
     var busy: Bool { isListing || isMutating || cloud.isBusy }
     var hasManagedWork: Bool { !downloads.isEmpty || managed.contains { $0.state == .queued || $0.state == .running } }
 
-    func cancelManagedForQuit() async {
-        for index in managed.indices where managed[index].state == .queued {
+    func cancelManagedForQuit() async { await prepareManagedForQuit(keepingUploads: false) }
+
+    func prepareManagedForQuit(keepingUploads: Bool) async {
+        preparingForQuit = true
+        for index in managed.indices where managed[index].state == .queued && !keepingUploads {
             managed[index].state = .cancelled
             managed[index].message = "退出前已取消。"
         }
         let current = runner
-        uploadStop = .cancel
+        uploadStop = keepingUploads ? .keepForRestart : .cancel
         current?.cancel()
         let pendingDownloads = Array(downloads.keys)
-        for key in pendingDownloads { requestDownloadStop(key, as: .cancel) }
+        for key in pendingDownloads { requestDownloadStop(key, as: keepingUploads ? .pause : .cancel) }
         saveHistory(); publishJobs()
         await current?.value
         for key in pendingDownloads where downloads[key] != nil {
@@ -313,8 +338,10 @@ final class WorkspaceModel: ObservableObject {
     private let hiddenFinderFile: URL
     private let archivedIssueFile: URL
     private let recentUploadFile: URL
+    private let uploadBatchFile: URL
     private var archivedIssues: [String: ClearedSyncIssueLog] = [:]
     private var managedRecentUploads: [String: [RecentUpload]] = [:]
+    private var uploadBatchHistory: [String: [UploadBatch]] = [:]
     private let notifications = SyncIssueNotifications()
     private var issueAction: Task<Void, Never>?
     private var cacheUsageTask: Task<Void, Never>?
@@ -326,8 +353,9 @@ final class WorkspaceModel: ObservableObject {
     private var finder: [CloudTransferItem] = []
     private var runner: Task<Void, Never>?
     private var runningID: UUID?
-    private enum Stop { case pause, cancel }
+    private enum Stop { case pause, cancel, keepForRestart }
     private var uploadStop: Stop?
+    private var preparingForQuit = false
     private struct DownloadKey: Hashable {
         let account: String
         let id: UUID
@@ -359,6 +387,9 @@ final class WorkspaceModel: ObservableObject {
         hiddenFinderFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("hidden-finder-transfers.json")
         archivedIssueFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("archived-sync-issues.json")
         recentUploadFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("recent-cloud-uploads.json")
+        uploadBatchFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("upload-batches.json")
+        if let bytes = try? Data(contentsOf: uploadBatchFile),
+           let batches = try? JSONDecoder().decode([String: [UploadBatch]].self, from: bytes) { uploadBatchHistory = batches }
         if let bytes = try? Data(contentsOf: hiddenFinderFile),
            let hidden = try? JSONDecoder().decode([String: Set<UUID>].self, from: bytes) { hiddenFinder = hidden }
         if let bytes = try? Data(contentsOf: archivedIssueFile) {
@@ -374,12 +405,15 @@ final class WorkspaceModel: ObservableObject {
            let stored = try? JSONDecoder().decode([CloudTransferItem].self, from: data) {
             managed = stored.filter { !$0.isFinder }.map {
                 var item = $0
-                if item.state == .running || item.state == .queued {
+                let resumable = item.file != nil && item.directory != nil &&
+                    (item.state == .queued || item.uploadBatchID != nil || item.interruptedUpload != nil)
+                if item.isUpload && resumable && (item.state == .running || item.state == .queued) {
+                    item.state = .queued
+                    item.message = "等待恢复。会先核对云端再继续上传。"
+                } else if item.state == .running || item.state == .queued {
                     item.state = .failed
-                    item.message = item.isUpload ? "上次运行已结束。请核对云端目标后点击重试。" : "上次下载已中断，可在文件浏览或离线库中重新下载。"
-                    if let attempt = item.attempt {
-                        item.message += "如有残留暂存，请检查 \(ManagedUpload.stagingName(for: attempt))。"
-                    }
+                    item.message = item.isUpload ? "上次运行已结束。请核对云端目标后点击重试。" :
+                        "上次下载已中断，可在文件浏览或离线库中重新下载。"
                 }
                 return item
             }
@@ -399,6 +433,7 @@ final class WorkspaceModel: ObservableObject {
             if self.rateHistory.sample(jobs: self.jobs, at: ProcessInfo.processInfo.systemUptime) {
                 self.objectWillChange.send()
             }
+            self.startNext()
             self.readFinderActivity()
         }.store(in: &subscriptions)
     }
@@ -416,6 +451,7 @@ final class WorkspaceModel: ObservableObject {
         uploadCopiesTask = nil
         recentUploads = []; uploadCopyStatus = [:]; uploadCopiesBusy = false; releasingUploadCopies = false; uploadCopySummary = ""
         checkingUploadIDs = []; cloudUploadChecks = [:]; requestedTransferID = nil
+        uploadBatches = []; requestedUploadBatchID = nil
         finderDiskUsage = nil; appDiskUsage = nil; cacheUsageBusy = false; cacheUsageMessage = ""
         selectedIssueID = nil; issueActionMessage = ""
         notificationSelection = nil
@@ -436,6 +472,8 @@ final class WorkspaceModel: ObservableObject {
             save(archivedIssues, to: archivedIssueFile)
             managedRecentUploads.removeValue(forKey: prior)
             save(managedRecentUploads, to: recentUploadFile)
+            uploadBatchHistory.removeValue(forKey: prior)
+            save(uploadBatchHistory, to: uploadBatchFile)
             saveHistory()
         }
         isListing = false; isMutating = false
@@ -552,8 +590,12 @@ final class WorkspaceModel: ObservableObject {
     func upload(_ urls: [URL]) {
         synchronizeAccount()
         guard !cloud.savedReadOnly, let key = account, let dir = breadcrumbs.last?.url else { return }
+        let batch = UUID()
         let new = urls.filter(\.isFileURL).map { file in
-            CloudTransferItem(name: file.lastPathComponent, direction: "upload", bookmark: try? file.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil), file: file, directory: dir, account: key)
+            CloudTransferItem(name: file.lastPathComponent, direction: "upload",
+                              bookmark: try? file.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                                               includingResourceValuesForKeys: nil, relativeTo: nil),
+                              file: file, directory: dir, uploadBatchID: batch, account: key)
         }
         managed.insert(contentsOf: new.reversed(), at: 0)
         saveHistory(); publishJobs(); startNext()
@@ -626,7 +668,8 @@ final class WorkspaceModel: ObservableObject {
 
     private func queueUpload(_ index: Int) {
         managed[index].bytesDone = 0
-        managed[index].attempt = nil
+        managed[index].recoveryCount = nil
+        managed[index].retryAfter = nil
         managed[index].state = .queued
         managed[index].message = ""
         managed[index].uploadConfirmation = nil
@@ -677,12 +720,21 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func startNext() {
-        guard runner == nil, let job = managed.last(where: { $0.account == account && $0.isUpload && $0.state == .queued }),
+        let now = Date()
+        guard !preparingForQuit, runner == nil, cloud.readyForManagedUpload, !cloud.savedReadOnly,
+              let job = managed.last(where: {
+                  $0.account == account && $0.isUpload && $0.state == .queued && $0.file != nil && $0.directory != nil
+                      && ($0.retryAfter ?? .distantPast) <= now
+              }),
               let file = job.file, let dir = job.directory else { return }
         runningID = job.id
         uploadStop = nil
         let attempt = UUID()
-        update(job.id) { $0.state = .running; $0.attempt = attempt }
+        update(job.id) {
+            $0.state = .running
+            $0.attempt = attempt
+            if job.interruptedUpload != nil { $0.message = "正在核对云端文件…" }
+        }
         runner = Task { [self] in
             defer {
                 runningID = nil; runner = nil; uploadStop = nil
@@ -693,23 +745,7 @@ final class WorkspaceModel: ObservableObject {
                 guard !cloud.savedReadOnly else { throw CloudFailure("已启用只读模式。") }
                 let c = try cloud.accessCredentials()
                 guard c.connectionID == job.account else { throw CloudFailure("原连接已更改。") }
-                var stale = false
-                let source: URL
-                if let bookmark = job.bookmark {
-                    do {
-                        source = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
-                                         relativeTo: nil, bookmarkDataIsStale: &stale)
-                    } catch {
-                        if ManagedUpload.missingLocalFile(error) { throw ManagedUploadError.sourceRemoved }
-                        throw error
-                    }
-                } else { source = file }
-                let accessing = source.startAccessingSecurityScopedResource()
-                defer { if accessing { source.stopAccessingSecurityScopedResource() } }
-                if stale, let renewed = try? source.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                    update(job.id) { $0.bookmark = renewed }
-                }
-                let final = try await sendUpload(job: job, file: source, directory: dir, credentials: c, attempt: attempt)
+                let final = try await uploadOrRecover(job, file: file, directory: dir, credentials: c, attempt: attempt)
                 let confirmation = UploadConfirmation(final)
                 update(job.id) { item in
                     item.state = .succeeded
@@ -718,17 +754,31 @@ final class WorkspaceModel: ObservableObject {
                     item.uploadConfirmation = confirmation
                     item.finalUploadURL = final.url
                     item.message = ""
+                    item.retryAfter = nil
                 }
                 if let completed = managed.first(where: { $0.id == job.id }) { rememberAppUploads([completed]) }
                 if dir == breadcrumbs.last?.url && !isMutating && cloud.savedConnectionID == c.connectionID { lastQuota = nil; refresh() }
             } catch {
                 update(job.id) { item in
-                    if error is CancellationError {
-                        item.state = uploadStop == .pause ? .paused : .cancelled
-                        item.message = uploadStop == .pause ? "已暂停。继续时将从头发送文件。" : "上传已取消。"
-                    } else if case ManagedUploadError.sourceRemoved = error {
+                    if ManagedUpload.cause(error) is CancellationError {
+                        switch uploadStop {
+                        case .keepForRestart:
+                            item.state = .queued; item.message = "已保留任务，下次启动后继续。"
+                        case .pause:
+                            item.state = .paused; item.message = "已暂停。继续时会先核对云端。"
+                        case .cancel, nil:
+                            item.state = .cancelled; item.message = "上传已取消。"
+                        }
+                    } else if case ManagedUploadError.sourceRemoved = ManagedUpload.cause(error) {
                         item.state = .cancelled; item.message = error.localizedDescription
                         item.sourceWithdrawn = true
+                    } else if ManagedUpload.canRecover(error), (item.recoveryCount ?? 0) < 4 {
+                        let delays: [TimeInterval] = [4, 15, 45, 120]
+                        let retries = item.recoveryCount ?? 0
+                        item.state = .queued
+                        item.retryAfter = Date().addingTimeInterval(delays[retries])
+                        item.recoveryCount = retries + 1
+                        item.message = "等待恢复 · \(error.localizedDescription)"
                     } else {
                         item.state = .failed; item.message = error.localizedDescription
                     }
@@ -736,6 +786,38 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         saveHistory(); publishJobs()
+    }
+
+    private func uploadOrRecover(_ job: CloudTransferItem, file: URL, directory: URL,
+                                 credentials: DAVAccessCredentials, attempt: UUID) async throws -> DAVEntry {
+        if let journal = job.interruptedUpload {
+            let target = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: job.name)
+            if journal.target == target {
+                if let committed = try await ManagedUpload.recover(journal, at: target, credentials: credentials) { return committed }
+            } else {
+                try await ManagedUpload.discardStaging(journal, credentials: credentials)
+            }
+        }
+        try Task.checkCancellation()
+        var stale = false
+        let source: URL
+        if let bookmark = job.bookmark {
+            do {
+                source = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
+                                 relativeTo: nil, bookmarkDataIsStale: &stale)
+            } catch {
+                if ManagedUpload.missingLocalFile(error) { throw ManagedUploadError.sourceRemoved }
+                throw error
+            }
+        } else { source = file }
+        let accessing = source.startAccessingSecurityScopedResource()
+        defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+        if stale, let bookmark = try? source.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                                         includingResourceValuesForKeys: nil, relativeTo: nil) {
+            update(job.id) { $0.bookmark = bookmark }
+        }
+        update(job.id) { $0.bytesDone = 0; $0.message = "" }
+        return try await sendUpload(job: job, file: source, directory: directory, credentials: credentials, attempt: attempt)
     }
 
     private func sendUpload(job: CloudTransferItem, file: URL, directory: URL, credentials: DAVAccessCredentials, attempt: UUID) async throws -> DAVEntry {
@@ -752,7 +834,9 @@ final class WorkspaceModel: ObservableObject {
         let final: DAVEntry
         do {
             final = try await ManagedUpload.send(file: file, name: job.name, directory: directory, credentials: credentials,
-                                                 attempt: attempt) { done, total in producer.yield((done, total)) }
+                attempt: attempt, checkpoint: { journal in
+                    try await self.persistUploadCheckpoint(journal, job: job.id, account: job.account)
+                }) { done, total in producer.yield((done, total)) }
         } catch {
             producer.finish()
             await observer.value
@@ -762,6 +846,14 @@ final class WorkspaceModel: ObservableObject {
         // Publish the final byte acknowledgement before the row becomes terminal.
         await observer.value
         return final
+    }
+
+    private func persistUploadCheckpoint(_ journal: InterruptedUpload, job: UUID, account: String) throws {
+        guard self.account == account, let index = managedIndex(job), managed[index].attempt == journal.attempt else {
+            throw CancellationError()
+        }
+        managed[index].interruptedUpload = journal
+        try write(managed, to: historyFile)
     }
 
     private func update(_ id: UUID, _ action: (inout CloudTransferItem) -> Void) {
@@ -836,12 +928,19 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func saveHistory() {
-        var retained = 0
-        managed = managed.filter { item in
-            if !item.state.isTerminal { return true }
-            retained += 1; return retained <= 100
-        }
+        let cleared = archivedIssues.mapValues(\.keys)
+        managed = Self.retainedTransfers(managed, cleared: cleared)
         save(managed, to: historyFile)
+    }
+
+    static func retainedTransfers(_ items: [CloudTransferItem], cleared: [String: Set<String>]) -> [CloudTransferItem] {
+        var retained = 0
+        return items.filter { item in
+            if !item.state.isTerminal { return true }
+            if item.state == .failed && cleared[item.account]?.contains(item.issueEventKey) != true { return true }
+            retained += 1
+            return retained <= 100
+        }
     }
 
     private func saveHiddenFinder() { save(hiddenFinder, to: hiddenFinderFile) }
@@ -888,6 +987,7 @@ final class WorkspaceModel: ObservableObject {
         if jobs != next { jobs = next }
         updateRecentUploads()
         rebuildIssues(silent: silentIssues)
+        observeUploadBatches()
     }
 
     func refreshFinderActivity() {
@@ -922,7 +1022,8 @@ final class WorkspaceModel: ObservableObject {
                               canStop: $0.cancellable == true && $0.direction == "download",
                               account: key, itemID: $0.itemID, parentID: $0.parentID, conflictItemID: $0.conflictItemID,
                               issueKind: $0.issueKind, retryKind: $0.retryKind,
-                              resolvedBy: $0.resolvedBy, operation: $0.operation)
+                              resolvedBy: $0.resolvedBy, operation: $0.operation, parentName: $0.parentName,
+                              activityDate: $0.updated.map { Date(timeIntervalSince1970: $0 / 1000) })
         }
         publishJobs(silentIssues: !readInitialFinderSnapshot)
         readInitialFinderSnapshot = true
@@ -973,13 +1074,13 @@ extension WorkspaceModel {
         }
         var nativeSeen = Set<String>()
         for row in issueRows {
-            let needsReview = row.conflictItemID != nil || row.issueKind == "conflictCopy" || row.issueKind == "warning"
+            let needsReview = row.needsFileReview
             let group = issueGroup(row)
             if row.isFinder && !needsReview && (row.state == .failed || row.state == .succeeded),
                !nativeSeen.insert(group).inserted { continue }
             guard row.resolvedBy == nil, row.state == .failed || needsReview else { continue }
             let id = "transfer:" + row.id.uuidString
-            let event = id + (row.attempt.map { ":" + $0.uuidString } ?? "")
+            let event = row.issueEventKey
             let retry = row.isFinder ? row.retryKind != nil : row.canRetry
             let reveal = row.isFinder ? row.itemID != nil || row.parentID != nil : row.file != nil
             next.append(SyncIssue(id: id, name: row.name, sourceTitle: row.isFinder ? "访达" : "MochiMount",
@@ -1025,6 +1126,7 @@ extension WorkspaceModel {
             try write(next, to: archivedIssueFile)
             archivedIssues = next
             rebuildIssues(silent: true)
+            observeUploadBatches()
             issueActionMessage = "已清除 \(current.count) 项同步问题。"
         } catch {
             issueActionMessage = "未能保存清除记录。\(error.localizedDescription)"
@@ -1158,6 +1260,64 @@ extension WorkspaceModel {
             cacheUsageTask = nil
             cacheUsageBusy = false
             if local == nil || (finderAvailable && native == nil) { cacheUsageMessage = "部分用量暂不可读。可稍后刷新。" }
+        }
+    }
+}
+
+extension WorkspaceModel {
+    private func observeUploadBatches() {
+        guard let account else { return }
+        let archived = archivedIssues[account]?.keys ?? []
+        let observations = (managed.filter { $0.account == account } + finder).compactMap { row -> UploadBatch.Observation? in
+            guard row.isUpload,
+                  row.isFinder ? ["create", "createFolder", "modify"].contains(row.operation ?? "") || row.uploadConfirmation != nil
+                               : row.uploadBatchID != nil else { return nil }
+            let outcome = UploadBatch.Result(state: row.state, confirmed: row.uploadConfirmation != nil,
+                                             needsReview: row.needsFileReview, archived: archived.contains(row.issueEventKey))
+            let target = row.isFinder ? (row.parentID ?? row.id.uuidString) : (row.directory?.absoluteString ?? "")
+            let targetName = row.parentName ?? (row.isFinder ? "访达目标目录" : (
+                target == cloud.savedEndpoint ? "授权目录" : row.directory?.lastPathComponent ?? "上传目录"))
+            let item = UploadBatch.Item(id: row.id, name: row.name, result: outcome, date: row.date, detail: row.message,
+                                        folderID: row.operation == "createFolder" ? row.itemID : nil)
+            return .init(item: item, batchID: row.uploadBatchID, target: target, targetName: targetName,
+                         origin: row.isFinder ? .finder : .app, updated: row.activityDate ?? row.date, resolvedBy: row.resolvedBy)
+        }
+        let previous = uploadBatchHistory[account] ?? []
+        let next = UploadBatch.merging(observations, into: previous)
+        if next != previous {
+            uploadBatchHistory[account] = next
+            save(uploadBatchHistory, to: uploadBatchFile)
+        }
+        if uploadBatches != next { uploadBatches = next }
+    }
+
+    func retryableUploadBatchIssues(_ batch: UploadBatch) -> [SyncIssue] {
+        let pending = Set(batch.items.filter { $0.result.needsAttention }.map(\.id))
+        return syncIssues.filter { $0.canRetry && $0.jobID.map(pending.contains) == true }
+    }
+
+    func retryUploadBatch(_ batchID: UUID) {
+        guard let account, let batch = uploadBatches.first(where: { $0.id == batchID }), !cloud.savedReadOnly else { return }
+        let issues = retryableUploadBatchIssues(batch)
+        guard !issues.isEmpty else { return }
+        if batch.origin == .app {
+            for issue in issues { if let id = issue.jobID { retry(id) } }
+            return
+        }
+        guard issueAction == nil else { return }
+        issueAction = Task {
+            var requested = 0
+            for issue in issues {
+                guard !Task.isCancelled, self.account == account, let id = issue.jobID else { break }
+                do {
+                    try await NativeProviderHost.retryIssue(account: account, job: id)
+                    requested += 1
+                } catch { continue }
+            }
+            guard !Task.isCancelled, self.account == account else { return }
+            issueAction = nil
+            issueActionMessage = "已向访达请求重试 \(requested) 项。需要处理的项目仍可以在同步问题中查看。"
+            refreshFinderActivity()
         }
     }
 }

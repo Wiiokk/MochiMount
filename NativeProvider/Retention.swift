@@ -91,6 +91,14 @@ extension NativeProvider: NSFileProviderCustomAction {
                 let prefix = "app.kcloudplus."
                 guard actionIdentifier.rawValue.hasPrefix(prefix) else { throw CocoaError(.featureUnsupported) }
                 let action = String(actionIdentifier.rawValue.dropFirst(prefix.count))
+                if let archive = BandizipArchive(rawValue: action) {
+                    guard try !isReadOnly() else { throw CocoaError(.fileWriteNoPermission) }
+                    try Task.checkCancellation()
+                    try await archive.run(itemIdentifiers, in: domain, index: index)
+                    progress.completedUnitCount = progress.totalUnitCount
+                    completionHandler(nil)
+                    return
+                }
                 for item in itemIdentifiers {
                     try Task.checkCancellation()
                     try await NativeRetention.apply(action, id: item, domain: domain)

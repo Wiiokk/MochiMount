@@ -1,5 +1,6 @@
 """A loopback-only 123-style DAV fixture for ManagedUploadTests."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from hashlib import sha256
 from threading import Lock
 from urllib.parse import urlsplit, unquote
 from xml.sax.saxutils import escape
@@ -10,6 +11,10 @@ lag_reads = {}
 deletes = {}
 received = {}
 lock = Lock()
+
+
+def etag(data):
+    return '"' + sha256(data).hexdigest() + '"'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
         size = len(data) + (1 if self.path.startswith("/bad-size/") else 0)
         self.reply(207, f"""<d:multistatus xmlns:d="DAV:"><d:response>
           <d:href>{escape(self.path)}</d:href><d:propstat><d:prop><d:resourcetype/>
-          <d:getcontentlength>{size}</d:getcontentlength><d:getetag>"v1"</d:getetag>
+          <d:getcontentlength>{size}</d:getcontentlength><d:getetag>{etag(data)}</d:getetag>
           </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
           </d:response></d:multistatus>""".encode())
 
@@ -71,12 +76,18 @@ class Handler(BaseHTTPRequestHandler):
             if target in objects and self.headers.get("Overwrite") == "F":
                 return self.reply(500)
             objects[target] = objects.pop(source)
+        if source.startswith("/lost-commit/"):
+            return self.reply(504)
         self.reply(201)
 
     def do_DELETE(self):
         with lock:
             key = self.resource()
             deletes[key] = deletes.get(key, 0) + 1
+            current = objects.get(key)
+            condition = self.headers.get("If-Match")
+            if condition and (current is None or condition != etag(current)):
+                return self.reply(412)
             if key.startswith("/lag-delete/"):
                 lag_reads[key] = 3
             else:

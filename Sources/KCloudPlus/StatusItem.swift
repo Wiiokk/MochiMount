@@ -45,13 +45,15 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         guard workspace.hasManagedWork else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "还有 MochiMount 传输正在处理"
-        alert.informativeText = "可以让应用继续传输，或取消应用中的任务，等待临时文件清理后退出。"
+        alert.informativeText = "可以继续传输、保留上传任务下次接着处理，或取消任务后退出。"
         alert.addButton(withTitle: "继续传输").keyEquivalent = "\r"
+        alert.addButton(withTitle: "保留上传并退出")
         alert.addButton(withTitle: "取消传输并退出").hasDestructiveAction = true
-        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        let choice = alert.runModal()
+        guard choice == .alertSecondButtonReturn || choice == .alertThirdButtonReturn else { return .terminateCancel }
         cancellingForQuit = true
         Task {
-            await workspace.cancelManagedForQuit()
+            await workspace.prepareManagedForQuit(keepingUploads: choice == .alertSecondButtonReturn)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -86,6 +88,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private let health = NSMenuItem()
     private let transfers = NSMenuItem()
     private let issues = NSMenuItem()
+    private let uploadBatch = NSMenuItem()
     private let extraCount = NSMenuItem()
     private let activeRows = (0..<3).map { _ in NSMenuItem() }
 
@@ -118,6 +121,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         cloud.objectWillChange.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$jobs.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$syncIssues.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$uploadBatches.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         render()
     }
 
@@ -160,6 +164,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             row.indentationLevel = 1
         }
         add(issues, "同步问题", #selector(openIssues))
+        add(uploadBatch, "上传批次", #selector(openUploadBatch))
         menu.addItem(.separator())
         menu.addItem(health)
         health.isEnabled = false
@@ -185,6 +190,9 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         let running = workspace.jobs.filter { $0.state == .running }
         let count = running.count
         let problems = workspace.syncIssues.count
+        let batch = workspace.uploadBatches.first
+        uploadBatch.isHidden = batch == nil
+        if let batch { uploadBatch.title = "最近上传 · " + batch.summary }
         let state: String
         if cloud.nativeFinderEnabled { state = "123云盘 · 已启用" }
         else if cloud.nativeFinderRegistered { state = "123云盘 · 等待访达启用" }
@@ -228,7 +236,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             let detail: String
             switch job.state {
             case .running: detail = job.isUpload ? "已发送" : "已接收"
-            case .succeeded: detail = operation + "完成"
+            case .succeeded: detail = job.reviewTitle ?? (operation + "完成")
             case .failed: detail = operation + "失败"
             case .cancelled: detail = operation + "已取消"
             case .queued: detail = "等待" + operation
@@ -255,6 +263,10 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     }
 
     @objc private func openOverview() { show("overview") }
+    @objc private func openUploadBatch() {
+        workspace.requestedUploadBatchID = workspace.uploadBatches.first?.id
+        show("transfers")
+    }
     @objc private func openFiles() { show("files") }
     @objc private func openTransfers() { show("transfers") }
     @objc private func openIssues() { show("issues") }

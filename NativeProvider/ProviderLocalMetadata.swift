@@ -88,6 +88,8 @@ struct ProviderIssueContext {
     var conflictItemID: String?
     var conflictName: String?
     var operation: String?
+    var sourceUploadID: String?
+    var parentName: String?
 }
 
 struct ProviderUploadTarget {
@@ -117,6 +119,9 @@ final class ProviderActivity: @unchecked Sendable {
         var retryKind: String?
         var resolvedBy: UUID?
         var operation: String?
+        var sourceUploadID: String?
+        var parentName: String?
+        var updated: Double?
         var uploadConfirmation: UploadConfirmation?
     }
     static let shared = ProviderActivity()
@@ -216,6 +221,9 @@ final class ProviderActivity: @unchecked Sendable {
         row.conflictItemID = context.conflictItemID ?? row.conflictItemID
         row.conflictName = context.conflictName ?? row.conflictName
         row.operation = context.operation ?? row.operation ?? (direction == .download ? "download" : nil)
+        row.sourceUploadID = context.sourceUploadID ?? row.sourceUploadID
+        row.parentName = context.parentName ?? row.parentName
+        if row.state != state || i == nil { row.updated = Date().timeIntervalSince1970 * 1000 }
         row.uploadConfirmation = uploadConfirmation ?? row.uploadConfirmation
         row.issueKind = issueKind ?? (state == "failed" ? "failed" : row.issueKind)
         row.retryKind = state == "failed" && row.itemID != nil ? retryKind : nil
@@ -230,8 +238,13 @@ final class ProviderActivity: @unchecked Sendable {
             rows.remove(at: i)
         } else if let i { rows[i] = row } else { rows.insert(row, at: 0) }
         if state == "succeeded", !recoveryOnly, issueKind == nil, let item = row.itemID {
-            for index in rows.indices where rows[index].state == "failed" && rows[index].retryKind != nil &&
-                rows[index].itemID == item && rows[index].direction == row.direction && rows[index].started <= row.started {
+            for index in rows.indices where rows[index].state == "failed" && rows[index].resolvedBy == nil &&
+                rows[index].direction == row.direction && rows[index].started <= row.started {
+                let previous = rows[index]
+                let retriedContents = previous.retryKind != nil && previous.itemID == item
+                let retriedCreate = previous.sourceUploadID != nil && previous.sourceUploadID == row.sourceUploadID
+                    && previous.parentID == row.parentID && previous.name == row.name
+                guard retriedContents || retriedCreate else { continue }
                 rows[index].resolvedBy = row.id
                 rows[index].retryKind = nil
             }
@@ -247,7 +260,7 @@ final class ProviderActivity: @unchecked Sendable {
                 }
                 if row.uploadConfirmation != nil {
                     uploads += 1
-                    return uploads > 60
+                    return uploads > 400
                 }
                 transfers += 1
                 return transfers > 60
@@ -304,6 +317,8 @@ final class ProviderTransferProgress: @unchecked Sendable {
 
     func setWarning(_ value: String) { lock.withLock { warning = value } }
 
+    func setDestinationName(_ value: String) { lock.withLock { context.parentName = value } }
+
     func identify(_ item: NSFileProviderItem) {
         lock.withLock {
             context.itemID = item.itemIdentifier.rawValue
@@ -342,8 +357,10 @@ final class ProviderTransferProgress: @unchecked Sendable {
                 if progress.totalUnitCount < 1 { progress.totalUnitCount = max(1, progress.completedUnitCount) }
                 progress.completedUnitCount = progress.totalUnitCount
             }
-            // A Finder rename, tag change, or replay without a body transfers no bytes.
-            guard started || context.conflictItemID != nil || (reportsFailure && error != nil) else { return }
+            // Folder receipts connect the children of one Finder import. Other
+            // metadata-only changes stay out of the transfer history.
+            guard started || context.operation == "createFolder" || confirmedUpload != nil ||
+                    context.conflictItemID != nil || (reportsFailure && error != nil) else { return }
             let cancelled = sourceRemoved || error is CancellationError || (error as? URLError)?.code == .cancelled
             let state = error == nil ? "succeeded" : (cancelled ? "cancelled" : "failed")
             let cause = error.map { error -> String in

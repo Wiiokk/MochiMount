@@ -45,6 +45,30 @@ import Foundation
             return task
         }
 
+        // Restore the receipt format also written by earlier versions after the final MOVE.
+        let oldReceipt = try JSONDecoder().decode(CreationReceipt.self, from: Data(#"{"id":"same-template","version":"AQ=="}"#.utf8))
+        let scope = credentials("replay-proof")
+        let payload = scratch.appendingPathComponent("replayed-document")
+        let uploaded = Data("version-A".utf8), edited = Data("version-B".utf8)
+        try uploaded.write(to: payload)
+        let remote = try await ManagedUpload.send(file: payload, name: "file", directory: scope.endpoint, credentials: scope) { _, _ in }
+        func acceptsReceipt(_ local: URL?) async throws -> Bool {
+            try await oldReceipt.acceptsReplay(id: "same-template", version: Data([1]), existing: remote,
+                directory: false, contents: local, credentials: scope)
+        }
+        let identical = try await acceptsReceipt(payload)
+        let bodyless = try await acceptsReceipt(nil)
+        precondition(identical && bodyless)
+        try edited.write(to: payload)
+        do {
+            _ = try await acceptsReceipt(payload)
+            fatalError("A replay must not acknowledge changed Finder contents")
+        } catch DAVFileError.exists {}
+        let unchanged = try await get("replay-proof/file").0
+        let localAfterConflict = try Data(contentsOf: payload)
+        precondition(unchanged == uploaded && localAfterConflict == edited)
+        print("A replayed creation receipt verified the supplied Finder bytes and preserved both versions on conflict")
+
         let copied = try visible("copied")
         let keep = ProviderUploadOrigin()
         keep.watch(file: copied, root: root)

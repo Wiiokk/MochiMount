@@ -2,6 +2,11 @@ import Foundation
 import Testing
 @testable import KCloudPlus
 
+private actor UploadChecks {
+    var checkpoint: InterruptedUpload?
+    func record(_ value: InterruptedUpload) { checkpoint = value }
+}
+
 struct ManagedUploadTests {
     @Test func withdrawnSourceIsDistinctFromServerErrors() async throws {
         let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -64,11 +69,38 @@ struct ManagedUploadTests {
         let racing = try await URLSession.shared.data(from: base.appendingPathComponent("race/file")).0
         #expect(racing == Data("concurrent writer".utf8))
         await #expect(throws: ManagedUploadError.self) { try await upload("bad-size") }
+        let interruptedEndpoint = base.appendingPathComponent("lost-commit")
+        let interruptedCredentials = DAVAccessCredentials(endpoint: interruptedEndpoint, username: "fixture",
+                                                          password: "fixture", connectionID: "fixture")
+        let log = UploadChecks()
+        do {
+            _ = try await ManagedUpload.send(file: input, name: "file", directory: interruptedEndpoint,
+                                             credentials: interruptedCredentials, checkpoint: { await log.record($0) }) { _, _ in }
+            Issue.record("Expected the server to lose the MOVE response")
+        } catch {
+            #expect(ManagedUpload.canRecover(error))
+        }
+        let saved = await log.checkpoint
+        let journal = try #require(saved?.fingerprint == nil ? nil : saved)
+        let reopened = try JSONDecoder().decode(InterruptedUpload.self, from: JSONEncoder().encode(journal))
+        let recovered = try await ManagedUpload.recover(reopened, at: reopened.target, credentials: interruptedCredentials)
+        #expect(recovered?.size == Int64(data.count))
+
+        var replace = URLRequest(url: reopened.target)
+        replace.httpMethod = "PUT"
+        replace.httpBody = Data(repeating: 0x33, count: data.count)
+        _ = try await URLSession.shared.data(for: replace)
+        await #expect(throws: DAVFileError.exists) {
+            try await ManagedUpload.recover(reopened, at: reopened.target, credentials: interruptedCredentials)
+        }
+        let different = try await URLSession.shared.data(from: reopened.target).0
+        #expect(different == replace.httpBody)
+
         do {
             try await upload("put-timeout")
             Issue.record("Expected a staged gateway timeout")
         } catch ManagedUploadError.stage(let phase, let detail) {
-            #expect(phase == "发送文件数据" && detail.contains("HTTP 504") && detail.contains("刷新"))
+            #expect(phase == "发送文件数据" && detail == .http(504))
         }
         try await upload("lag-delete")
         let lag = base.appendingPathComponent("lag-delete")
@@ -79,5 +111,25 @@ struct ManagedUploadTests {
         #expect(deleteCount == Data("1".utf8))
         let remaining = try await URLSession.shared.data(from: base.appendingPathComponent("stage-count")).0
         #expect(remaining == Data("0".utf8))
+
+        let staging = interruptedEndpoint.appendingPathComponent(ManagedUpload.stagingName(for: reopened.attempt))
+        var stage = URLRequest(url: staging)
+        stage.httpMethod = "PUT"
+        stage.httpBody = replace.httpBody
+        _ = try await URLSession.shared.data(for: stage)
+        try await ManagedUpload.discardStaging(reopened, credentials: interruptedCredentials)
+        let replacement = try await URLSession.shared.data(from: staging).0
+        #expect(replacement == stage.httpBody)
+
+        stage.httpBody = data
+        _ = try await URLSession.shared.data(for: stage)
+        var oldJournal = reopened
+        oldJournal.stagingETag = nil
+        try await ManagedUpload.discardStaging(oldJournal, credentials: interruptedCredentials)
+        let unowned = try await DAVFiles.metadata(at: staging, credentials: interruptedCredentials)
+        #expect(unowned != nil)
+        try await ManagedUpload.discardStaging(reopened, credentials: interruptedCredentials)
+        let cleaned = try await DAVFiles.metadata(at: staging, credentials: interruptedCredentials)
+        #expect(cleaned == nil)
     }
 }

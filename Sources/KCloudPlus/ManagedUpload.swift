@@ -1,19 +1,20 @@
+import CryptoKit
 import Foundation
 
 enum ManagedUploadError: LocalizedError {
     case localFile
     case sourceRemoved
-    case stage(String, String)
+    case stage(String, DAVProbeError)
     case rename(String)
     case changed
     case temporaryCollision
     case verification
     case finalVerification(String?)
-    case cleanup(String, String)
+    case cleanup(Error, String)
 
     var errorDescription: String? {
         switch self {
-        case .stage(let name, let message): return "在“\(name)”阶段，\(message)"
+        case .stage(let name, let failure): return "在“\(name)”阶段，\(failure.localizedDescription)"
         case .rename(let reason): return "\(reason) 可在传输中心选择“更名后重试…”，本地文件名会保留。"
         case .localFile: return "无法读取选中的本地文件。"
         case .sourceRemoved: return "源文件已移走或移除，本次上传已停止。"
@@ -22,7 +23,8 @@ enum ManagedUploadError: LocalizedError {
         case .verification: return "服务器报告的暂存文件大小与本地不符或未提供大小，本次上传未提交。"
         case .finalVerification(let reason):
             return ["服务器已接受最终文件，但未能确认其大小。", reason, "请刷新目录后核对结果。"].compactMap { $0 }.joined()
-        case .cleanup(let reason, let temporaryName):
+        case .cleanup(let failure, let temporaryName):
+            let reason = failure is CancellationError ? "上传已取消。" : failure.localizedDescription
             return "\(reason) 未能确认暂存文件已清理，可在当前云盘目录检查 \(temporaryName)。"
         }
     }
@@ -30,6 +32,28 @@ enum ManagedUploadError: LocalizedError {
 
 enum ManagedUpload {
     static func stagingName(for attempt: UUID) -> String { ".kcloud-upload-\(attempt.uuidString.lowercased()).part" }
+
+    static func cause(_ error: Error) -> Error {
+        switch error {
+        case ManagedUploadError.stage(_, let failure): return failure
+        case ManagedUploadError.cleanup(let failure, _): return cause(failure)
+        default: return error
+        }
+    }
+
+    static func canRecover(_ error: Error) -> Bool {
+        switch cause(error) {
+        case DAVProbeError.http(408), DAVProbeError.http(425), DAVProbeError.http(429),
+             DAVProbeError.http(500...599), ManagedUploadError.finalVerification, DAVFileError.pendingDelete:
+            return true
+        case DAVProbeError.network(let code):
+            return [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                    NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet,
+                    NSURLErrorResourceUnavailable, NSURLErrorDataNotAllowed].contains(code)
+        default:
+            return false
+        }
+    }
 
     static func missingLocalFile(_ failure: Error) -> Bool {
         let error = failure as NSError
@@ -44,6 +68,7 @@ enum ManagedUpload {
     @discardableResult
     static func send(file: URL, name: String, directory: URL, credentials: DAVAccessCredentials, attempt: UUID = UUID(),
                      beforeCommit: @Sendable () throws -> Void = {},
+                     checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
                      progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
         let destination: URL
         do { destination = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: name) }
@@ -59,6 +84,8 @@ enum ManagedUpload {
         let temporary = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: temporaryName)
         guard try await inspect(temporary, stage: "检查暂存名称") == nil else { throw ManagedUploadError.temporaryCollision }
         try Task.checkCancellation()
+        var journal = InterruptedUpload(attempt: attempt, target: destination)
+        try await checkpoint?(journal)
 
         // 123 may ignore If-None-Match on PUT. Only the random staging object receives the bytes.
         // The server commits the user's chosen name with a single non-overwriting MOVE.
@@ -88,6 +115,15 @@ enum ManagedUpload {
             // Catch name conflicts early for servers such as 123 which report an unhelpful 500 from MOVE.
             phase = "复核目标名称"
             guard try await DAVFiles.metadata(at: destination, credentials: credentials) == nil else { throw DAVFileError.exists }
+            if let checkpoint {
+                phase = "记录云端确认依据"
+                let proof = try await fingerprint(file)
+                let current = try localMetadata(file)
+                guard proof.bytes == expected, current == original else { throw ManagedUploadError.changed }
+                journal.fingerprint = proof
+                journal.stagingETag = stagedTag
+                try await checkpoint(journal)
+            }
             try Task.checkCancellation()
             try beforeCommit()
 
@@ -130,18 +166,79 @@ enum ManagedUpload {
                     } catch { return false }
                 }.value
                 if !cleaned {
-                    let reason = originalError is CancellationError ? "上传已取消。" : originalError.localizedDescription
-                    throw ManagedUploadError.cleanup(reason, temporaryName)
+                    throw ManagedUploadError.cleanup(originalError, temporaryName)
                 }
             }
             throw originalError
         }
     }
 
+    /// Recheck the requested name before sending any more bytes. Another client
+    /// may have created a different file of the same length at that name.
+    static func recover(_ journal: InterruptedUpload, at destination: URL,
+                        credentials: DAVAccessCredentials) async throws -> DAVEntry? {
+        try DAVFiles.validateTarget(destination, under: credentials.endpoint)
+        guard journal.target == destination else { throw DAVFileError.invalidPath }
+        if let remote = try await DAVFiles.metadata(at: destination, credentials: credentials, timeout: 18) {
+            guard let proof = journal.fingerprint, try await matches(remote, proof: proof, credentials: credentials) else {
+                throw DAVFileError.exists
+            }
+            try? await discardStaging(journal, credentials: credentials)
+            return remote
+        }
+        try await discardStaging(journal, credentials: credentials)
+        return nil
+    }
+
+    static func discardStaging(_ journal: InterruptedUpload, credentials: DAVAccessCredentials) async throws {
+        guard let tag = journal.stagingETag, DAVFiles.isStrongETag(tag) else { return }
+        let staging = try DAVFiles.safeChildURL(endpoint: credentials.endpoint,
+            directory: journal.target.deletingLastPathComponent(), name: stagingName(for: journal.attempt))
+        guard let entry = try await DAVFiles.metadata(at: staging, credentials: credentials, timeout: 18),
+              !entry.isDirectory, entry.etag == tag else { return }
+        do {
+            try await DAVFiles.delete(endpoint: credentials.endpoint, username: credentials.username,
+                                      password: credentials.password, entry: entry)
+        } catch DAVFileError.stale {
+            // A replacement after PROPFIND failed the If-Match check. The new upload uses a fresh name.
+        }
+    }
+
+    static func matches(_ remote: DAVEntry, proof: UploadFingerprint, credentials: DAVAccessCredentials) async throws -> Bool {
+        guard !remote.isDirectory, remote.size == proof.bytes else { return false }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try await LocalCacheDownload.fetch(remote, credentials: credentials, to: temporary) { _, _ in }
+        guard try await fingerprint(temporary) == proof else { return false }
+        let final = try await DAVFiles.metadata(at: remote.url, credentials: credentials, timeout: 18)
+        guard let final, final.size == proof.bytes, final.etag == remote.etag,
+              final.modifiedAt == remote.modifiedAt, !final.isDirectory else { throw DAVFileError.stale }
+        return true
+    }
+
+    static func fingerprint(_ file: URL) async throws -> UploadFingerprint {
+        let reader: FileHandle
+        do { reader = try FileHandle(forReadingFrom: file) }
+        catch {
+            if missingLocalFile(error) { throw ManagedUploadError.sourceRemoved }
+            throw error
+        }
+        defer { try? reader.close() }
+        var hash = SHA256()
+        var bytes: Int64 = 0
+        while let buffer = try reader.read(upToCount: 1024 * 1024), !buffer.isEmpty {
+            try Task.checkCancellation()
+            bytes += Int64(buffer.count)
+            hash.update(data: buffer)
+        }
+        try Task.checkCancellation()
+        return UploadFingerprint(bytes: bytes, sha256: Data(hash.finalize()))
+    }
+
     private static func diagnostic(_ error: Error, at stage: String) -> Error {
         guard let failure = error as? DAVProbeError else { return error }
         switch failure {
-        case .http, .network: return ManagedUploadError.stage(stage, failure.localizedDescription)
+        case .http, .network: return ManagedUploadError.stage(stage, failure)
         default: return error
         }
     }

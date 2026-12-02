@@ -9,18 +9,32 @@ extension ProviderService {
     }
 }
 
-private struct CreationReceipt: Codable {
+struct CreationReceipt: Codable {
     let id: String
     let version: Data
+
+    func acceptsReplay(id: String, version: Data, existing: DAVEntry, directory: Bool,
+                       contents: URL?, credentials: DAVAccessCredentials) async throws -> Bool {
+        guard self.id == id, self.version == version, existing.isDirectory == directory else { return false }
+        guard !directory, let contents else { return true }
+        // Finder may supply a newer clone after a crash, even with the same template ID and remote version.
+        let proof = try await ManagedUpload.fingerprint(contents)
+        guard try await ManagedUpload.matches(existing, proof: proof, credentials: credentials) else {
+            throw DAVFileError.exists
+        }
+        return true
+    }
 }
 
 extension NativeProvider {
     private func writeError(_ error: Error) -> Error {
-        if case ManagedUploadError.sourceRemoved = error { return CocoaError(.userCancelled) }
-        let mapped = providerError(error) as NSError
+        let cause = ManagedUpload.cause(error)
+        if case ManagedUploadError.sourceRemoved = cause { return CocoaError(.userCancelled) }
+        if ManagedUpload.canRecover(error) { return NSFileProviderError(.serverUnreachable) }
+        let mapped = providerError(cause) as NSError
         if mapped.domain == NSCocoaErrorDomain || mapped.domain == NSFileProviderErrorDomain { return mapped }
         let code: NSFileProviderError.Code
-        switch error {
+        switch cause {
         case ProviderWriteError.readOnly: return CocoaError(.fileWriteVolumeReadOnly)
         case DAVProbeError.http(507): code = .insufficientQuota
         case ProviderWriteError.versionChanged, ProviderWriteError.missingValidation, ProviderWriteError.fileType,
@@ -55,10 +69,14 @@ extension NativeProvider {
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let isDir = itemTemplate.contentType?.conforms(to: .directory) == true
         let job = ProviderTransferProgress(domain, itemTemplate.filename, direction: .upload,
-            context: .init(parentID: itemTemplate.parentItemIdentifier.rawValue, operation: isDir ? "createFolder" : "create"))
+            context: .init(parentID: itemTemplate.parentItemIdentifier.rawValue, operation: isDir ? "createFolder" : "create",
+                           sourceUploadID: isDir ? nil : itemTemplate.itemIdentifier.rawValue))
         let origin = ProviderUploadOrigin()
         let key = ProviderPendingWrites.Key(domain: domain.identifier.rawValue, item: itemTemplate.itemIdentifier.rawValue)
-        ProviderPendingWrites.shared.insert(origin, for: key)
+        guard ProviderPendingWrites.shared.insert(origin, for: key, onlyIfIdle: true) else {
+            completionHandler(nil, [], false, NSFileProviderError(.serverUnreachable))
+            return job.progress
+        }
         let task = Task {
             defer { ProviderPendingWrites.shared.remove(origin, for: key) }
             do {
@@ -69,16 +87,26 @@ extension NativeProvider {
                     try Task.checkCancellation()
                 }
                 let dir = try self.url(for: itemTemplate.parentItemIdentifier, using: c)
+                job.setDestinationName(itemTemplate.parentItemIdentifier == .rootContainer ? "授权目录" : dir.lastPathComponent)
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename)
                 if itemTemplate.contentType?.conforms(to: .symbolicLink) == true { throw ProviderWriteError.fileType }
                 let receipt = try ProviderStorage.directory(domain)
                     .appendingPathComponent("create-" + ProviderStorage.key(itemTemplate.itemIdentifier.rawValue))
+                let state = receipt.appendingPathExtension("upload")
+                let interrupted = try? JSONDecoder().decode(InterruptedUpload.self, from: Data(contentsOf: state))
                 var remote = try await DAVFiles.metadata(at: target, credentials: c)
                 if let existing = remote {
                     let known = try self.item(existing, using: c)
                     let prior = try? JSONDecoder().decode(CreationReceipt.self, from: Data(contentsOf: receipt))
-                    let replayed = prior?.id == known.itemIdentifier.rawValue && prior?.version == known.itemVersion.contentVersion
-                    guard replayed || (options.contains(.mayAlreadyExist) && existing.isDirectory == isDir && (isDir || url == nil)) else {
+                    let replayed = try await prior?.acceptsReplay(id: known.itemIdentifier.rawValue, version: known.itemVersion.contentVersion,
+                        existing: existing, directory: isDir, contents: try url.map(checkedContents), credentials: c) == true
+                    if !replayed && !isDir, let interrupted, interrupted.target == target, let proof = interrupted.fingerprint {
+                        if let url, try await ManagedUpload.fingerprint(checkedContents(url)) != proof {
+                            throw try collision(existing, c)
+                        }
+                        remote = try await ManagedUpload.recover(interrupted, at: target, credentials: c)
+                        guard remote != nil else { throw NSFileProviderError(.serverUnreachable) }
+                    } else if !replayed && !(options.contains(.mayAlreadyExist) && existing.isDirectory == isDir && (isDir || url == nil)) {
                         throw try collision(existing, c)
                     }
                 } else if isDir {
@@ -86,8 +114,11 @@ extension NativeProvider {
                     try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
                                                     directory: dir, name: itemTemplate.filename)
                 } else if let url {
+                    if let interrupted { try await ManagedUpload.discardStaging(interrupted, credentials: c) }
                     remote = try await ManagedUpload.send(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
-                                                         credentials: c, beforeCommit: { try origin.beginCommit() }, progress: { job.update($0, $1) })
+                        credentials: c, beforeCommit: { try origin.beginCommit() }, checkpoint: { value in
+                            try JSONEncoder().encode(value).write(to: state, options: .atomic)
+                        }, progress: { job.update($0, $1) })
                 } else if options.contains(.mayAlreadyExist) {
                     job.finish()
                     completionHandler(nil, [], false, nil)
@@ -100,7 +131,9 @@ extension NativeProvider {
                     try Data().write(to: empty, options: .withoutOverwriting)
                     defer { try? FileManager.default.removeItem(at: empty) }
                     remote = try await ManagedUpload.send(file: empty, name: itemTemplate.filename, directory: dir, credentials: c,
-                                                         beforeCommit: { try origin.beginCommit() }, progress: { job.update($0, $1) })
+                        beforeCommit: { try origin.beginCommit() }, checkpoint: { value in
+                            try JSONEncoder().encode(value).write(to: state, options: .atomic)
+                        }, progress: { job.update($0, $1) })
                 }
                 if remote == nil { remote = try await ProviderDAVWrites.require(target, c) }
                 guard let remote else { throw ProviderWriteError.missingContents }
@@ -108,6 +141,7 @@ extension NativeProvider {
                 job.identify(result)
                 let savedReceipt = CreationReceipt(id: result.itemIdentifier.rawValue, version: result.itemVersion.contentVersion)
                 try JSONEncoder().encode(savedReceipt).write(to: receipt, options: .atomic)
+                try? FileManager.default.removeItem(at: state)
                 try ProviderLocalMetadata.update(itemTemplate, fields: fields, domain: domain, identifier: result.itemIdentifier)
                 let saved = try item(remote, using: c)
                 origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)

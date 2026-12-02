@@ -6,7 +6,8 @@ case "$app" in /*) ;; *) app="$PWD/$app" ;; esac
 cd "$(dirname "$0")/.."
 broker="$app/Contents/Library/LoginItems/123云盘.app"
 extension="$broker/Contents/PlugIns/KCloudProvider.appex"
-mkdir -p "$broker/Contents/MacOS" "$extension/Contents/MacOS"
+archive_service="$extension/Contents/XPCServices/ArchiveLaunch.xpc"
+mkdir -p "$broker/Contents/MacOS" "$extension/Contents/MacOS" "$archive_service/Contents/MacOS"
 python3 - "$extension" "$app" "$broker" <<'PY'
 import pathlib, plistlib, shutil, sys
 dest=pathlib.Path(sys.argv[1]); app=pathlib.Path(sys.argv[2])
@@ -28,8 +29,20 @@ info={'CFBundleDevelopmentRegion':'zh-Hans','CFBundleDisplayName':'123云盘','C
 # Finder's Locations sidebar reads its symbol from the extension, not the host icon.
 info['CFBundleIcons']={'CFBundlePrimaryIcon':{'CFBundleSymbolName':'externaldrive.badge.icloud'}}
 (dest/'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+archive_info = {
+    'CFBundleIdentifier': info['CFBundleIdentifier'] + '.bandizip',
+    'CFBundleExecutable': 'ArchiveLaunch', 'CFBundleName': 'MochiMount Bandizip',
+    'CFBundleVersion': host['CFBundleVersion'], 'CFBundlePackageType': 'XPC!',
+    'LSMinimumSystemVersion': '14.0', 'XPCService': {'ServiceType': 'Application'},
+}
+(dest/'Contents/XPCServices/ArchiveLaunch.xpc/Contents/Info.plist').write_bytes(plistlib.dumps(archive_info))
 PY
 shared=Sources/KCloudPlus
+swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -parse-as-library -module-name MochiMountArchiveLaunch \
+    "$shared/NativeProviderBridge.swift" NativeProvider/BandizipLauncher.swift \
+    NativeArchive/Main.swift -o "$archive_service/Contents/MacOS/ArchiveLaunch"
+codesign --force --sign "$signing_identity" --timestamp=none --options runtime "$archive_service"
+test "$(lipo -archs "$archive_service/Contents/MacOS/ArchiveLaunch")" = arm64
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -application-extension -parse-as-library -module-name KCloudFileProvider \
     -Xlinker -e -Xlinker _NSExtensionMain \
     "$shared"/{CacheDiskUsage,UploadEvidence,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVSharedTypes,DAVFiles,DAVProbe,Pan123WebDAV,LocalCacheDownload,ManagedUpload,NativeRetentionStore}.swift \

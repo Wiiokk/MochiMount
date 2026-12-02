@@ -9,6 +9,19 @@ struct UploadConfirmation: Codable, Equatable, Sendable {
     let modifiedAt: Date?
 }
 
+struct UploadFingerprint: Codable, Equatable, Sendable {
+    let bytes: Int64
+    let sha256: Data
+}
+
+/// Written before PUT starts and again before the non-overwriting MOVE.
+struct InterruptedUpload: Codable, Equatable, Sendable {
+    let attempt: UUID
+    let target: URL
+    var fingerprint: UploadFingerprint? = nil
+    var stagingETag: String? = nil
+}
+
 struct UploadCloudCheck: Codable, Equatable, Sendable {
     enum Result: String, Codable, Sendable { case matched, sizeOnly, changed, missing, unavailable }
     let result: Result

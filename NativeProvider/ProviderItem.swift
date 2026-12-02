@@ -51,7 +51,7 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     var typeAndCreator: NSFileProviderTypeAndCreator {local.typeAndCreator ?? NSFileProviderTypeAndCreator(type:0,creator:0)}
     var userInfo: [AnyHashable:Any]? {
         ["kcloudPinned": pinned, "kcloudCanRelease": itemIdentifier != .rootContainer && !pinned,
-         "kcloudFolder": entry.isDirectory]
+         "kcloudFolder": entry.isDirectory, "kcloudBandizipWritable": itemIdentifier != .rootContainer && !readOnly]
     }
     var itemVersion: NSFileProviderItemVersion {
         let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""

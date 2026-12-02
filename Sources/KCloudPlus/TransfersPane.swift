@@ -51,7 +51,7 @@ private enum TransferReadout {
             return job.isUpload ? "正在上传" : "正在下载"
         case .queued: return "等待中"
         case .paused: return "已暂停"
-        case .succeeded: return job.isUpload && job.uploadConfirmation != nil ? "云端已确认" : "已完成"
+        case .succeeded: return job.reviewTitle ?? (job.isUpload && job.uploadConfirmation != nil ? "云端已确认" : "已完成")
         case .failed: return job.isUpload ? "上传失败" : "下载失败"
         case .cancelled: return "已取消"
         }
@@ -266,6 +266,7 @@ struct TransferMeter: View {
     @Published var renaming: CloudTransferItem?
     @Published var removal: CloudTransferItem?
     @Published var clearingCompleted = false
+    @Published var batch: UploadBatch?
     @Published var newName = ""
 }
 
@@ -296,6 +297,17 @@ struct TransferMeter: View {
                     }
                 }
                 .padding(.vertical, 15).padding(.horizontal, 8)
+                if let batch = workspace.uploadBatches.first {
+                    Divider()
+                    HStack(spacing: 10) {
+                        Image(systemName: batch.needsAttentionCount > 0 ? "exclamationmark.icloud" : "square.stack.3d.up")
+                            .foregroundStyle(batch.needsAttentionCount > 0 ? Color.orange : Color.secondary)
+                        Text(batch.summary).font(.callout).monospacedDigit().lineLimit(1)
+                        Spacer(minLength: 5)
+                        Button("上传批次…") { local.batch = batch }.mochiSecondaryControl()
+                    }
+                    .mochiListToolbar()
+                }
                 Divider()
                 HStack {
                     Picker("筛选传输", selection: $local.filter) {
@@ -353,6 +365,12 @@ struct TransferMeter: View {
         }
         .mochiFeedback(local.selectedID)
         .onAppear { focusRequestedTransfer() }
+        .onChange(of: workspace.requestedUploadBatchID, initial: true) { _, id in
+            guard let id, let batch = workspace.uploadBatches.first(where: { $0.id == id }) else { return }
+            local.batch = batch
+            workspace.requestedUploadBatchID = nil
+        }
+        .sheet(item: $local.batch) { batch in UploadBatchSheet(workspace: workspace, batch: batch) }
         .onChange(of: workspace.requestedTransferID) { _, _ in focusRequestedTransfer() }
         .onChange(of: visible.map(\.id), initial: true) { _, ids in
             if let id = local.selectedID, ids.contains(id) { return }
@@ -458,8 +476,10 @@ struct TransferMeter: View {
                 }.frame(width: spacious ? 147 : 70)
             } else {
                 let confirmed = job.isUpload && job.uploadConfirmation != nil
-                Label(TransferReadout.label(job), systemImage: confirmed ? "checkmark.icloud" : statusSymbol(job.state))
-                    .font(.caption).foregroundStyle(job.state == .failed ? Color.red : (confirmed ? Workbench.verified : .secondary))
+                let symbol = confirmed ? "checkmark.icloud" : statusSymbol(job.state)
+                let tint: Color = job.state == .failed ? .red : (confirmed ? Workbench.verified : .secondary)
+                Label(TransferReadout.label(job), systemImage: job.needsFileReview ? "exclamationmark.icloud" : symbol)
+                    .font(.caption).foregroundStyle(job.needsFileReview ? Color.orange : tint)
             }
         }
         .padding(.vertical, 4).contentShape(Rectangle())
@@ -498,17 +518,16 @@ struct TransferMeter: View {
 
     @ViewBuilder private func uploadEvidence(_ job: CloudTransferItem) -> some View {
         if job.state == .succeeded {
-            let confirmation = job.uploadConfirmation
             let check = workspace.cloudUploadChecks[job.id]
             let checking = workspace.checkingUploadIDs.contains(job.id)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
-                    uploadConfirmationSummary(confirmation, check: check).fixedSize(horizontal: true, vertical: false)
+                    uploadConfirmationSummary(job, check: check).fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 2)
                     uploadCheckButton(job, checking: checking)
                 }
                 VStack(alignment: .leading, spacing: 7) {
-                    uploadConfirmationSummary(confirmation, check: check)
+                    uploadConfirmationSummary(job, check: check)
                     uploadCheckButton(job, checking: checking)
                 }
             }
@@ -518,13 +537,15 @@ struct TransferMeter: View {
         }
     }
 
-    private func uploadConfirmationSummary(_ original: UploadConfirmation?, check: UploadCloudCheck?) -> some View {
+    private func uploadConfirmationSummary(_ job: CloudTransferItem, check: UploadCloudCheck?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let original {
-                Label("云端已确认 · \(WorkspaceFormat.bytes(original.bytes))", systemImage: "checkmark.icloud")
+            if let original = job.uploadConfirmation {
+                let subject = job.hasConflictCopy ? "冲突副本已确认" : "云端已确认"
+                Label(subject + " · " + WorkspaceFormat.bytes(original.bytes), systemImage: "checkmark.icloud")
                     .font(.callout.weight(.semibold)).foregroundStyle(Workbench.verified)
                     .help("\(original.name) · \(original.bytes.formatted()) 字节")
-                Text(original.confirmedAt.formatted(date: .abbreviated, time: .shortened) + " · 服务端已返回最终文件及其大小")
+                Text(original.confirmedAt.formatted(date: .abbreviated, time: .shortened) + " · " + original.name)
+                    .lineLimit(2).truncationMode(.middle)
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Label("历史完成记录", systemImage: "clock").font(.callout.weight(.medium))

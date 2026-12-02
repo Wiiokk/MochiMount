@@ -149,12 +149,15 @@ final class ProviderPendingWrites: @unchecked Sendable {
     private var writes: [Key: [ObjectIdentifier: ProviderUploadOrigin]] = [:]
     private var deletes: [Key: Int] = [:]
 
-    func insert(_ write: ProviderUploadOrigin, for key: Key) {
-        let deleting = lock.withLock {
+    @discardableResult
+    func insert(_ write: ProviderUploadOrigin, for key: Key, onlyIfIdle: Bool = false) -> Bool {
+        let result: (registered: Bool, deleting: Bool) = lock.withLock {
+            if onlyIfIdle && writes[key]?.isEmpty == false { return (false, false) }
             writes[key, default: [:]][ObjectIdentifier(write)] = write
-            return deletes[key] != nil
+            return (true, deletes[key] != nil)
         }
-        if deleting { write.cancel() }
+        if result.deleting { write.cancel() }
+        return result.registered
     }
 
     func remove(_ write: ProviderUploadOrigin, for key: Key) {

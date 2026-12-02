@@ -197,7 +197,7 @@ enum DAVFiles {
         }
     }
 
-    private static func isStrongETag(_ value: String) -> Bool {
+    static func isStrongETag(_ value: String) -> Bool {
         // RFC 9110 entity tags have a quoted opaque value; weak validators cannot satisfy If-Match.
         let bytes = Array(value.utf8)
         return bytes.count >= 2 && bytes.first == 34 && bytes.last == 34
