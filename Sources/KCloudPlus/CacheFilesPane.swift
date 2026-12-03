@@ -62,13 +62,14 @@ final class CacheShelf: ObservableObject {
                 if generation == ticket { workingURL = nil; activeDownloadID = nil; operation = nil }
                 workspace?.finishCancelledDownloadIfActive(id: transferID, account: account, name: entry.name)
             }
+            let profile = model.savedProfile
             do {
                 let credentials = try model.accessCredentials()
                 let manager = LocalFileCache.shared
                 var opened: URL?
                 switch action {
                 case .open, .pin:
-                    let result = try await manager.obtain(entry, credentials: credentials, pin: action == .pin,
+                    let result = try await manager.obtain(entry, credentials: credentials, pin: action == .pin, transferID: transferID,
                         willDownload: { @MainActor [weak self] total in
                             guard let self, self.generation == ticket else { return }
                             self.activeDownloadID = transferID
@@ -81,7 +82,7 @@ final class CacheShelf: ObservableObject {
                         }) { [weak self] done, total in
                         Task { @MainActor [weak self] in
                             guard let self, self.generation == ticket, self.workingURL == entry.url else { return }
-                            self.bytesDone = max(self.bytesDone, done)
+                            self.bytesDone = done == 0 ? 0 : max(self.bytesDone, done)
                             self.totalBytes = total ?? self.totalBytes
                             if self.activeDownloadID == transferID {
                                 workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: .running,
@@ -113,8 +114,15 @@ final class CacheShelf: ObservableObject {
                 if action == .evict { message = "已释放该文件的本地副本。" }
                 await reload(model)
             } catch {
-                guard account == model.savedConnectionID, generation == ticket else { return }
                 let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+                if cancelled, workspace?.isPausingDownload(id: transferID, account: account) != true, let profile {
+                    // The transfer task is already cancelled; an independent cleanup can still acquire the per-item lock.
+                    await Task {
+                        try? await LocalFileCache.shared.discardPartial(transferID, url: entry.url, account: account,
+                                                                      endpoint: profile.endpoint, username: profile.username)
+                    }.value
+                }
+                guard account == model.savedConnectionID, generation == ticket else { return }
                 if activeDownloadID == transferID {
                     workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: cancelled ? .cancelled : .failed,
                                               bytesDone: bytesDone, totalBytes: totalBytes,

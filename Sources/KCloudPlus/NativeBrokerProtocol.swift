@@ -2,9 +2,10 @@ import Foundation
 
 struct NativeBrokerRequest: Codable, Sendable {
     enum Operation: String, Codable, Sendable {
+        case offlineReadiness, revealOfflineItem, retryOfflineItem
         case runtimeBuild
         case revealIssue, retryIssue, verifyUpload, inspectUploadCopies, releaseUploadCopies
-        case conflictLocations
+        case verificationTarget, conflictLocations
         case state, enable, configured, configure, disable, refresh, prune, diskUsage, activity, cancelDownload, open
     }
     let operation: Operation
@@ -18,6 +19,9 @@ struct NativeBrokerRequest: Codable, Sendable {
     var transferID: UUID?
     var revealConflict: Bool?
     var transferIDs: [UUID]?
+    var offlineFolder: String?
+    var offlineItem: String?
+    var refreshReadiness: Bool?
 }
 
 struct NativeBrokerReply: Codable, Sendable {
@@ -26,8 +30,10 @@ struct NativeBrokerReply: Codable, Sendable {
     var flag = false
     var diskUsage: CacheDiskUsage?
     var activity: Data?
+    var verificationTarget: FinderVerificationTarget?
     var uploadCheck: UploadCloudCheck?
     var uploadCopies: [UploadCopyResult]?
     var conflictLocations: ConflictLocations?
+    var offlineReadiness: FinderOfflineSnapshot?
     var error: String?
 }

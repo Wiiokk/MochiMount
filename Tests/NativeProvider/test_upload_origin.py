@@ -8,11 +8,14 @@ with tempfile.TemporaryDirectory(prefix="mochimount-origin-") as tmp:
     scratch = Path(tmp)
     executable = scratch / "checks"
     shared = ["DAVFiles", "DAVSharedTypes", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "LocalCacheDownload", "UploadEvidence",
-              "CacheDiskUsage", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "NativeRetentionStore"]
-    subprocess.run(["swiftc", "-parse-as-library", "-swift-version", "5",
-                    *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in shared),
-                    *map(str, sorted((repo / "NativeProvider").glob("*.swift"))),
-                    str(repo / "Tests/NativeProvider/UploadOriginChecks.swift"), "-o", str(executable)], check=True)
+              "CacheDiskUsage", "FinderOfflineReadiness", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "NativeRetentionStore"]
+    sources = [*(repo / "Sources/KCloudPlus" / (name + ".swift") for name in shared),
+               *sorted((repo / "NativeProvider").glob("*.swift"))]
+    for main, program in [("OfflineReadinessChecks", scratch / "readiness"), ("UploadOriginChecks", executable)]:
+        subprocess.run(["swiftc", "-parse-as-library", "-swift-version", "5", *map(str, sources),
+                        str(repo / "Tests/NativeProvider" / (main + ".swift")), "-o", str(program)], check=True)
+        if main == "OfflineReadinessChecks":
+            subprocess.run([program], check=True, timeout=30)
     server = subprocess.Popen(["/usr/bin/python3", str(repo / "Tests/Fixtures/upload_server.py")],
                               stdout=subprocess.PIPE, text=True)
     try:

@@ -59,6 +59,23 @@ struct ManagedUploadTests {
             return try await ManagedUpload.send(file: input, name: "file", directory: endpoint, credentials: credentials) { _, _ in }
         }
 
+        // A fresh GET detects same-size replacements even on servers with an unchanged opaque ETag.
+        let opaque = try await upload("stable-tag")
+        let stable = DAVAccessCredentials(endpoint: opaque.url.deletingLastPathComponent(), username: "fixture",
+                                          password: "fixture", connectionID: "fixture")
+        let source = try await ManagedUpload.fingerprint(input)
+        #expect(try await ManagedUpload.readback(opaque, credentials: stable) == source)
+        var overwrite = URLRequest(url: opaque.url)
+        overwrite.httpMethod = "PUT"
+        overwrite.httpBody = Data(repeating: 0x71, count: data.count)
+        _ = try await URLSession.shared.data(for: overwrite)
+        let differentBytes = try await ManagedUpload.readback(opaque, credentials: stable)
+        #expect(differentBytes.bytes == source.bytes && differentBytes.sha256 != source.sha256)
+        let raced = try await upload("changes-during-get")
+        let unstable = DAVAccessCredentials(endpoint: raced.url.deletingLastPathComponent(), username: "fixture",
+                                            password: "fixture", connectionID: "fixture")
+        await #expect(throws: DAVFileError.stale) { try await ManagedUpload.readback(raced, credentials: unstable) }
+
         let final = try await upload("normal")
         let confirmation = try #require(UploadConfirmation(final))
         #expect(confirmation.name == "file" && confirmation.bytes == data.count)

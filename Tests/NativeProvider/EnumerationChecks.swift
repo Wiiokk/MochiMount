@@ -35,6 +35,29 @@ import Foundation
         let file = try index.isKnownFile(firstChild.0)
         let folder = try index.isKnownFile(ids[0].0)
         precondition(file && !folder)
+        let checkIndex = NativeProviderIndex(account: "verification", base: base)
+        let otherAccount = NativeProviderIndex(account: "other", base: base)
+        let original = entry(endpoint.appendingPathComponent("original"), folder: false)
+        let stableID = try checkIndex.remember([original], endpoint: endpoint)[0].0
+        let proof = UploadFingerprint(bytes: 7, sha256: Data(repeating: 0x44, count: 32))
+        let oldTicket = try checkIndex.issueVerification(for: stableID)
+        let legacy = try checkIndex.consumeVerification(oldTicket, endpoint: endpoint)
+        precondition(legacy.baseline == nil)
+        try checkIndex.recordUpload(proof, for: stableID)
+        let moved = endpoint.appendingPathComponent("renamed")
+        let ticket = try checkIndex.issueVerification(for: stableID)
+        try checkIndex.relocate(stableID, to: moved, endpoint: endpoint)
+        do { _ = try otherAccount.consumeVerification(ticket, endpoint: endpoint); fatalError("ticket crossed accounts") } catch { }
+        let reopenedIndex = NativeProviderIndex(account: "verification", base: base)
+        let target = try reopenedIndex.consumeVerification(ticket, endpoint: endpoint)
+        precondition(target.remote == moved && target.previousPath == original.url && target.baseline?.fingerprint == proof)
+        do { _ = try checkIndex.consumeVerification(ticket, endpoint: endpoint); fatalError("ticket replayed") } catch { }
+        let expired = try checkIndex.issueVerification(for: stableID, now: Date(timeIntervalSince1970: 100))
+        do { _ = try checkIndex.consumeVerification(expired, endpoint: endpoint); fatalError("expired ticket accepted") } catch { }
+        try checkIndex.forget(stableID)
+        let reused = try checkIndex.remember([entry(moved, folder: false)], endpoint: endpoint)[0].0
+        let empty = try checkIndex.consumeVerification(checkIndex.issueVerification(for: reused), endpoint: endpoint)
+        precondition(empty.baseline == nil && empty.previousPath == nil)
         let anchor = try index.saveSnapshot(["a": "one"], in: .workingSet)
         let unchanged = try index.saveSnapshot(["a": "one"], in: .workingSet)
         precondition(anchor == unchanged)

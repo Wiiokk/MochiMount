@@ -45,7 +45,10 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
         } catch { reply("无法保存访达位置的钥匙串凭据。\((error as NSError).code)") }
     }
     func revoke(reply: @escaping (String?) -> Void) {
-        do { try NativeProviderVault.remove(domain:domain.identifier.rawValue); reply(nil) }
+        do {
+            try NativeProviderVault.remove(domain:domain.identifier.rawValue)
+            Task { await ProviderOfflineReadiness.shared.invalidate(domain); reply(nil) }
+        }
         catch { reply("无法撤销访达位置的钥匙串授权。\((error as NSError).code)") }
     }
 

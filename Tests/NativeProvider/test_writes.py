@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     # Keep Foundation's per-user recovery journals and metadata inside this test run.
     os.environ["CFFIXED_USER_HOME"] = str(root)
     issues = root / "issues"
-    broker_sources = ["CacheDiskUsage", "UploadEvidence", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "DAVProbe"]
+    broker_sources = ["CacheDiskUsage", "FinderOfflineReadiness", "UploadEvidence", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "DAVProbe"]
     subprocess.run(["swiftc", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in broker_sources),
                     *(str(repo / "NativeBroker" / (name + ".swift")) for name in ["DomainManager", "DomainActivity", "DomainIssues"]),

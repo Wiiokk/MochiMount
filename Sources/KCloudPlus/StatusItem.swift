@@ -8,6 +8,17 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     lazy var status = CloudStatusItem(cloud: cloud, workspace: workspace, show: { [weak self] page in
         self?.show(page)
     })
+    private var verificationWindows: [UUID: FinderVerificationWindow] = [:]
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let ticket = FinderVerificationTarget.ticket(from: url), verificationWindows[ticket] == nil else { continue }
+            verificationWindows[ticket] = FinderVerificationWindow(cloud: cloud, ticket: ticket) { [weak self] in
+                self?.verificationWindows.removeValue(forKey: ticket)
+            }
+        }
+    }
+
     private var maintenance: Task<Void, Never>?
     private var openMainWindow: (() -> Void)?
     private var awaitingMainWindow = false
@@ -33,7 +44,8 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         }
         status.install()
         cloud.start()
-        if !quietLogin {
+        // AppKit can deliver the Finder URL before didFinishLaunching. Keep its result window in front.
+        if !quietLogin && verificationWindows.isEmpty {
             presentMainWindow()
         } else if #unavailable(macOS 15.0) {
             // Sonoma can restore a window saved by an older release before didFinishLaunching.
@@ -60,9 +72,9 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         guard workspace.hasManagedWork else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "还有 MochiMount 传输正在处理"
-        alert.informativeText = "可以继续传输、保留上传任务下次接着处理，或取消任务后退出。"
+        alert.informativeText = "保留任务后，上传可在下次启动时恢复，暂停的下载可在传输队列中继续。"
         alert.addButton(withTitle: "继续传输").keyEquivalent = "\r"
-        alert.addButton(withTitle: "保留上传并退出")
+        alert.addButton(withTitle: "保留任务并退出")
         alert.addButton(withTitle: "取消传输并退出").hasDestructiveAction = true
         let choice = alert.runModal()
         guard choice == .alertSecondButtonReturn || choice == .alertThirdButtonReturn else { return .terminateCancel }
@@ -115,6 +127,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private let transfers = NSMenuItem()
     private let issues = NSMenuItem()
     private let uploadBatch = NSMenuItem()
+    private let offline = FinderOfflineMenu()
     private let extraCount = NSMenuItem()
     private let activeRows = (0..<3).map { _ in NSMenuItem() }
 
@@ -154,6 +167,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     }
 
     func remove() {
+        offline.close()
         observations.removeAll()
         dropTray.dismiss()
         guard let item else { return }
@@ -177,9 +191,12 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { render() }
     func menuWillOpen(_ menu: NSMenu) {
+        offline.open(cloud)
         dropTray.refreshMenu()
         workspace.refreshFinderActivity()
     }
+
+    func menuDidClose(_ menu: NSMenu) { offline.close() }
 
     private func prepareMenu() {
         menu.autoenablesItems = false
@@ -197,6 +214,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             row.isEnabled = false
             row.indentationLevel = 1
         }
+        add(offline.item, "文件夹离线状态", #selector(openStorage))
         add(issues, "同步问题", #selector(openIssues))
         add(uploadBatch, "上传批次", #selector(openUploadBatch))
         uploadBatch.image = NSImage(systemSymbolName: "tray.full", accessibilityDescription: nil)
@@ -223,6 +241,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
 
     private func render() {
         guard let button = item?.button else { return }
+        offline.configure(cloud)
         let running = workspace.jobs.filter { $0.state == .running }
         let count = running.count
         let problems = workspace.syncIssues.count
@@ -302,6 +321,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         mount.title = cloud.isMounted ? "停用访达位置…" : "启用访达位置"
     }
 
+    @objc private func openStorage() { show("storage") }
     @objc private func openOverview() { show("overview") }
     @objc private func openUploadBatch() {
         workspace.requestedUploadBatchID = workspace.uploadBatches.first?.id

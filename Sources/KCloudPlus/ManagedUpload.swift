@@ -70,6 +70,14 @@ enum ManagedUpload {
                      beforeCommit: @Sendable () throws -> Void = {},
                      checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
                      progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
+        try await sendRecorded(file: file, name: name, directory: directory, credentials: credentials, attempt: attempt,
+                               beforeCommit: beforeCommit, checkpoint: checkpoint, progress: progress).entry
+    }
+
+    static func sendRecorded(file: URL, name: String, directory: URL, credentials: DAVAccessCredentials, attempt: UUID = UUID(),
+                             beforeCommit: @Sendable () throws -> Void = {},
+                             checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
+                             progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> (entry: DAVEntry, proof: UploadFingerprint) {
         let destination: URL
         do { destination = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: name) }
         catch let error as Pan123WebDAV.NameError { throw ManagedUploadError.rename(error.localizedDescription) }
@@ -115,15 +123,13 @@ enum ManagedUpload {
             // Catch name conflicts early for servers such as 123 which report an unhelpful 500 from MOVE.
             phase = "复核目标名称"
             guard try await DAVFiles.metadata(at: destination, credentials: credentials) == nil else { throw DAVFileError.exists }
-            if let checkpoint {
-                phase = "记录云端确认依据"
-                let proof = try await fingerprint(file)
-                let current = try localMetadata(file)
-                guard proof.bytes == expected, current == original else { throw ManagedUploadError.changed }
-                journal.fingerprint = proof
-                journal.stagingETag = stagedTag
-                try await checkpoint(journal)
-            }
+            phase = "记录云端确认依据"
+            let proof = try await fingerprint(file)
+            let current = try localMetadata(file)
+            guard proof.bytes == expected, current == original else { throw ManagedUploadError.changed }
+            journal.fingerprint = proof
+            journal.stagingETag = stagedTag
+            try await checkpoint?(journal)
             try Task.checkCancellation()
             try beforeCommit()
 
@@ -151,7 +157,7 @@ enum ManagedUpload {
             } catch { throw ManagedUploadError.finalVerification(error.localizedDescription) }
             guard let verified, !verified.isDirectory, verified.size == expected else { throw ManagedUploadError.finalVerification(nil) }
             progress(expected, expected)
-            return verified
+            return (verified, proof)
         } catch {
             let originalError = diagnostic(error, at: phase)
             if stagingMayExist {
@@ -206,14 +212,20 @@ enum ManagedUpload {
 
     static func matches(_ remote: DAVEntry, proof: UploadFingerprint, credentials: DAVAccessCredentials) async throws -> Bool {
         guard !remote.isDirectory, remote.size == proof.bytes else { return false }
+        return try await readback(remote, credentials: credentials) == proof
+    }
+
+    static func readback(_ remote: DAVEntry, credentials: DAVAccessCredentials,
+                         progress: @escaping @Sendable (Int64, Int64?) -> Void = { _, _ in }) async throws -> UploadFingerprint {
+        guard !remote.isDirectory else { throw FileCacheError.notFile }
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
-        try await LocalCacheDownload.fetch(remote, credentials: credentials, to: temporary) { _, _ in }
-        guard try await fingerprint(temporary) == proof else { return false }
+        try await LocalCacheDownload.fetch(remote, credentials: credentials, to: temporary, progress: progress)
+        let proof = try await fingerprint(temporary)
         let final = try await DAVFiles.metadata(at: remote.url, credentials: credentials, timeout: 18)
-        guard let final, final.size == proof.bytes, final.etag == remote.etag,
+        guard let final, final.size == remote.size, final.etag == remote.etag,
               final.modifiedAt == remote.modifiedAt, !final.isDirectory else { throw DAVFileError.stale }
-        return true
+        return proof
     }
 
     static func fingerprint(_ file: URL) async throws -> UploadFingerprint {

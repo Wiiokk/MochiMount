@@ -72,6 +72,7 @@ struct CacheStorageBar: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         overview
+                        if let account, finderEnabled { FinderOfflineCard(account: account).id(account) }
                         recent
                     }
                     .frame(maxWidth: 930, alignment: .leading)

@@ -53,7 +53,7 @@ final class ProviderItem: NSObject, NSFileProviderItem {
         ["kcloudPinned": pinned, "kcloudCanRelease": itemIdentifier != .rootContainer && !pinned,
          "kcloudFolder": entry.isDirectory, "kcloudBandizipWritable": itemIdentifier != .rootContainer && !readOnly]
     }
-    var itemVersion: NSFileProviderItemVersion {
+    static func contentVersion(for entry: DAVEntry) -> Data {
         let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
         // A directory has its own child enumerator. Changes to the children must not invalidate
         // the directory's content version during a rename or empty-directory removal.
@@ -64,10 +64,13 @@ final class ProviderItem: NSObject, NSFileProviderItem {
             tag = String(tag.dropFirst(2))
         }
         let contentStamp = entry.isDirectory ? "directory" : [tag, ts, entry.size.map(String.init) ?? ""].joined(separator: "|")
-        let content = Data(SHA256.hash(data: Data(contentStamp.utf8)))
+        return Data(SHA256.hash(data: Data(contentStamp.utf8)))
+    }
+    var itemVersion: NSFileProviderItemVersion {
+        let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
         var meta = Data([filename,parentItemIdentifier.rawValue,String(capabilities.rawValue),String(contentPolicy.rawValue),String(pinned)].joined(separator:"|").utf8)
         if entry.isDirectory { meta.append(Data(ts.utf8)) }
         meta.append(local.digest)
-        return NSFileProviderItemVersion(contentVersion:content,metadataVersion:Data(SHA256.hash(data:meta)))
+        return NSFileProviderItemVersion(contentVersion:Self.contentVersion(for: entry),metadataVersion:Data(SHA256.hash(data:meta)))
     }
 }

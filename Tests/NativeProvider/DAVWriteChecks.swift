@@ -50,14 +50,19 @@ import Foundation
             try await ManagedUpload.send(file: b, name: source.name, directory: root, credentials: c) { _,_ in }
             throw Check.mismatch("name conflict")
         } catch DAVFileError.exists { }
-        let updated = try await ProviderDAVWrites.replace(source, to: source.url, contents: b, c, warning: { _ in print("Backup retained") }, progress: { _,_ in })
-        try expect(updated.size == 65_811, "edit size")
+        let newProof = try await ManagedUpload.fingerprint(b)
+        var committedProof: UploadFingerprint?
+        let updated = try await ProviderDAVWrites.replace(source, to: source.url, contents: b, c,
+            record: { _, proof in committedProof = proof }, warning: { _ in print("Backup retained") }, progress: { _,_ in })
+        try expect(updated.size == 65_811 && committedProof == newProof, "edit size and original fingerprint")
         let local = work.appendingPathComponent("downloaded")
         try await LocalCacheDownload.fetch(updated, credentials: c, to: local) { _,_ in }
         try expect(try Data(contentsOf: local) == Data(contentsOf: b), "edit content")
         print("Updated data verified")
         let copy = try await ProviderDAVWrites.saveConflict(file: a, preferred: source.name, parent: root, c: c) { _, _ in }
-        let replayed = try await ProviderDAVWrites.saveConflict(file: a, preferred: source.name, parent: root, c: c) { _, _ in }
+        let replayed = try await ProviderDAVWrites.saveConflict(file: a, preferred: source.name, parent: root, c: c,
+            record: { _, proof in committedProof = proof }) { _, _ in }
+        try expect(try await ManagedUpload.fingerprint(a) == committedProof, "conflict replay fingerprint")
         try expect(copy.url == replayed.url && copy.size == source.size, "idempotent conflict copy")
         try await ProviderDAVWrites.delete(copy, recursive: false, c)
         let recoveryName = "KCloud-Recovery-" + UUID().uuidString.lowercased()

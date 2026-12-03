@@ -10,6 +10,7 @@ struct UploadConfirmation: Codable, Equatable, Sendable {
 }
 
 struct UploadFingerprint: Codable, Equatable, Sendable {
+    var hex: String { sha256.map { String(format: "%02x", $0) }.joined() }
     let bytes: Int64
     let sha256: Data
 }
@@ -42,4 +43,29 @@ struct UploadCopyResult: Codable, Equatable, Sendable {
     let state: State
     var bytes: Int64 = 0
     var message: String? = nil
+}
+
+struct UploadBaseline: Codable, Equatable, Sendable {
+    let fingerprint: UploadFingerprint
+    let uploadedAt: Date
+}
+
+/// A Finder action registers a one-time ticket with its own domain. Only the ticket travels in the launch URL.
+struct FinderVerificationTarget: Codable, Sendable {
+    let remote: URL
+    let baseline: UploadBaseline?
+    let previousPath: URL?
+    let firstMovedAt: Date?
+    let lastMovedAt: Date?
+
+    static func launchURL(ticket: UUID) -> URL {
+        URL(string: "mochimount://verify/" + ticket.uuidString)!
+    }
+
+    static func ticket(from url: URL) -> UUID? {
+        guard url.scheme?.lowercased() == "mochimount", url.host == "verify",
+              url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
+              url.pathComponents.count == 2 else { return nil }
+        return UUID(uuidString: url.lastPathComponent)
+    }
 }

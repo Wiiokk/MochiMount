@@ -14,7 +14,9 @@ enum NativeRetention {
         switch action {
         case "keep", "unkeep":
             let ancestors = try index.ancestors(of: id)
-            try store.set(id, pinned: action == "keep")
+            let entry = try? index.cachedEntry(for: id)?.entry
+            try store.set(id, pinned: action == "keep", name: entry?.name, isDirectory: entry?.isDirectory)
+            await ProviderOfflineReadiness.shared.invalidate(domain)
             if ancestors.count > 1 { try await manager.signalEnumerator(for: ancestors[1]) }
             try await manager.signalEnumerator(for: .workingSet)
             if action == "keep" { try await manager.requestDownloadForItem(withIdentifier: id) }
@@ -91,6 +93,15 @@ extension NativeProvider: NSFileProviderCustomAction {
                 let prefix = "app.kcloudplus."
                 guard actionIdentifier.rawValue.hasPrefix(prefix) else { throw CocoaError(.featureUnsupported) }
                 let action = String(actionIdentifier.rawValue.dropFirst(prefix.count))
+                if action == "verifyCloudFile" {
+                    guard itemIdentifiers.count == 1, let id = itemIdentifiers.first else { throw CocoaError(.featureUnsupported) }
+                    let ticket = try index.issueVerification(for: id)
+                    try Task.checkCancellation()
+                    try await openVerificationWindow(ticket)
+                    progress.completedUnitCount = progress.totalUnitCount
+                    completionHandler(nil)
+                    return
+                }
                 if let archive = BandizipArchive(rawValue: action) {
                     guard try !isReadOnly() else { throw CocoaError(.fileWriteNoPermission) }
                     try Task.checkCancellation()

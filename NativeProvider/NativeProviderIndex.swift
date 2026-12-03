@@ -102,6 +102,20 @@ final class NativeProviderIndex: @unchecked Sendable {
         try database { try remote(path($0, id: id), endpoint: endpoint) }
     }
 
+    /// Match an observed remote listing without enrolling new items in Finder's working set.
+    func offlineChildIDs(in directory: URL, parent: NSFileProviderItemIdentifier, endpoint: URL) throws -> [String: NSFileProviderItemIdentifier] {
+        try database { db in
+            let name = try key(directory, endpoint: endpoint)
+            guard try path(db, id: parent) == name else { throw DAVFileError.stale }
+            let prefix = name.isEmpty ? "" : name + "/"
+            let result = try rows(db, """
+                SELECT substr(path,length(?)+1),id FROM nodes
+                WHERE entry<>'' AND substr(path,1,length(?))=? AND instr(substr(path,length(?)+1),'/')=0
+                """, [prefix, prefix, prefix, prefix])
+            return Dictionary(result.map { ($0[0], NSFileProviderItemIdentifier($0[1])) }, uniquingKeysWith: { a, _ in a })
+        }
+    }
+
     func remember(_ entries: [DAVEntry], endpoint: URL, completeDirectory: URL? = nil) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
         try database { db in
             var result: [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] = []
@@ -197,12 +211,68 @@ final class NativeProviderIndex: @unchecked Sendable {
         }
     }
 
+    private func verificationTables(_ db: OpaquePointer) throws {
+        let sql = """
+            CREATE TABLE IF NOT EXISTS uploadIdentity(nodeID TEXT PRIMARY KEY, baseline TEXT, originalPath TEXT, firstMove REAL, lastMove REAL);
+            CREATE TRIGGER IF NOT EXISTS discardUploadIdentity AFTER DELETE ON nodes BEGIN DELETE FROM uploadIdentity WHERE nodeID=OLD.id; END;
+            CREATE TABLE IF NOT EXISTS verifyTickets(token TEXT PRIMARY KEY, nodeID TEXT NOT NULL, issued REAL NOT NULL);
+            """
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw storageError }
+    }
+
+    func recordUpload(_ proof: UploadFingerprint, for id: NSFileProviderItemIdentifier) throws {
+        let value = UploadBaseline(fingerprint: proof, uploadedAt: Date())
+        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        try database { db in
+            try verificationTables(db)
+            _ = try path(db, id: id)
+            _ = try rows(db, "INSERT INTO uploadIdentity(nodeID,baseline) VALUES(?,?) ON CONFLICT(nodeID) DO UPDATE SET baseline=excluded.baseline", [id.rawValue, json])
+        }
+    }
+
+    func issueVerification(for id: NSFileProviderItemIdentifier, now: Date = Date()) throws -> UUID {
+        try database { db in
+            try verificationTables(db)
+            guard let entry = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first,
+                  try !JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory else { throw NSFileProviderError(.noSuchItem) }
+            _ = try rows(db, "DELETE FROM verifyTickets WHERE issued < ?", [String(now.addingTimeInterval(-600).timeIntervalSince1970)])
+            let token = UUID()
+            _ = try rows(db, "INSERT INTO verifyTickets VALUES(?,?,?)", [token.uuidString, id.rawValue, String(now.timeIntervalSince1970)])
+            return token
+        }
+    }
+
+    func consumeVerification(_ token: UUID, endpoint: URL, now: Date = Date()) throws -> FinderVerificationTarget {
+        try database { db in
+            try verificationTables(db)
+            guard let row = try rows(db, """
+                SELECT n.path,u.baseline,u.originalPath,u.firstMove,u.lastMove FROM verifyTickets t
+                JOIN nodes n ON n.id=t.nodeID LEFT JOIN uploadIdentity u ON u.nodeID=n.id
+                WHERE t.token=? AND t.issued>=?
+                """, [token.uuidString, String(now.addingTimeInterval(-600).timeIntervalSince1970)]).first else { throw NSFileProviderError(.noSuchItem) }
+            _ = try rows(db, "DELETE FROM verifyTickets WHERE token=?", [token.uuidString])
+            return try FinderVerificationTarget(remote: remote(row[0], endpoint: endpoint),
+                baseline: row[1].isEmpty ? nil : JSONDecoder().decode(UploadBaseline.self, from: Data(row[1].utf8)),
+                previousPath: row[2].isEmpty ? nil : remote(row[2], endpoint: endpoint),
+                firstMovedAt: Double(row[3]).map(Date.init(timeIntervalSince1970:)),
+                lastMovedAt: Double(row[4]).map(Date.init(timeIntervalSince1970:)))
+        }
+    }
+
     func relocate(_ id: NSFileProviderItemIdentifier, to url: URL, endpoint: URL) throws {
         try database { db in
             let old = try path(db,id:id)
             let new = try key(url,endpoint:endpoint)
             guard !old.isEmpty, !new.isEmpty, old != new, !new.hasPrefix(old + "/") else { throw DAVFileError.invalidPath }
             _ = try rows(db,"DELETE FROM nodes WHERE path=? OR substr(path,1,length(?))=?",[new,new+"/",new+"/"])
+            try verificationTables(db)
+            let date = String(Date().timeIntervalSince1970)
+            _ = try rows(db, """
+                INSERT INTO uploadIdentity(nodeID,originalPath,firstMove,lastMove)
+                SELECT id,path,?,? FROM nodes WHERE path=? OR substr(path,1,length(?))=?
+                ON CONFLICT(nodeID) DO UPDATE SET originalPath=coalesce(originalPath,excluded.originalPath),
+                    firstMove=coalesce(firstMove,excluded.firstMove), lastMove=excluded.lastMove
+                """, [date,date,old,old+"/",old+"/"])
             _ = try rows(db,"UPDATE nodes SET path=? || substr(path,length(?)+1) WHERE path=? OR substr(path,1,length(?))=?",
                          [new,old,old,old+"/",old+"/"])
         }

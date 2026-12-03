@@ -94,6 +94,7 @@ extension NativeProvider {
                     .appendingPathComponent("create-" + ProviderStorage.key(itemTemplate.itemIdentifier.rawValue))
                 let state = receipt.appendingPathExtension("upload")
                 let interrupted = try? JSONDecoder().decode(InterruptedUpload.self, from: Data(contentsOf: state))
+                var uploadedProof: UploadFingerprint?
                 var remote = try await DAVFiles.metadata(at: target, credentials: c)
                 if let existing = remote {
                     let known = try self.item(existing, using: c)
@@ -105,6 +106,7 @@ extension NativeProvider {
                             throw try collision(existing, c)
                         }
                         remote = try await ManagedUpload.recover(interrupted, at: target, credentials: c)
+                        uploadedProof = proof
                         guard remote != nil else { throw NSFileProviderError(.serverUnreachable) }
                     } else if !replayed && !(options.contains(.mayAlreadyExist) && existing.isDirectory == isDir && (isDir || url == nil)) {
                         throw try collision(existing, c)
@@ -115,10 +117,12 @@ extension NativeProvider {
                                                     directory: dir, name: itemTemplate.filename)
                 } else if let url {
                     if let interrupted { try await ManagedUpload.discardStaging(interrupted, credentials: c) }
-                    remote = try await ManagedUpload.send(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
+                    let upload = try await ManagedUpload.sendRecorded(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
                         credentials: c, beforeCommit: { try origin.beginCommit() }, checkpoint: { value in
                             try JSONEncoder().encode(value).write(to: state, options: .atomic)
                         }, progress: { job.update($0, $1) })
+                    remote = upload.entry
+                    uploadedProof = upload.proof
                 } else if options.contains(.mayAlreadyExist) {
                     job.finish()
                     completionHandler(nil, [], false, nil)
@@ -130,15 +134,18 @@ extension NativeProvider {
                     let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                     try Data().write(to: empty, options: .withoutOverwriting)
                     defer { try? FileManager.default.removeItem(at: empty) }
-                    remote = try await ManagedUpload.send(file: empty, name: itemTemplate.filename, directory: dir, credentials: c,
+                    let upload = try await ManagedUpload.sendRecorded(file: empty, name: itemTemplate.filename, directory: dir, credentials: c,
                         beforeCommit: { try origin.beginCommit() }, checkpoint: { value in
                             try JSONEncoder().encode(value).write(to: state, options: .atomic)
                         }, progress: { job.update($0, $1) })
+                    remote = upload.entry
+                    uploadedProof = upload.proof
                 }
                 if remote == nil { remote = try await ProviderDAVWrites.require(target, c) }
                 guard let remote else { throw ProviderWriteError.missingContents }
                 let result = try item(remote, using: c)
                 job.identify(result)
+                if let uploadedProof { try index.recordUpload(uploadedProof, for: result.itemIdentifier) }
                 let savedReceipt = CreationReceipt(id: result.itemIdentifier.rawValue, version: result.itemVersion.contentVersion)
                 try JSONEncoder().encode(savedReceipt).write(to: receipt, options: .atomic)
                 try? FileManager.default.removeItem(at: state)
@@ -223,7 +230,10 @@ extension NativeProvider {
                     guard !strict, hasContent, let newContents else { throw ProviderWriteError.versionChanged }
                     let copy = try await ProviderDAVWrites.saveConflict(file: checkedContents(newContents), preferred: target.lastPathComponent,
                                                                        parent: target.deletingLastPathComponent(), c: c,
-                                                                       beforeCommit: { try origin.beginCommit() },
+                                                                       record: { entry, proof in
+                                                                           let id = try self.item(entry, using: c).itemIdentifier
+                                                                           try self.index.recordUpload(proof, for: id)
+                                                                       }, beforeCommit: { try origin.beginCommit() },
                                                                        progress: { job.update($0, $1) })
                     let conflict = try item(copy, using: c)
                     job.savedConflict(conflict)
@@ -240,7 +250,10 @@ extension NativeProvider {
                 if hasContent {
                     guard let newContents else { throw ProviderWriteError.missingContents }
                     result = try await ProviderDAVWrites.replace(current, to: target, contents: checkedContents(newContents), c,
-                                                                 recovery: { job.checkpoint($0) }, beforeCommit: { try origin.beginCommit() },
+                                                                 record: { _, proof in
+                                                                     do { try self.index.recordUpload(proof, for: id) }
+                                                                     catch { job.setWarning("新版本已提交，但本机未能保存上传指纹。") }
+                                                                 }, recovery: { job.checkpoint($0) }, beforeCommit: { try origin.beginCommit() },
                                                                  warning: { job.setWarning($0) }, progress: { job.update($0, $1) })
                 } else if moving {
                     result = try await ProviderDAVWrites.rename(current, to: target, c)

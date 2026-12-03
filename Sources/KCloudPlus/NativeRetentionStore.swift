@@ -10,6 +10,8 @@ struct NativeRetentionStore {
         let identifier: String
         var pinned: Bool
         var accessed: Date
+        var name: String?
+        var isDirectory: Bool?
     }
     private let directory: URL
     private static let lock = NSLock()
@@ -43,17 +45,33 @@ struct NativeRetentionStore {
             })
         }
     }
+    func readinessPins() throws -> [Record] {
+        try Self.lock.withLock {
+            let files: [URL]
+            do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+            return try files.compactMap { file in
+                try Task.checkCancellation()
+                guard file.pathExtension == "json" else { return nil }
+                let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
+                return record.pinned && record.isDirectory != false ? record : nil
+            }
+        }
+    }
+
     func policy(for id: NSFileProviderItemIdentifier) -> NSFileProviderContentPolicy {
         if isPinned(id) { return .downloadEagerlyAndKeepDownloaded }
         return id == .rootContainer ? .downloadLazily : .inherited
     }
     func recordAccess(_ id: NSFileProviderItemIdentifier) { try? set(id, pinned: nil) }
-    func set(_ id: NSFileProviderItemIdentifier, pinned: Bool?) throws {
+    func set(_ id: NSFileProviderItemIdentifier, pinned: Bool?, name: String? = nil, isDirectory: Bool? = nil) throws {
         try Self.lock.withLock {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             var item = record(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
             item.accessed = clock()
             if let pinned { item.pinned = pinned }
+            if let name { item.name = name }
+            if let isDirectory { item.isDirectory = isDirectory }
             try JSONEncoder().encode(item).write(to: file(id), options: .atomic)
         }
     }

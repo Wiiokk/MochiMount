@@ -52,8 +52,7 @@ private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @un
     let remote: DAVEntry
     let progress: @Sendable (Int64, Int64?) -> Void
     // Accessed on the serial URLSession delegate queue.
-    private var redirects = 0
-    private var leftOrigin = false
+    private var redirects = DAVContentRequest()
     private var byteObservation: NSKeyValueObservation?
     private var observedTask: URLSessionTask?
     private let progressLock = NSLock()
@@ -87,34 +86,15 @@ private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @un
     }
 
     func request(_ address: URL, authenticated: Bool) -> URLRequest {
-        var request = URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = "GET"
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if authenticated {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
-            if let tag = remote.etag, tag.utf8.count >= 2, tag.hasPrefix("\""), tag.hasSuffix("\""),
-               tag.utf8.dropFirst().dropLast().allSatisfy({ $0 == 33 || (35...126).contains($0) || $0 >= 128 }) {
-                request.setValue(tag, forHTTPHeaderField: "If-Match")
-            }
-        }
-        return request
+        DAVContentRequest.get(address, authorization: authenticated ? auth : nil, etag: remote.etag)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest proposed: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        redirects += 1
-        guard redirects <= 5, let url = proposed.url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
-              parts.user == nil, parts.password == nil, parts.fragment == nil, parts.host?.isEmpty == false else {
+        guard let url = proposed.url, let authenticated = redirects.follow(url, under: endpoint) else {
             completionHandler(nil); return
         }
-        if !leftOrigin, (try? DAVFiles.validateTarget(url, under: endpoint)) != nil {
-            completionHandler(request(url, authenticated: true))
-        } else if parts.scheme?.lowercased() == "https" {
-            leftOrigin = true
-            completionHandler(request(url, authenticated: false))
-        } else {
-            completionHandler(nil)
-        }
+        completionHandler(request(url, authenticated: authenticated))
     }
 
     // download(for:) owns the completion handler and does not deliver didWriteData.
@@ -131,5 +111,38 @@ private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @un
                 self.progress(task.countOfBytesReceived, self.remote.size ?? (expected >= 0 ? expected : nil))
             }
         }
+    }
+}
+
+/// Rebuild GETs at each hop so a signed CDN URL never receives WebDAV credentials.
+struct DAVContentRequest {
+    private var count = 0
+    private var leftOrigin = false
+
+    mutating func follow(_ url: URL, under endpoint: URL) -> Bool? {
+        count += 1
+        guard count <= 5, let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              parts.user == nil, parts.password == nil, parts.fragment == nil, parts.host?.isEmpty == false else { return nil }
+        if !leftOrigin, (try? DAVFiles.validateTarget(url, under: endpoint)) != nil { return true }
+        guard parts.scheme?.lowercased() == "https" else { return nil }
+        leftOrigin = true
+        return false
+    }
+
+    static func strongTag(_ value: String?) -> String? {
+        guard let value, value.utf8.count >= 2, value.hasPrefix("\""), value.hasSuffix("\""),
+              value.utf8.dropFirst().dropLast().allSatisfy({ $0 == 33 || (35...126).contains($0) || $0 >= 128 }) else { return nil }
+        return value
+    }
+
+    static func get(_ address: URL, authorization: String?, etag: String?) -> URLRequest {
+        var request = URLRequest(url: address, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "GET"
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let authorization {
+            request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            request.setValue(strongTag(etag), forHTTPHeaderField: "If-Match")
+        }
+        return request
     }
 }

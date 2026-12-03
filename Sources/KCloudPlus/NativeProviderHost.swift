@@ -71,6 +71,16 @@ import Foundation
     static func prune(account: String, maxAgeHours: Int, reserveGiB: Int = 0) async throws {
         _ = try await send(.init(operation: .prune, account: account, maxAgeHours: maxAgeHours, reserveGiB: reserveGiB))
     }
+    static func offlineReadiness(account: String, refresh: Bool) async throws -> FinderOfflineSnapshot {
+        guard let snapshot = try await send(.init(operation: .offlineReadiness, account: account, refreshReadiness: refresh)).offlineReadiness else {
+            throw CloudFailure("访达尚未返回文件夹离线状态。")
+        }
+        return snapshot
+    }
+    static func offlineTarget(account: String, folder: String, item: String, retry: Bool) async throws {
+        _ = try await send(.init(operation: retry ? .retryOfflineItem : .revealOfflineItem, account: account,
+                                 offlineFolder: folder, offlineItem: item))
+    }
     static func diskUsage(account: String) async throws -> CacheDiskUsage? {
         try await send(.init(operation: .diskUsage, account: account)).diskUsage
     }
@@ -91,6 +101,13 @@ import Foundation
         }
         return pair
     }
+    static func verificationTarget(account: String, ticket: UUID) async throws -> FinderVerificationTarget {
+        guard let target = try await send(.init(operation: .verificationTarget, account: account, transferID: ticket)).verificationTarget else {
+            throw CloudFailure("访达未返回选中的文件。")
+        }
+        return target
+    }
+
     static func checkUpload(account: String, id: UUID) async throws -> UploadCloudCheck {
         guard let result = try await send(.init(operation: .verifyUpload, account: account, transferID: id)).uploadCheck else {
             throw CloudFailure("访达未返回核对结果。")

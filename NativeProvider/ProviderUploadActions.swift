@@ -1,8 +1,19 @@
+import AppKit
 import Darwin
 import FileProvider
 import Foundation
 
 extension ProviderService {
+    func verificationTarget(ticket: String, reply: @escaping (Data?, String?) -> Void) {
+        do {
+            guard let id = UUID(uuidString: ticket) else { throw CocoaError(.fileReadInvalidFileName) }
+            let account = domain.identifier.rawValue
+            let endpoint = try NativeProviderVault.read(domain: account).endpoint
+            let target = try NativeProviderIndex(account: account).consumeVerification(id, endpoint: endpoint)
+            reply(try JSONEncoder().encode(target), nil)
+        } catch { reply(nil, "找不到本次校验请求，请在访达中重新选择文件。") }
+    }
+
     func conflictLocations(identifier: String, reply: @escaping (Data?, String?) -> Void) {
         do {
             guard let id = UUID(uuidString: identifier),
@@ -119,5 +130,20 @@ private enum ProviderUploadCopies {
             catch { results.append(.init(id: id, state: .protected, message: error.localizedDescription)) }
         }
         return results
+    }
+}
+
+extension NativeProvider {
+    func openVerificationWindow(_ ticket: UUID) async throws {
+        var host = Bundle.main.bundleURL
+        while host.pathComponents.count > 1 {
+            host.deleteLastPathComponent()
+            if host.pathExtension == "app", Bundle(url: host)?.bundleIdentifier == "app.kcloudplus.desktop" {
+                let link = FinderVerificationTarget.launchURL(ticket: ticket)
+                _ = try await NSWorkspace.shared.open([link], withApplicationAt: host, configuration: .init())
+                return
+            }
+        }
+        throw CocoaError(.executableNotLoadable)
     }
 }

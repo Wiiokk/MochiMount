@@ -678,7 +678,7 @@ struct TransferMeter: View {
         }
         if job.canRetry {
             if !job.isUpload {
-                Button("重新下载") { workspace.retry(job.id) }.controlSize(.small)
+                Button("重试下载") { workspace.retry(job.id) }.controlSize(.small)
             } else if inMenu {
                 retryCommands(job).disabled(readOnly)
             } else {

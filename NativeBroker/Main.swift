@@ -34,6 +34,11 @@ struct CloudFailure: LocalizedError {
         let account = request.account
         guard !account.isEmpty else { throw CloudFailure("缺少访达账号标识。") }
         switch request.operation {
+        case .offlineReadiness:
+            response.offlineReadiness = try await DomainManager.offlineReadiness(account: account, refresh: request.refreshReadiness == true)
+        case .revealOfflineItem, .retryOfflineItem:
+            guard let folder = request.offlineFolder, let item = request.offlineItem else { throw CloudFailure("缺少离线项目标识。") }
+            try await DomainManager.offlineTarget(account: account, folder: folder, item: item, retry: request.operation == .retryOfflineItem)
         case .runtimeBuild: response.runtimeBuild = try await DomainManager.runtimeBuild(account: account)
         case .state:
             let state = try await DomainManager.state(account: account)
@@ -51,6 +56,11 @@ struct CloudFailure: LocalizedError {
         case .prune: try await DomainManager.prune(account: account, maxAgeHours: FinderCacheRetention.validated(request.maxAgeHours), reserveGiB: CacheDiskPressure.validated(request.reserveGiB))
         case .diskUsage: response.diskUsage = try await DomainManager.diskUsage(account: account)
         case .activity: response.activity = try await DomainManager.activity(account: account)
+        case .verificationTarget:
+            guard let ticket = request.transferID else { throw CloudFailure("缺少本次校验请求。") }
+            response.verificationTarget = try await DomainManager.providerResponse(account: account) { proxy, reply in
+                proxy.verificationTarget(ticket: ticket.uuidString, reply: reply)
+            }
         case .verifyUpload:
             guard let id = request.transferID else { throw CloudFailure("缺少上传记录标识。") }
             response.uploadCheck = try await DomainManager.checkUpload(account: account, id: id)

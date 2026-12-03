@@ -75,10 +75,10 @@ enum DAVFileError: LocalizedError, Equatable {
 
 /// All resource addresses stay within the account's configured DAV collection.
 enum DAVFiles {
-    static func list(endpoint: URL, username: String, password: String, directory: URL, timeout: TimeInterval = 90) async throws -> [DAVEntry] {
+    static func list(endpoint: URL, username: String, password: String, directory: URL, timeout: TimeInterval = 90, requireComplete: Bool = false) async throws -> [DAVEntry] {
         let response = try await perform("PROPFIND", endpoint: endpoint, target: directory, username: username, password: password,
             headers: ["Depth": "1"], body: properties(["resourcetype", "getcontentlength", "creationdate", "getlastmodified", "getetag"]), timeout: timeout)
-        return try parseListing(response.body, directory: response.url, endpoint: endpoint)
+        return try parseListing(response.body, directory: response.url, endpoint: endpoint, requireComplete: requireComplete)
     }
 
     static func quota(endpoint: URL, username: String, password: String) async throws -> DAVQuota {
@@ -350,18 +350,24 @@ enum DAVFiles {
             etag: properties["getetag"]?.stringValue)
     }
 
-    static func parseListing(_ data: Data, directory: URL, endpoint: URL) throws -> [DAVEntry] {
+    static func parseListing(_ data: Data, directory: URL, endpoint: URL, requireComplete: Bool = false) throws -> [DAVEntry] {
         let current = try pathComponents(directory)
         let dates = DAVDates()
         var entries: [DAVEntry] = []
         var seen = Set<String>()
         var foundCollection = false
         for response in try responses(data) {
-            guard let url = resourceURL(response, directory: directory, endpoint: endpoint) else { continue }
+            guard let url = resourceURL(response, directory: directory, endpoint: endpoint) else {
+                if requireComplete { throw DAVFileError.malformed }
+                continue
+            }
             let parts = try pathComponents(url)
             let isSelf = parts == current
-            guard isSelf || (parts.count == current.count + 1 && parts.starts(with: current)) else { continue }
-            if !isSelf, let code = statusCode(response), [403, 404, 410].contains(code) { continue }
+            guard isSelf || (parts.count == current.count + 1 && parts.starts(with: current)) else {
+                if requireComplete { throw DAVFileError.malformed }
+                continue
+            }
+            if !requireComplete, !isSelf, let code = statusCode(response), [403, 404, 410].contains(code) { continue }
             let item = try entry(url: url, name: parts.last ?? "/", properties: successfulProperties(response), dates: dates)
             if isSelf {
                 guard item.isDirectory else { throw DAVProbeError.notDirectory }
@@ -369,6 +375,7 @@ enum DAVFiles {
                 continue
             }
             if seen.insert(item.name).inserted { entries.append(item) }
+            else if requireComplete { throw DAVFileError.malformed }
         }
         guard foundCollection else { throw DAVFileError.malformed }
         return entries

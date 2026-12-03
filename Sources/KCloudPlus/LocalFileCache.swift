@@ -59,7 +59,7 @@ actor LocalFileCache {
         var validated: Date
     }
 
-    func obtain(_ entry: DAVEntry, credentials: DAVAccessCredentials, pin: Bool = false,
+    func obtain(_ entry: DAVEntry, credentials: DAVAccessCredentials, pin: Bool = false, transferID: UUID? = nil,
                 willDownload: (@Sendable (Int64?) async -> Void)? = nil,
                 progress: @escaping @Sendable (Int64, Int64?) -> Void = { _, _ in }) async throws -> URL {
         let directory = try location(entry.url, credentials)
@@ -102,11 +102,18 @@ actor LocalFileCache {
         defer { _ = Darwin.unlink(temporary.path) }
         await willDownload?(current.size)
         try Task.checkCancellation()
-        try await LocalCacheDownload.fetch(current, credentials: credentials, to: temporary, progress: progress)
+        if let transferID {
+            try await ResumableDownload.fetch(current, credentials: credentials,
+                                              checkpoint: DownloadCheckpoint(directory: directory, transfer: transferID),
+                                              to: temporary, progress: progress)
+        } else {
+            try await LocalCacheDownload.fetch(current, credentials: credentials, to: temporary, progress: progress)
+        }
         guard chmod(temporary.path, 0o400) == 0 else { throw FileCacheError.unavailable }
         let digest = try await hashFile(temporary)
         guard let confirmed = try await DAVFiles.metadata(at: entry.url, credentials: credentials),
-              !confirmed.isDirectory, consistent(current, confirmed) else { throw FileCacheError.remoteChanged }
+              !confirmed.isDirectory, consistent(current, confirmed),
+              transferID == nil || current.etag == nil || current.etag == confirmed.etag else { throw FileCacheError.remoteChanged }
         try Task.checkCancellation()
 
         // Editors can replace a file while the network operation is in flight. Keep it if its content changed.
@@ -214,6 +221,15 @@ actor LocalFileCache {
         _ = try await obtain(entry, credentials: credentials, pin: true)
     }
 
+    func discardPartial(_ id: UUID, url: URL, account: String, endpoint: URL, username: String) async throws {
+        let directory = accountDirectory(account: account, endpoint: endpoint, username: username)
+            .appendingPathComponent(try itemKey(url, under: endpoint), isDirectory: true)
+        guard existingDirectory(directory) else { return }
+        let lock = try await lockDirectory(directory)
+        defer { release(lock) }
+        DownloadCheckpoint(directory: directory, transfer: id).clear()
+    }
+
     func evict(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws {
         let directory = try location(entry.url, credentials)
         guard existingDirectory(directory) else { return }
@@ -308,7 +324,8 @@ actor LocalFileCache {
                 }
                 for member in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
                     let name = member.lastPathComponent
-                    if name.hasPrefix("incoming-"), UUID(uuidString: String(name.dropFirst(9))) != nil,
+                    let incoming = name.hasPrefix("incoming-") && UUID(uuidString: String(name.dropFirst(9))) != nil
+                    if incoming || (member.pathExtension == "part" && DownloadCheckpoint.transferID(for: member) != nil),
                        let status = fileStat(member) {
                         allocation.add(status, as: .protected)
                     } else if name.hasPrefix("version-"), UUID(uuidString: String(name.dropFirst(8))) != nil, existingDirectory(member) {
@@ -339,6 +356,15 @@ actor LocalFileCache {
                 guard let lock = try tryLock(directory) else { continue }
                 defer { release(lock) }
                 cleanInterruptedDownloads(directory)
+                for item in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                    guard let id = DownloadCheckpoint.transferID(for: item), let info = fileStat(item) else { continue }
+                    let checkpoint = DownloadCheckpoint(directory: directory, transfer: id)
+                    let modified = fileStat(checkpoint.part)?.st_mtimespec.tv_sec ?? info.st_mtimespec.tv_sec
+                    if clock().timeIntervalSince1970 - Double(modified) > 7 * Self.lifetime
+                        || threshold > 0 && (availableSpace(directory) ?? .max) < threshold {
+                        checkpoint.clear()
+                    }
+                }
                 guard let status = try? currentStatus(directory), let expiry = status.expiresAt else { continue }
                 if expiry <= clock() || threshold > 0 && (availableSpace(directory) ?? .max) < threshold {
                     candidates.append((directory, status.lastAccess))

@@ -39,9 +39,10 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self.reply(404)
         size = len(data) + (1 if self.path.startswith("/bad-size/") else 0)
+        tag = '"opaque"' if key.startswith("/stable-tag/") else etag(data)
         self.reply(207, f"""<d:multistatus xmlns:d="DAV:"><d:response>
           <d:href>{escape(self.path)}</d:href><d:propstat><d:prop><d:resourcetype/>
-          <d:getcontentlength>{size}</d:getcontentlength><d:getetag>{etag(data)}</d:getetag>
+          <d:getcontentlength>{size}</d:getcontentlength><d:getetag>{tag}</d:getetag>
           </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
           </d:response></d:multistatus>""".encode())
 
@@ -104,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/slow-count":
                 return self.reply(200, str(received.get("slow", 0)).encode())
             value = objects.get(self.resource())
+            if value and self.resource().startswith("/changes-during-get/"):
+                objects[self.resource()] = b"z" * len(value)
         self.reply(404 if value is None else 200, value or b"")
 
     def log_message(self, *_):

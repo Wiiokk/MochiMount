@@ -2,10 +2,12 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 from urllib.parse import urlsplit
+import base64
+import hashlib
 import os
 import time
 
-state = {"version": 1, "gets": 0, "break_length": False}
+state = {"version": 1, "gets": 0, "break_length": False, "ranges": []}
 lock = Lock()
 
 
@@ -35,6 +37,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/gets":
             return self.reply(200, str(state["gets"]).encode())
+        if self.path == "/ranges":
+            return self.reply(200, ",".join(map(str, state["ranges"])).encode())
         if self.path.startswith("/dav/"):
             with lock:
                 v, broken = state["version"], state["break_length"]
@@ -47,6 +51,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             body = bytes([v]) * (1024 * 1024 if not broken else 15)
+            if self.path.startswith("/dav/resume"):
+                self.ranged_body(body, v)
+                return
             self.send_response(200)
             if not self.path.endswith("/unknown"):
                 self.send_header("Content-Length", str(len(body)))
@@ -62,6 +69,31 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         self.reply(404)
+
+    def ranged_body(self, body, version):
+        request = self.headers.get("Range")
+        offset = int(request[6:-1]) if request else 0
+        with lock:
+            state["ranges"].append(offset)
+        partial = request and not self.path.endswith("ignore")
+        start = offset if partial else 0
+        self.send_response(206 if partial else 200)
+        self.send_header("ETag", f'"v{version}"')
+        if partial:
+            advertised = offset + 1 if self.path.endswith("wrong-start") else offset
+            self.send_header("Content-Range", f"bytes {advertised}-{len(body)-1}/{len(body)}")
+        else:
+            self.send_header("Content-MD5", base64.b64encode(hashlib.md5(body).digest()).decode())
+        self.send_header("Content-Length", str(len(body) - start))
+        self.end_headers()
+        if (partial and self.path.endswith("corrupt")) or (self.path.endswith("bad-full") and len(state["ranges"]) > 1):
+            body = bytes([version + 1]) * len(body)
+        try:
+            for i in range(start, len(body), 32768):
+                self.wfile.write(body[i:i + 32768])
+                time.sleep(0.012)
+        except OSError:
+            pass
 
     def do_POST(self):
         with lock:

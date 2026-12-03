@@ -366,6 +366,7 @@ final class WorkspaceModel: ObservableObject {
         var waiters: [CheckedContinuation<Void, Never>] = []
     }
     private var downloads: [DownloadKey: DownloadLifetime] = [:]
+    private var discardedDownloads: [DownloadKey: Task<Void, Never>] = [:]
     private var meters: [TransferSampleKey: TransferRateMeter] = [:]
     private var rateHistory = TransferRateHistory()
     private var listing: Task<Void, Never>?
@@ -413,7 +414,7 @@ final class WorkspaceModel: ObservableObject {
                 } else if item.state == .running || item.state == .queued {
                     item.state = .failed
                     item.message = item.isUpload ? "上次运行已结束。请核对云端目标后点击重试。" :
-                        "上次下载已中断，可在文件浏览或离线库中重新下载。"
+                        "上次下载已中断。重试时会检查可用的断点。"
                 }
                 return item
             }
@@ -647,6 +648,7 @@ final class WorkspaceModel: ObservableObject {
             managed[index].message = intent == .pause ? "正在暂停并清理上传暂存…" : "正在取消并清理上传暂存…"
             runner?.cancel()
         case .queued, .paused:
+            if intent == .cancel && !row.isUpload { discardPartial(for: managed[index]) }
             managed[index].state = intent == .pause ? .paused : .cancelled
             managed[index].message = intent == .pause ? "已暂停等待中的任务。" : "已取消任务。"
         default: return
@@ -680,6 +682,15 @@ final class WorkspaceModel: ObservableObject {
 
     private func restartDownload(_ item: CloudTransferItem) {
         guard let entry = item.downloadEntry else { return }
+        let key = DownloadKey(account: item.account, id: item.id)
+        if let cleanup = discardedDownloads[key] {
+            Task {
+                await cleanup.value
+                guard let index = managedIndex(item.id), managed[index].canRetry || managed[index].canResume else { return }
+                restartDownload(managed[index])
+            }
+            return
+        }
         if !cache.perform(item.pinAfterDownload == true ? .pin : .open, entry: entry, model: cloud,
                           workspace: self, resuming: item.id) {
             update(item.id) { $0.message = "应用离线库正在处理另一项操作。请完成该操作后再继续。" }
@@ -694,6 +705,7 @@ final class WorkspaceModel: ObservableObject {
             saveHiddenFinder()
         } else {
             rememberAppUploads([item])
+            discardPartial(for: item)
             managed.removeAll { $0.id == id && $0.account == item.account }
             saveHistory()
         }
@@ -745,8 +757,11 @@ final class WorkspaceModel: ObservableObject {
                 guard !cloud.savedReadOnly else { throw CloudFailure("已启用只读模式。") }
                 let c = try cloud.accessCredentials()
                 guard c.connectionID == job.account else { throw CloudFailure("原连接已更改。") }
-                let final = try await uploadOrRecover(job, file: file, directory: dir, credentials: c, attempt: attempt)
+                let upload = try await uploadOrRecover(job, file: file, directory: dir, credentials: c, attempt: attempt)
+                let final = upload.entry
                 let confirmation = UploadConfirmation(final)
+                try AppUploadBaselines().save(upload.proof, remote: final.url, account: c.connectionID,
+                                              at: confirmation?.confirmedAt ?? Date())
                 update(job.id) { item in
                     item.state = .succeeded
                     item.totalBytes = final.size
@@ -789,11 +804,12 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func uploadOrRecover(_ job: CloudTransferItem, file: URL, directory: URL,
-                                 credentials: DAVAccessCredentials, attempt: UUID) async throws -> DAVEntry {
+                                 credentials: DAVAccessCredentials, attempt: UUID) async throws -> (entry: DAVEntry, proof: UploadFingerprint) {
         if let journal = job.interruptedUpload {
             let target = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: job.name)
             if journal.target == target {
-                if let committed = try await ManagedUpload.recover(journal, at: target, credentials: credentials) { return committed }
+                if let committed = try await ManagedUpload.recover(journal, at: target, credentials: credentials),
+                   let proof = journal.fingerprint { return (committed, proof) }
             } else {
                 try await ManagedUpload.discardStaging(journal, credentials: credentials)
             }
@@ -820,7 +836,7 @@ final class WorkspaceModel: ObservableObject {
         return try await sendUpload(job: job, file: source, directory: directory, credentials: credentials, attempt: attempt)
     }
 
-    private func sendUpload(job: CloudTransferItem, file: URL, directory: URL, credentials: DAVAccessCredentials, attempt: UUID) async throws -> DAVEntry {
+    private func sendUpload(job: CloudTransferItem, file: URL, directory: URL, credentials: DAVAccessCredentials, attempt: UUID) async throws -> (entry: DAVEntry, proof: UploadFingerprint) {
         let (samples, producer) = AsyncStream<(Int64, Int64)>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let observer = Task {
             for await (done, total) in samples {
@@ -831,9 +847,9 @@ final class WorkspaceModel: ObservableObject {
                 }
             }
         }
-        let final: DAVEntry
+        let final: (entry: DAVEntry, proof: UploadFingerprint)
         do {
-            final = try await ManagedUpload.send(file: file, name: job.name, directory: directory, credentials: credentials,
+            final = try await ManagedUpload.sendRecorded(file: file, name: job.name, directory: directory, credentials: credentials,
                 attempt: attempt, checkpoint: { journal in
                     try await self.persistUploadCheckpoint(journal, job: job.id, account: job.account)
                 }) { done, total in producer.yield((done, total)) }
@@ -876,12 +892,13 @@ final class WorkspaceModel: ObservableObject {
             managed.insert(CloudTransferItem(id: id, name: name, state: .running, direction: "download", account: key), at: 0)
             index = 0
         }
-        managed[index].bytesDone = max(managed[index].bytesDone, bytesDone)
+        // A server can ignore Range and send the whole file. Its new 200 response resets progress.
+        managed[index].bytesDone = state == .running && bytesDone == 0 ? 0 : max(managed[index].bytesDone, bytesDone)
         if let totalBytes, totalBytes >= 0 { managed[index].totalBytes = totalBytes }
         if let entry { managed[index].downloadEntry = entry }
         if let pin { managed[index].pinAfterDownload = pin }
         managed[index].state = paused ? .paused : state
-        if paused { managed[index].message = "已暂停。继续时将重新请求文件。" }
+        if paused { managed[index].message = "已暂停。继续时会核对云端版本，有可用断点时接着下载。" }
         else if !message.isEmpty { managed[index].message = message }
         if state == .running, downloads[transfer] == nil { downloads[transfer] = DownloadLifetime() }
         if existing == nil || state != .running { saveHistory() }
@@ -921,6 +938,21 @@ final class WorkspaceModel: ObservableObject {
         downloads[key]?.cancel = nil
         if downloads[key]?.stop == nil { downloads[key]?.stop = intent }
         action?()
+    }
+
+    func isPausingDownload(id: UUID, account: String) -> Bool {
+        downloads[DownloadKey(account: account, id: id)]?.stop == .pause
+    }
+
+    private func discardPartial(for item: CloudTransferItem) {
+        guard let entry = item.downloadEntry, let profile = cloud.savedProfile, item.account == profile.credentialID else { return }
+        let key = DownloadKey(account: item.account, id: item.id)
+        guard discardedDownloads[key] == nil else { return }
+        discardedDownloads[key] = Task {
+            try? await LocalFileCache.shared.discardPartial(item.id, url: entry.url, account: item.account,
+                                                           endpoint: profile.endpoint, username: profile.username)
+            discardedDownloads[key] = nil
+        }
     }
 
     private func releaseDownload(_ key: DownloadKey) {
