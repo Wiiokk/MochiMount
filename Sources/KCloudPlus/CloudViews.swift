@@ -18,13 +18,14 @@ struct CloudEvent: Identifiable, Equatable, Sendable {
 }
 
 private enum CloudPage: String, Identifiable {
-    case files, offline, transfers, issues, storage, overview, connection, advanced, diagnostics
+    case trash, files, offline, transfers, issues, storage, overview, connection, advanced, diagnostics
     var id: Self { self }
     var name: String {
         switch self {
         case .files: "应用文件浏览器"
         case .offline: "应用离线副本"
         case .transfers: "传输队列"
+        case .trash: "最近删除"
         case .issues: "同步问题"
         case .storage: "本机存储"
         case .overview: "我的云盘"
@@ -38,6 +39,7 @@ private enum CloudPage: String, Identifiable {
         case .files: "folder"
         case .offline: "internaldrive"
         case .transfers: "arrow.up.arrow.down"
+        case .trash: "trash"
         case .issues: "exclamationmark.bubble"
         case .storage: "externaldrive"
         case .overview: "externaldrive.fill"
@@ -135,6 +137,8 @@ private enum CloudPage: String, Identifiable {
                              showUploadChecks: showUploadChecks)
         case .transfers:
             TransfersPane(workspace: workspace, readOnly: model.savedReadOnly, showFiles: { navigation.page = .files })
+        case .trash:
+            FinderTrashPane(model: model).id(String(model.nativeFinderEnabled) + (model.savedConnectionID ?? ""))
         case .issues:
             SyncIssuesPane(workspace: workspace, isConfigured: model.isConfigured, openConnection: { navigation.page = .connection })
         case .storage:
@@ -209,6 +213,7 @@ private enum CloudPage: String, Identifiable {
                 Section {
                     sidebarItem(.files)
                     sidebarItem(.offline)
+                    sidebarItem(.trash)
                     sidebarItem(.storage)
                     sidebarItem(.diagnostics)
                 } header: { sidebarHeading("辅助工具") }
@@ -292,7 +297,7 @@ private enum CloudPage: String, Identifiable {
                     .accessibilityLabel("WebDAV 账号").disabled(model.isMounted)
             }
             settingRule
-            field("应用密码", hint: model.isConfigured ? "沿用同一服务器和账号时可留空。" : "在 123 云盘网页版打开“工具中心 → 第三方挂载 → 添加应用”，复制生成的应用密码。") {
+            field("应用密码", hint: model.authorizationFailureDate != nil ? "重新输入应用密码即可恢复当前访达位置及待传输项目。" : model.isConfigured ? "沿用同一服务器和账号时可留空。" : "在 123 云盘网页版打开“工具中心 → 第三方挂载 → 添加应用”，复制生成的应用密码。") {
                 HStack(spacing: 8) {
                     Group {
                         if navigation.revealPassword {
@@ -318,7 +323,7 @@ private enum CloudPage: String, Identifiable {
                         .font(.callout).foregroundStyle(Workbench.accent)
                 }
                 Spacer()
-                Button("测试并保存") { navigation.revealPassword = false; model.saveAndTest() }
+                Button(model.authorizationFailureDate == nil ? "测试并保存" : "重新验证并连接") { navigation.revealPassword = false; model.saveAndTest() }
                     .buttonStyle(MochiButtonStyle())
             }
             .padding(.vertical, 12)

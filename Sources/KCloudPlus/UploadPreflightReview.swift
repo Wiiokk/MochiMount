@@ -3,15 +3,32 @@ import SwiftUI
 
 @MainActor
 final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject {
-    enum Phase { case scanning, review, delivering, done }
+    enum Phase { case scanning, review, differences, delivering, done }
 
     private static var active: [ObjectIdentifier: DropPreflightPresenter] = [:]
+    private static var terminating = false
+    static var hasActiveDelivery: Bool { active.values.contains { $0.phase == .delivering } }
+
+    static func stopForQuit() async {
+        terminating = true
+        let sessions = Array(active.values)
+        let pending = sessions.compactMap(\.task)
+        sessions.forEach { $0.stop() }
+        for task in pending { await task.value }
+    }
+
     @Published private(set) var phase = Phase.scanning
     @Published private(set) var stopped = false
     @Published var plan: UploadPreflight?
     @Published private(set) var detail = ""
     @Published private(set) var delivered: [URL] = []
     @Published private(set) var errors: [String] = []
+    @Published var differenceID: UUID?
+    @Published private(set) var comparisonBusy = false
+    @Published var comparisonError: String?
+    @Published private(set) var updatedFolders: [URL] = []
+    @Published private(set) var updatedCount = 0
+    @Published private(set) var createdDirectoryCount = 0
     let destination: URL
     let domainRoot: URL
     let account: String
@@ -30,7 +47,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
     }
 
     static func present(sources: [URL], destination: URL, domainRoot: URL, account: String, workspace: WorkspaceModel) {
-        guard !sources.isEmpty else { return }
+        guard !terminating, !sources.isEmpty else { return }
         let session = DropPreflightPresenter(sources: sources, destination: destination, domainRoot: domainRoot,
                                              account: account, workspace: workspace)
         active[ObjectIdentifier(session)] = session
@@ -85,6 +102,8 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
 
     func close() { window?.close() }
 
+    func stopComparison() { task?.cancel() }
+
     func stop() {
         stopped = true
         task?.cancel()
@@ -100,43 +119,149 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         plan?.items[index].selected = selected
     }
 
-    func deliver() {
-        guard phase == .review, let plan else { return }
-        let selected = plan.items.filter { $0.selected && $0.canSelect }
-        guard !selected.isEmpty, selected.allSatisfy({ plan.nameProblem(for: $0) == nil }) else { return }
+    func showDifferences(_ id: UUID) {
+        guard phase == .review, let plan, let i = plan.items.firstIndex(where: { $0.id == id }),
+              let name = plan.items[i].existingFolderName else { return }
+        let row = plan.items[i]
+        differenceID = id
+        phase = .differences
+        comparisonError = nil
+        guard row.update == nil else { return }
+        comparisonBusy = true
+        detail = "正在读取云端目录…"
+        task = Task {
+            do {
+                try plan.validateDestination(forUpdate: row)
+                try await workspace.validateDropDomain(account: account, root: domainRoot)
+                let c = try workspace.dropCredentials(account: account)
+                let path = try DropDestinations.components(of: destination, in: domainRoot)
+                let url = try (path + [name]).reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: $0, name: $1) }
+                let root = try await ProviderDAVWrites.require(url, c)
+                let diff = try await FolderUpdate.compare(row, root: root) { folder in
+                    try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password,
+                                            directory: folder, requireComplete: true)
+                }
+                try Task.checkCancellation()
+                self.plan?.items[i].update = diff
+            } catch { comparisonError = error.localizedDescription }
+            comparisonBusy = false
+            finishTask()
+        }
+    }
+
+    func finishComparison(keep: Bool) {
+        guard !comparisonBusy, let index = plan?.items.firstIndex(where: { $0.id == differenceID }) else { return }
+        if !keep { plan?.items[index].update = nil }
+        if keep, plan?.items[index].update?.selected.isEmpty == true { plan?.items[index].selected = false }
+        if keep, plan?.items[index].update?.selected.isEmpty == false { plan?.items[index].selected = true }
+        phase = .review
+        differenceID = nil
+        comparisonError = nil
+    }
+
+    func selectDifference(_ path: String, selected: Bool) {
+        guard !comparisonBusy, let i = plan?.items.firstIndex(where: { $0.id == differenceID }),
+              let j = plan?.items[i].update?.entries.firstIndex(where: { $0.path == path }),
+              plan?.items[i].update?.entries[j].canSelect == true else { return }
+        plan?.items[i].update?.entries[j].selected = selected
+    }
+
+    func verifyDifference(_ path: String) {
+        guard !comparisonBusy, let i = plan?.items.firstIndex(where: { $0.id == differenceID }),
+              let row = plan?.items[i], let update = row.update,
+              let j = update.entries.firstIndex(where: { $0.path == path }) else { return }
+        comparisonBusy = true
+        comparisonError = nil
+        detail = "正在核对 “\(path)” 的云端内容…"
+        task = Task {
+            do {
+                let c = try workspace.dropCredentials(account: account)
+                let verified = try await update.verify(update.entries[j], source: row, credentials: c)
+                try Task.checkCancellation()
+                plan?.items[i].update?.entries[j] = verified
+            } catch { comparisonError = path + " · " + error.localizedDescription }
+            comparisonBusy = false
+            finishTask()
+        }
+    }
+
+    func deliver(confirmingReplacements: Bool = false) {
+        guard !Self.terminating, phase == .review, let plan else { return }
+        let selected = plan.items.filter { $0.selected && $0.canSelect && $0.update?.selected.isEmpty != true }
+        guard !selected.isEmpty, selected.allSatisfy({ plan.nameProblem(for: $0) == nil }),
+              confirmingReplacements || !selected.contains(where: { $0.update?.selected.contains(where: { $0.kind == .changed }) == true }) else { return }
         phase = .delivering
         task = Task {
+            let batch = UUID()
             do {
                 try await workspace.validateDropDomain(account: account, root: domainRoot)
                 for (index, row) in selected.enumerated() {
                     try Task.checkCancellation()
-                    detail = "正在准备 \(index + 1)/\(selected.count) · \(row.name)"
+                    detail = "正在准备 \(index + 1)/\(selected.count) · \(row.outputName)"
                     do {
-                        let url = try await plan.deliver(row) { [self] in
-                            try await workspace.validateDropDomain(account: account, root: domainRoot)
+                        if let update = row.update {
+                            let c = try workspace.dropCredentials(account: account)
+                            try plan.validateDestination(forUpdate: row)
+                            let authorize: @Sendable () async throws -> Void = { [self] in
+                                try await workspace.validateDropDomain(account: account, root: domainRoot)
+                                try plan.validateDestination(forUpdate: row)
+                            }
+                            await ProviderRecovery.recover(c, authorize: authorize)
+                            try await update.deliver(source: row, credentials: c, validate: authorize, announce: { path in
+                                self.detail = "正在更新 " + row.outputName + "/" + path
+                            }, completed: { result in
+                                let folder = self.destination.appendingPathComponent(row.outputName, isDirectory: true)
+                                if !self.updatedFolders.contains(folder) { self.updatedFolders.append(folder) }
+                                switch result {
+                                case .directory: self.createdDirectoryCount += 1
+                                case .file(let path, let entry, let proof):
+                                    self.updatedCount += 1
+                                    do { try self.workspace.recordFolderUpdate(entry, proof: proof, batch: batch, account: self.account) }
+                                    catch { self.errors.append(path + " 已提交，但保存上传指纹失败。") }
+                                }
+                            }, report: { self.errors.append($0) })
+                        } else {
+                            let url = try await plan.deliver(row) { [self] in
+                                try await workspace.validateDropDomain(account: account, root: domainRoot)
+                            }
+                            delivered.append(url)
                         }
-                        delivered.append(url)
                     } catch is CancellationError { throw CancellationError() }
-                    catch { errors.append("\(row.name) · \(error.localizedDescription)") }
+                    catch { errors.append("\(row.outputName) · \(error.localizedDescription)") }
                 }
-                detail = "已交给访达同步 \(delivered.count) 项"
+                detail = deliverySummary
                 let excluded = plan.items.count - selected.count
-                if excluded > 0 { detail += "，跳过 \(excluded) 项" }
-                if !errors.isEmpty { detail += "，失败 \(errors.count) 项" }
+                if excluded > 0 { detail += "，跳过 \(excluded) 个顶层项目" }
+                if !errors.isEmpty { detail += "，\(errors.count) 条提示" }
             } catch {
-                detail = error is CancellationError ? "已停止。已交给访达同步 \(delivered.count) 项。" : error.localizedDescription
+                detail = error is CancellationError ? "已停止。"+deliverySummary : error.localizedDescription
+            }
+            if updatedCount + createdDirectoryCount > 0 {
+                workspace.refresh()
+                try? await NativeProviderHost.refresh(account: account)
             }
             workspace.refreshFinderActivity()
             phase = .done
             finishTask()
         }
     }
+
+    private var deliverySummary: String {
+        var parts: [String] = []
+        if !delivered.isEmpty { parts.append("已交给访达同步 \(delivered.count) 项") }
+        if updatedCount > 0 { parts.append("云端已更新 \(updatedCount) 个文件") }
+        if createdDirectoryCount > 0 { parts.append("已创建 \(createdDirectoryCount) 个云端文件夹") }
+        return parts.isEmpty ? "本次未提交项目" : parts.joined(separator: "，")
+    }
+
 }
 
 private struct UploadPreflightReview: View {
     @ObservedObject var session: DropPreflightPresenter
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+
+    @ViewState private var confirmsReplacement = false
 
     private var folders: [String] {
         ["123云盘"] + session.destination.standardizedFileURL.pathComponents
@@ -174,6 +299,18 @@ private struct UploadPreflightReview: View {
             controls
         }
         .background(Workbench.background)
+        .alert("确认替换所选的云端文件？", isPresented: $confirmsReplacement) {
+            Button("取消", role: .cancel) { }
+            Button("替换并投递", role: .destructive) { session.deliver(confirmingReplacements: true) }
+        } message: {
+            Text("已勾选替换 \(replacementCount) 个文件。提交时将再次核对原件内容。云端已变化的文件将跳过并报告。")
+        }
+    }
+
+    private var replacementCount: Int {
+        session.plan?.items.filter { $0.canSelect && $0.selected }.reduce(0) {
+            $0 + ($1.update?.selected.filter { $0.kind == .changed }.count ?? 0)
+        } ?? 0
     }
 
     private var destinationHeader: some View {
@@ -227,14 +364,20 @@ private struct UploadPreflightReview: View {
                     }.padding(.horizontal, 16)
                 }
             }
+        case .differences:
+            if let row = session.plan?.items.first(where: { $0.id == session.differenceID }) {
+                FolderUpdateReview(row: row, session: session)
+            }
         case .done:
             VStack(alignment: .leading, spacing: 11) {
-                let success = !session.delivered.isEmpty && session.errors.isEmpty
+                let success = (!session.delivered.isEmpty || session.updatedCount + session.createdDirectoryCount > 0) && session.errors.isEmpty
                 Label(session.detail, systemImage: success ? "checkmark.seal.fill" : "info.circle")
                     .font(.headline).foregroundStyle(success ? Workbench.verified : Workbench.ink).textSelection(.enabled)
-                if !session.delivered.isEmpty {
-                    Text("云端确认结果可在传输队列查看。").foregroundStyle(.secondary)
-                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(session.delivered) }
+                if !session.delivered.isEmpty || session.updatedCount > 0 {
+                    Text("文件的云端确认结果可在传输队列查看。").foregroundStyle(.secondary)
+                }
+                if !session.delivered.isEmpty || !session.updatedFolders.isEmpty {
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(session.delivered + session.updatedFolders) }
                         .buttonStyle(MochiButtonStyle())
                 }
                 if !session.errors.isEmpty {
@@ -264,10 +407,22 @@ private struct UploadPreflightReview: View {
                 Button("取消") { session.close() }.keyboardShortcut(.cancelAction)
                     .mochiSecondaryControl()
                 if let plan = session.plan, session.phase == .review {
-                    let selected = plan.items.filter { $0.canSelect && $0.selected }
-                    Button { session.deliver() } label: { Label("投递 \(selected.count) 项", systemImage: "tray.and.arrow.down") }
+                    let selected = plan.items.filter { $0.canSelect && $0.selected && $0.update?.selected.isEmpty != true }
+                    Button {
+                        if replacementCount > 0 { confirmsReplacement = true } else { session.deliver() }
+                    } label: { Label("投递 \(selected.count) 项", systemImage: "tray.and.arrow.down") }
                         .keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
                         .disabled(selected.isEmpty || selected.contains { plan.nameProblem(for: $0) != nil })
+                }
+            case .differences:
+                if session.comparisonBusy {
+                    Button("取消检查") { session.stopComparison() }.mochiSecondaryControl()
+                } else {
+                    Button("另存为副本") { session.finishComparison(keep: false) }.mochiSecondaryControl()
+                    if let row = session.plan?.items.first(where: { $0.id == session.differenceID }), let update = row.update {
+                        Button("采用所选差异（\(update.selected.count)）") { session.finishComparison(keep: true) }
+                            .keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
+                    }
                 }
             case .delivering:
                 Button("停止后续投递") { session.stop() }.buttonStyle(MochiButtonStyle()).disabled(session.stopped)
@@ -299,7 +454,17 @@ private struct UploadPreflightReview: View {
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                     }
                 }
-                if row.selected && row.canSelect {
+                if let name = row.existingFolderName, row.canSelect {
+                    Button(row.update == nil ? "比较并更新已有文件夹…" : "查看投递差异…") { session.showDifferences(row.id) }
+                        .buttonStyle(.link)
+                    if let update = row.update {
+                        Text("更新“" + name + "” · 已选 \(update.selected.count) 项").font(.caption).foregroundStyle(.secondary)
+                        if let problem = plan.nameProblem(for: row) {
+                            Label(problem, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if row.selected && row.canSelect && row.update == nil {
                     HStack(spacing: 7) {
                         Text("存为").font(.caption).foregroundStyle(.secondary)
                         TextField("云端名称", text: Binding(get: { row.name }, set: { session.setName($0, for: row.id) }))

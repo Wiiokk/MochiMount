@@ -45,12 +45,12 @@ codesign --force --sign "$signing_identity" --timestamp=none --options runtime "
 test "$(lipo -archs "$archive_service/Contents/MacOS/ArchiveLaunch")" = arm64
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -application-extension -parse-as-library -module-name KCloudFileProvider \
     -Xlinker -e -Xlinker _NSExtensionMain \
-    "$shared"/{CacheDiskUsage,FinderOfflineReadiness,UploadEvidence,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVSharedTypes,DAVFiles,DAVProbe,Pan123WebDAV,LocalCacheDownload,ManagedUpload,NativeRetentionStore}.swift \
+    "$shared"/{CacheDiskUsage,FinderTrash,FinderOfflineReadiness,UploadEvidence,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVSharedTypes,DAVFiles,DAVProbe,Pan123WebDAV,LocalCacheDownload,ManagedUpload,ProviderDAVWrites,ProviderRecovery,NativeRetentionStore}.swift \
     NativeProvider/*.swift -o "$extension/Contents/MacOS/KCloudProvider"
 codesign --force --sign "$signing_identity" --timestamp=none --entitlements NativeProvider/NativeProvider.entitlements "$extension"
 codesign --verify --strict "$extension"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O -parse-as-library -module-name KCloudDomainBroker \
-    "$shared"/{CacheDiskUsage,FinderOfflineReadiness,UploadEvidence,NativeBrokerProtocol,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVProbe}.swift \
+    "$shared"/{CacheDiskUsage,FinderTrash,FinderOfflineReadiness,UploadEvidence,NativeBrokerProtocol,NativeProviderBridge,NativeProviderVault,QuietKeychain,DAVProbe}.swift \
     NativeBroker/*.swift -o "$broker/Contents/MacOS/KCloudDomainBroker"
 codesign --force --sign "$signing_identity" --timestamp=none --entitlements NativeBroker/Broker.entitlements "$broker"
 codesign --verify --deep --strict "$broker"

@@ -88,15 +88,19 @@ struct CacheStorageBar: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("KCloudOfflineFilesChanged"))) { _ in
             workspace.refreshCacheUsage()
         }
-        .alert("移除 \(local.confirmation.count) 个下载副本？", isPresented: Binding(
+        .alert("校验并释放 \(local.confirmation.count) 个下载副本？", isPresented: Binding(
             get: { !local.confirmation.isEmpty }, set: { if !$0 { local.confirmation.removeAll() } }), presenting: local.confirmation) { ids in
             Button("取消", role: .cancel) {}
-            Button("移除下载") {
+            Button("开始校验") {
                 workspace.removeRecentUploadCopies(ids)
                 local.selection.removeAll()
             }
-        } message: { _ in
-            Text("访达会将可释放的文件恢复为云端占位。云端文件、原始本地文件和受保护的副本会保留。")
+        } message: { ids in
+            let estimate = workspace.recentUploads.filter { ids.contains($0.id) }.reduce(Int64(0)) { sum, row in
+                let next = sum.addingReportingOverflow(row.bytes)
+                return next.overflow ? Int64.max : next.partialValue
+            }
+            Text("预计读取约 \(WorkspaceFormat.bytes(estimate)) 云端流量。逐个核对云端、本机与上传时的 SHA-256，一致后释放对应副本。可随时取消剩余项目。")
         }
     }
 
@@ -229,7 +233,11 @@ struct CacheStorageBar: View {
         HStack(spacing: 8) {
             if workspace.uploadCopiesBusy {
                 ProgressView().controlSize(.small)
-                Text(workspace.releasingUploadCopies ? "正在移除…" : "检查副本…").font(.caption).foregroundStyle(.secondary)
+                if workspace.releasingUploadCopies {
+                    Button("取消校验") { workspace.cancelUploadCopyVerification() }.mochiSecondaryControl()
+                } else {
+                    Text("检查副本…").font(.caption).foregroundStyle(.secondary)
+                }
             }
             if !local.selection.isEmpty {
                 Button("取消选择") { local.selection.removeAll() }.mochiSecondaryControl()
@@ -238,7 +246,7 @@ struct CacheStorageBar: View {
             Button {
                 local.confirmation = target
             } label: {
-                Label(local.selection.isEmpty ? "批量移除下载…" : "移除所选 \(target.count) 项…", systemImage: "externaldrive.badge.minus")
+                Label(local.selection.isEmpty ? "批量校验并释放…" : "校验并释放 \(target.count) 项…", systemImage: "externaldrive.badge.minus")
             }
             .disabled(target.isEmpty || workspace.uploadCopiesBusy)
             .keyboardShortcut("r", modifiers: [.command, .shift])
@@ -257,6 +265,9 @@ struct CacheStorageBar: View {
             FileGlyph(name: entry.name, directory: false, side: 20)
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(entry.name)
+                if let reason = status?.message, status?.state == .protected || status?.state == .unavailable || status?.state == .retained {
+                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(reason)
+                }
                 let origin = entry.isFinder ? "访达" : "应用离线库"
                 let verification = entry.confirmation == nil ? "历史完成" : "云端已确认"
                 Text([origin, verification, WorkspaceFormat.bytes(entry.bytes),
@@ -281,10 +292,10 @@ struct CacheStorageBar: View {
         switch state.state {
         case .available: return WorkspaceFormat.bytes(state.bytes)
         case .cloudOnly: return "仅云端"
-        case .retained: return "长期保留"
+        case .retained: return "已保留"
         case .protected: return "暂缓释放"
         case .unavailable: return "暂不可读"
-        case .released: return "已移除"
+        case .released: return "校验一致 · 已释放"
         }
     }
 

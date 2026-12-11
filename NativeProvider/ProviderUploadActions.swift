@@ -57,6 +57,10 @@ extension ProviderService {
         NSXPCConnection.current()?.invalidationHandler = { work.cancel() }
     }
 
+    func verifyAndReleaseUploadCopies(request: Data, reply: @escaping (Data?, String?) -> Void) {
+        uploadCopies(request: request, release: true, reply: reply)
+    }
+
     func uploadCopies(request: Data, release: Bool, reply: @escaping (Data?, String?) -> Void) {
         let work = Task {
             do {
@@ -113,11 +117,12 @@ private enum ProviderUploadCopies {
                 } else if state.st_nlink > 1 {
                     results.append(.init(id: id, state: .protected, bytes: bytes, message: "本机有共享链接，已保留副本。"))
                 } else if release {
-                    try await NativeRetention.apply("release", id: target.item, domain: domain)
+                    try await verifyAndRelease(domain: domain, manager: manager, target: target, index: index, store: store,
+                                               url: url, original: state)
                     var after = stat()
                     let status = lstat(url.path, &after)
                     if status == 0, after.st_flags & UInt32(SF_DATALESS) != 0 {
-                        results.append(.init(id: id, state: .released, bytes: bytes))
+                        results.append(.init(id: id, state: .released, bytes: bytes, message: "云端和本机 SHA-256 均与上传原件一致。"))
                     } else if status != 0, errno == ENOENT {
                         results.append(.init(id: id, state: .cloudOnly))
                     } else {
@@ -131,15 +136,92 @@ private enum ProviderUploadCopies {
         }
         return results
     }
+
+    private static func verifyAndRelease(domain: NSFileProviderDomain, manager: NSFileProviderManager,
+                                         target: ProviderUploadTarget, index: NativeProviderIndex, store: NativeRetentionStore,
+                                         url: URL, original: stat) async throws {
+        let account = domain.identifier.rawValue
+        let login = try NativeProviderVault.read(domain: account)
+        let remote = try index.url(for: target.item, endpoint: login.endpoint)
+        let credentials = DAVAccessCredentials(endpoint: login.endpoint, username: login.username, password: login.password, connectionID: account)
+        let baseline = try index.uploadBaseline(for: target.item)
+        let receipt = target.confirmation
+        // Older transfers persisted the digest separately. Only accept a fingerprint
+        // created during this exact upload, before its confirmed commit.
+        let historical = baseline.flatMap { value in
+            value.uploadedAt >= target.started && value.uploadedAt <= (receipt?.confirmedAt ?? .distantPast) ? value.fingerprint : nil
+        }
+        let proof = try UploadReleaseVerification(remote: remote, credentials: credentials, receipt: receipt,
+                                                   fingerprint: receipt?.fingerprint ?? historical)
+        func checkLocalState() throws {
+            let chain = try index.ancestors(of: target.item)
+            guard !chain.contains(where: store.isPinned),
+                  !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)),
+                  try index.url(for: target.item, endpoint: login.endpoint) == remote else { throw UploadReleaseError.pending }
+            var current = stat()
+            guard lstat(url.path, &current) == 0, isSameFile(current, original) else { throw UploadReleaseError.localMismatch }
+        }
+        try await requireSynced(manager, item: target.item, chain: index.ancestors(of: target.item))
+        try checkLocalState()
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw UploadReleaseError.localMismatch }
+        let local = try { () throws -> UploadFingerprint in
+            let reader = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? reader.close() }
+            var info = stat()
+            guard fstat(fd, &info) == 0, isSameFile(info, original) else { throw UploadReleaseError.localMismatch }
+            return try ManagedUpload.fingerprint(reader)
+        }()
+        guard local == proof.fingerprint else { throw UploadReleaseError.localMismatch }
+        try checkLocalState()
+        try await proof.verifyCloud()
+        try await requireSynced(manager, item: target.item, chain: index.ancestors(of: target.item))
+        _ = try await proof.currentVersion()
+        let active = try NativeProviderVault.read(domain: account)
+        guard active.endpoint == login.endpoint, active.username == login.username else { throw UploadReleaseError.versionChanged }
+        try checkLocalState()
+        try Task.checkCancellation()
+        try await store.release(target.item, ancestors: index.ancestors(of:), evict: manager.evictItem(identifier:),
+                                download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
+    }
+
+    private static func isSameFile(_ current: stat, _ original: stat) -> Bool {
+        current.st_dev == original.st_dev && current.st_ino == original.st_ino && current.st_size == original.st_size &&
+        current.st_mode & S_IFMT == S_IFREG && current.st_nlink == 1 && current.st_flags & UInt32(SF_DATALESS) == 0 &&
+        current.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec && current.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec &&
+        current.st_ctimespec.tv_sec == original.st_ctimespec.tv_sec && current.st_ctimespec.tv_nsec == original.st_ctimespec.tv_nsec
+    }
+
+    private static func requireSynced(_ manager: NSFileProviderManager, item id: NSFileProviderItemIdentifier,
+                                      chain: [NSFileProviderItemIdentifier]) async throws {
+        let pending = manager.enumeratorForPendingItems()
+        defer { pending.invalidate() }
+        let writes = try await SystemSetPage.all(from: pending)
+        guard !pending.isMaximumSizeReached, !writes.contains(where: { chain.contains($0.itemIdentifier) }) else {
+            throw UploadReleaseError.pending
+        }
+        let materialized = manager.enumeratorForMaterializedItems()
+        defer { materialized.invalidate() }
+        let rows = try await SystemSetPage.all(from: materialized)
+        guard let item = rows.first(where: { $0.itemIdentifier == id }),
+              item.isUploading != true, item.isUploaded != false, (item.uploadingError ?? nil) == nil,
+              !rows.contains(where: { chain.contains($0.itemIdentifier) && $0.contentPolicy == .downloadEagerlyAndKeepDownloaded }) else {
+            throw UploadReleaseError.pending
+        }
+    }
+
 }
 
 extension NativeProvider {
-    func openVerificationWindow(_ ticket: UUID) async throws {
+    func openVerificationWindow(_ ticket: UUID, purpose: String = "verify") async throws {
+        try await openHostAction(FinderVerificationTarget.launchURL(ticket: ticket, purpose: purpose))
+    }
+
+    func openHostAction(_ link: URL) async throws {
         var host = Bundle.main.bundleURL
         while host.pathComponents.count > 1 {
             host.deleteLastPathComponent()
             if host.pathExtension == "app", Bundle(url: host)?.bundleIdentifier == "app.kcloudplus.desktop" {
-                let link = FinderVerificationTarget.launchURL(ticket: ticket)
                 _ = try await NSWorkspace.shared.open([link], withApplicationAt: host, configuration: .init())
                 return
             }

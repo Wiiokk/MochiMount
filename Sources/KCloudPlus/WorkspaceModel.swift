@@ -74,6 +74,10 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     fileprivate var parentName: String?
     fileprivate var activityDate: Date?
 
+    var authorizationBlocked: Bool {
+        issueKind == "authorization" || (state == .failed &&
+            (message.contains("HTTP 401") || message.hasPrefix("访达授权已失效") || message.hasPrefix("钥匙串当前不允许此版本读取授权")))
+    }
     var hasConflictCopy: Bool { conflictItemID != nil || issueKind == "conflictCopy" }
     var needsFileReview: Bool { hasConflictCopy || issueKind == "warning" }
     var reviewTitle: String? {
@@ -333,6 +337,8 @@ final class WorkspaceModel: ObservableObject {
         return min(1, done / total)
     }
 
+    let batchAlerts = BatchAlerts()
+    var batchAccount: String? { account }
     private let cloud: CloudModel
     private let historyFile: URL
     private let hiddenFinderFile: URL
@@ -345,6 +351,7 @@ final class WorkspaceModel: ObservableObject {
     private let notifications = SyncIssueNotifications()
     private var issueAction: Task<Void, Never>?
     private var cacheUsageTask: Task<Void, Never>?
+    private var uploadCopiesRun = UUID()
     private var uploadCopiesTask: Task<Void, Never>?
     private var notificationSettingsTask: Task<Void, Never>?
     private var hiddenFinder: [String: Set<UUID>] = [:]
@@ -376,6 +383,7 @@ final class WorkspaceModel: ObservableObject {
     private var listingID = UUID()
     private var subscriptions = Set<AnyCancellable>()
     private var activityPoll: Task<Void, Never>?
+    private var lastFinderContact = Date.distantPast
     private var lastActivity = Data()
     private var pendingFinderStops: Set<UUID> = []
     private var readInitialFinderSnapshot = false
@@ -425,6 +433,13 @@ final class WorkspaceModel: ObservableObject {
                 self?.synchronizeAccount()
                 self?.rebuildIssues()
             }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: .init("MochiMountAuthorizationRepaired"))
+            .receive(on: RunLoop.main).sink { [weak self] notice in
+                guard let self, let key = notice.object as? String, key == self.account else { return }
+                self.refreshFinderActivity()
+                self.startNext()
+                self.rebuildIssues(silent: true)
+            }.store(in: &subscriptions)
         DistributedNotificationCenter.default().publisher(for: .init("app.kcloudplus.desktop.upload-changed"))
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.readFinderActivity(onNotification: true) }
             .store(in: &subscriptions)
@@ -436,6 +451,10 @@ final class WorkspaceModel: ObservableObject {
             }
             self.startNext()
             self.readFinderActivity()
+            let finderReporting = self.cloud.nativeFinderEnabled && Date().timeIntervalSince(self.lastFinderContact) < 30
+            self.batchAlerts.update(account: self.account, batches: self.uploadBatches,
+                running: Set(self.jobs.lazy.filter { $0.state == .running && (!$0.isFinder || finderReporting) }.map(\.id)),
+                ready: self.cloud.readyForManagedUpload)
         }.store(in: &subscriptions)
     }
 
@@ -448,6 +467,7 @@ final class WorkspaceModel: ObservableObject {
         issueAction = nil
         cacheUsageTask?.cancel()
         cacheUsageTask = nil
+        uploadCopiesRun = UUID()
         uploadCopiesTask?.cancel()
         uploadCopiesTask = nil
         recentUploads = []; uploadCopyStatus = [:]; uploadCopiesBusy = false; releasingUploadCopies = false; uploadCopySummary = ""
@@ -482,6 +502,7 @@ final class WorkspaceModel: ObservableObject {
         usedBytes = nil; availableBytes = nil; lastQuota = nil
         activityPoll?.cancel()
         lastActivity = Data()
+        lastFinderContact = .distantPast
         pendingFinderStops.removeAll()
         readInitialFinderSnapshot = false
         activitySchedule.requestRefresh()
@@ -745,6 +766,7 @@ final class WorkspaceModel: ObservableObject {
         update(job.id) {
             $0.state = .running
             $0.attempt = attempt
+            if $0.issueKind == "authorization" { $0.issueKind = nil }
             if job.interruptedUpload != nil { $0.message = "正在核对云端文件…" }
         }
         runner = Task { [self] in
@@ -759,7 +781,8 @@ final class WorkspaceModel: ObservableObject {
                 guard c.connectionID == job.account else { throw CloudFailure("原连接已更改。") }
                 let upload = try await uploadOrRecover(job, file: file, directory: dir, credentials: c, attempt: attempt)
                 let final = upload.entry
-                let confirmation = UploadConfirmation(final)
+                var confirmation = UploadConfirmation(final)
+                confirmation?.fingerprint = upload.proof
                 try AppUploadBaselines().save(upload.proof, remote: final.url, account: c.connectionID,
                                               at: confirmation?.confirmedAt ?? Date())
                 update(job.id) { item in
@@ -774,6 +797,8 @@ final class WorkspaceModel: ObservableObject {
                 if let completed = managed.first(where: { $0.id == job.id }) { rememberAppUploads([completed]) }
                 if dir == breadcrumbs.last?.url && !isMutating && cloud.savedConnectionID == c.connectionID { lastQuota = nil; refresh() }
             } catch {
+                let blocked = ReconnectReason.recognizes(ManagedUpload.cause(error))
+                if blocked { cloud.requireReauthorization(account: job.account) }
                 update(job.id) { item in
                     if ManagedUpload.cause(error) is CancellationError {
                         switch uploadStop {
@@ -787,6 +812,10 @@ final class WorkspaceModel: ObservableObject {
                     } else if case ManagedUploadError.sourceRemoved = ManagedUpload.cause(error) {
                         item.state = .cancelled; item.message = error.localizedDescription
                         item.sourceWithdrawn = true
+                    } else if blocked {
+                        item.state = .queued
+                        item.issueKind = "authorization"
+                        item.message = "等待重新验证应用密码。"
                     } else if ManagedUpload.canRecover(error), (item.recoveryCount ?? 0) < 4 {
                         let delays: [TimeInterval] = [4, 15, 45, 120]
                         let retries = item.recoveryCount ?? 0
@@ -1034,7 +1063,9 @@ final class WorkspaceModel: ObservableObject {
         activityPoll = Task {
             defer { activityPoll = nil }
             guard let bytes = try? await NativeProviderHost.activity(account: key), !Task.isCancelled,
-                  key == account, bytes != lastActivity, let activity = try? JSONDecoder().decode([FinderActivity].self, from: bytes) else { return }
+                  key == account else { return }
+            lastFinderContact = Date()
+            guard bytes != lastActivity, let activity = try? JSONDecoder().decode([FinderActivity].self, from: bytes) else { return }
             lastActivity = bytes
             updateFinder(activity, account: key)
         }
@@ -1056,6 +1087,11 @@ final class WorkspaceModel: ObservableObject {
                               issueKind: $0.issueKind, retryKind: $0.retryKind,
                               resolvedBy: $0.resolvedBy, operation: $0.operation, parentName: $0.parentName,
                               activityDate: $0.updated.map { Date(timeIntervalSince1970: $0 / 1000) })
+        }
+        let repaired = UserDefaults.standard.object(forKey: "MochiMount.authRepair." + key) as? Date ?? .distantPast
+        if finder.contains(where: { $0.authorizationBlocked && $0.state == .failed &&
+            $0.resolvedBy == nil && ($0.activityDate ?? $0.date) > repaired }) {
+            cloud.requireReauthorization(account: key)
         }
         publishJobs(silentIssues: !readInitialFinderSnapshot)
         readInitialFinderSnapshot = true
@@ -1099,13 +1135,17 @@ extension WorkspaceModel {
         }
         var cleared = archivedIssues[account] ?? ClearedSyncIssueLog()
         var next: [SyncIssue] = []
+        let authItems = issueRows.filter { $0.authorizationBlocked && $0.resolvedBy == nil }
         if let date = cloud.authorizationFailureDate {
+            let count = authItems.count
+            let detail = cloud.healthMessage + (count > 0 ? " 涉及 \(count) 个传输项目。" : "")
             next.append(SyncIssue(id: "authorization", name: "123 云盘授权", sourceTitle: "连接管理", operationTitle: "授权检查",
-                                  date: date, reason: cloud.healthMessage, isAuthorization: true,
+                                  date: date, reason: detail, isAuthorization: true,
                                   eventKey: "authorization:\(date.timeIntervalSince1970)", notificationGroup: "authorization", jobID: nil))
         }
         var nativeSeen = Set<String>()
         for row in issueRows {
+            if row.authorizationBlocked && cloud.authorizationFailureDate != nil { continue }
             let needsReview = row.needsFileReview
             let group = issueGroup(row)
             if row.isFinder && !needsReview && (row.state == .failed || row.state == .succeeded),
@@ -1243,7 +1283,12 @@ extension WorkspaceModel {
         if pasteboard.setString(details, forType: .string) { issueActionMessage = "已复制脱敏诊断。" }
     }
 
-    func installIssueNotifications(open: @escaping () -> Void) {
+    func installIssueNotifications(openBatch: @escaping () -> Void = {}, open: @escaping () -> Void) {
+        notifications.openBatch = { [weak self] key, batch in
+            guard let self, self.cloud.savedConnectionID == key else { return }
+            self.requestedUploadBatchID = batch
+            openBatch()
+        }
         notifications.install { [weak self] key, issue in
             guard let self, self.cloud.savedConnectionID == key, self.failureNotificationsEnabled else { return }
             if self.syncIssues.contains(where: { $0.id == issue }) { self.selectedIssueID = issue }
@@ -1260,7 +1305,7 @@ extension WorkspaceModel {
             notificationStatusText = "无法保存通知偏好。\(error.localizedDescription)"
             return
         }
-        if !enabled { notifications.clear() }
+        if !enabled { notifications.clearIssues() }
         refreshNotificationStatus(requestPermission: enabled)
     }
 
@@ -1429,28 +1474,77 @@ extension WorkspaceModel {
         processUploadCopies(selected, release: true)
     }
 
+    func cancelUploadCopyVerification() {
+        if releasingUploadCopies { uploadCopiesTask?.cancel() }
+    }
+
+    private func requireIdleCopy(_ item: RecentUpload, remote: URL, local: URL, credentials: DAVAccessCredentials) throws {
+        try Task.checkCancellation()
+        guard account == credentials.connectionID, cloud.savedConnectionID == account,
+              recentUploads.contains(where: { $0.id == item.id }) else { throw UploadReleaseError.pending }
+        let busy = managed.contains { job in
+            guard job.account == account, job.isUpload, !job.state.isTerminal else { return false }
+            return job.file?.standardizedFileURL == local.standardizedFileURL || uploadTargetURL(job, endpoint: credentials.endpoint) == remote
+        }
+        guard !busy else { throw UploadReleaseError.pending }
+    }
+
     private func processUploadCopies(_ uploads: [RecentUpload], release: Bool) {
         guard let profile = cloud.savedProfile, profile.credentialID == account, uploadCopiesTask == nil else { return }
         let enabled = cloud.nativeFinderEnabled
+        let run = UUID()
+        uploadCopiesRun = run
         uploadCopiesBusy = true
         releasingUploadCopies = release
         if release { uploadCopySummary = "" }
         uploadCopiesTask = Task {
             let key = profile.credentialID
-            let native = uploads.filter(\.isFinder).map(\.id)
-            async let finderResults = Self.readFinderCopies(account: key, ids: native, enabled: enabled, release: release)
             var all: [UploadCopyResult] = []
-            for item in uploads where !item.isFinder {
-                guard !Task.isCancelled, cloud.savedConnectionID == key else { break }
-                guard let remote = item.remote else { continue }
-                do {
-                    let status = try await LocalFileCache.shared.recentUploadCopy(id: item.id, remote: remote, account: key,
-                        endpoint: profile.endpoint, username: profile.username, evict: release)
-                    all.append(status)
-                } catch { all.append(.init(id: item.id, state: .protected, message: error.localizedDescription)) }
+            if !release {
+                all = await Self.readFinderCopies(account: key, ids: uploads.filter(\.isFinder).map(\.id), enabled: enabled, release: false)
             }
-            all += await finderResults
-            guard !Task.isCancelled, account == key, cloud.savedConnectionID == key else { return }
+            for item in uploads where release || !item.isFinder {
+                guard !Task.isCancelled, account == key, cloud.savedConnectionID == key else { break }
+                if release { uploadCopySummary = "正在校验 \(all.count + 1)/\(uploads.count) · \(item.name)" }
+                do {
+                    let status: UploadCopyResult
+                    if item.isFinder {
+                        let result = await Self.readFinderCopies(account: key, ids: [item.id], enabled: enabled, release: true)
+                        guard let first = result.first else { throw CloudFailure("访达未返回处理结果。") }
+                        status = first
+                    } else {
+                        guard let remote = item.remote else { throw UploadReleaseError.noBaseline }
+                        var verification: UploadReleaseVerification?
+                        if release {
+                            let c = try cloud.accessCredentials()
+                            let proof: UploadFingerprint?
+                            if let saved = item.confirmation?.fingerprint { proof = saved }
+                            else {
+                                let target = FinderVerificationTarget(remote: remote, baseline: nil, previousPath: nil, firstMovedAt: nil, lastMovedAt: nil)
+                                let saved = try AppUploadBaselines().latest(for: target, account: key)
+                                proof = saved?.uploadedAt == item.confirmation?.confirmedAt ? saved?.fingerprint : nil
+                            }
+                            verification = try UploadReleaseVerification(remote: remote, credentials: c, receipt: item.confirmation, fingerprint: proof)
+                        }
+                        let receipt = verification
+                        status = try await LocalFileCache.shared.recentUploadCopy(id: item.id, remote: remote, account: key,
+                            endpoint: profile.endpoint, username: profile.username, verify: verification) { local in
+                                guard let receipt else { return }
+                                try await self.requireIdleCopy(item, remote: remote, local: local, credentials: receipt.credentials)
+                            }
+                    }
+                    guard uploadCopiesRun == run, account == key, cloud.savedConnectionID == key else { return }
+                    if Task.isCancelled, status.state != .released { break }
+                    all.append(status)
+                    if release { uploadCopyStatus[item.id] = status }
+                } catch {
+                    guard !Task.isCancelled, account == key else { break }
+                    let status = UploadCopyResult(id: item.id, state: .protected, message: error.localizedDescription)
+                    all.append(status)
+                    if release { uploadCopyStatus[item.id] = status }
+                }
+            }
+            guard uploadCopiesRun == run, account == key, cloud.savedConnectionID == key else { return }
             uploadCopiesTask = nil
             uploadCopiesBusy = false
             releasingUploadCopies = false
@@ -1462,8 +1556,9 @@ extension WorkspaceModel {
             if release {
                 let done = all.filter { $0.state == .released }.count
                 let alreadyCloud = all.filter { $0.state == .cloudOnly }.count
-                let left = uploads.count - done - alreadyCloud
-                var summary = ["已移除 \(done) 个本机副本"]
+                let left = all.count - done - alreadyCloud
+                var summary = ["已校验并释放 \(done) 个本机副本"]
+                if Task.isCancelled { summary.append("已取消，\(uploads.count - all.count) 项未返回结果，可刷新确认") }
                 if alreadyCloud > 0 { summary.append("\(alreadyCloud) 个已是仅云端") }
                 if left > 0 { summary.append("\(left) 个暂未释放") }
                 uploadCopySummary = summary.joined(separator: " · ")
@@ -1515,6 +1610,26 @@ extension WorkspaceModel {
             throw CloudFailure("当前云盘未启用、只读或账号已切换，请重新选择投递位置。")
         }
         return endpoint
+    }
+
+    func recordFolderUpdate(_ entry: DAVEntry, proof: UploadFingerprint, batch: UUID, account key: String) throws {
+        guard cloud.savedConnectionID == key else { return }
+        let confirmation = UploadConfirmation(entry)
+        let item = CloudTransferItem(name: entry.name, bytesDone: proof.bytes, totalBytes: proof.bytes,
+                                     state: .succeeded, direction: "upload", uploadConfirmation: confirmation,
+                                     finalUploadURL: entry.url, uploadBatchID: batch, account: key)
+        managed.insert(item, at: 0)
+        rememberAppUploads([item])
+        saveHistory()
+        publishJobs()
+        try AppUploadBaselines().save(proof, remote: entry.url, account: key, at: confirmation?.confirmedAt ?? Date())
+    }
+
+    func dropCredentials(account: String) throws -> DAVAccessCredentials {
+        let endpoint = try dropEndpoint(account: account)
+        let credentials = try cloud.accessCredentials()
+        guard credentials.connectionID == account, credentials.endpoint == endpoint else { throw DAVFileError.stale }
+        return credentials
     }
 
     func validateDropDomain(account: String, root: URL) async throws {

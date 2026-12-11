@@ -51,7 +51,7 @@ final class CloudModel: ObservableObject {
     var savedDiskReserveGiB: Int { configuration.mount.diskReserveGiB }
     var issueNotificationsEnabled: Bool { configuration.mount.issueNotifications }
     var savedMountDirectory: String { configuration.mount.directory }
-    var readyForManagedUpload: Bool { !sleeping && canReachNetwork && connectionHealth != .needsAttention }
+    var readyForManagedUpload: Bool { authorizationFailureDate == nil && !sleeping && canReachNetwork && connectionHealth != .needsAttention }
 
     private let file: URL
     private var observers = Set<AnyCancellable>()
@@ -237,10 +237,23 @@ final class CloudModel: ObservableObject {
         Task {
             if let key = savedConnectionID {
                 do {
+                    let recoveryLogin = try? accessCredentials()
                     try await syncNativeState(account: key, configure: false)
                     if ConnectionRecoveryPolicy.wantsMountOnLaunch(record: intent, mounted: isMounted,
                         onLaunch: configuration.mount.mountOnLaunch, reconnect: configuration.mount.reconnectAfterInterruption) {
                         try await attachNative(interactive: false)
+                    }
+                    if let c = recoveryLogin, c.connectionID == key, savedConnectionID == key,
+                       nativeFinderEnabled, !savedReadOnly, let root = nativeRoot {
+                        // The app and File Provider each own their sandbox's recovery journals.
+                        Task {
+                            await ProviderRecovery.recover(c) {
+                                let live = try await NativeProviderHost.state(account: key)
+                                guard self.savedConnectionID == key, !self.savedReadOnly, self.actualReadOnly != true,
+                                      self.nativeFinderEnabled, live.enabled, live.root?.standardizedFileURL == root.standardizedFileURL
+                                else { throw DAVFileError.stale }
+                            }
+                        }
                     }
                 } catch { record("访达位置需要处理", error.localizedDescription, .warning) }
             }
@@ -261,10 +274,32 @@ final class CloudModel: ObservableObject {
         inspectNativeFinder()
     }
 
+    private func didVerifyAuthorization(_ account: String) {
+        UserDefaults.standard.set(Date(), forKey: "MochiMount.authRepair." + account)
+        if authorizationFailureDate != nil {
+            NotificationCenter.default.post(name: .init("MochiMountAuthorizationRepaired"), object: account)
+        }
+    }
+
+    func requireReauthorization(account: String) {
+        guard savedConnectionID == account else { return }
+        credentials = nil
+        if authorizationFailureDate == nil { authorizationFailureDate = Date() }
+        if connectionHealth != .needsAttention { connectionHealth = .needsAttention }
+        let hint = "请在连接管理重新验证应用密码。授权恢复后会继续检查待传输项目。"
+        if healthMessage != hint { healthMessage = hint }
+        stopWatch()
+    }
+
     func accessCredentials() throws -> DAVAccessCredentials {
         let profile = try requireProfile()
         if let credentials, credentials.connectionID == profile.credentialID { return credentials }
-        let secret = try CredentialStore.read(profile.credentialID)
+        let secret: String
+        do { secret = try CredentialStore.read(profile.credentialID) }
+        catch {
+            if ReconnectReason.recognizes(error) { requireReauthorization(account: profile.credentialID) }
+            throw error
+        }
         let result = DAVAccessCredentials(endpoint: profile.endpoint, username: profile.username,
                                           password: secret, connectionID: profile.credentialID)
         credentials = result
@@ -321,7 +356,7 @@ final class CloudModel: ObservableObject {
     }
 
     private func resumeWatch(soon: Bool = false) {
-        guard started, startupChecked, isConfigured, !isBusy, !sleeping, canReachNetwork,
+        guard started, startupChecked, isConfigured, authorizationFailureDate == nil, !isBusy, !sleeping, canReachNetwork,
               connectionHealth != .needsAttention, isMounted || intent == .recovering else { return }
         let now = Date()
         let schedule = ConnectionRecoveryPolicy.CheckSchedule(soon: soon, retryAt: nextRecoveryAt, mounted: isMounted)
@@ -433,7 +468,13 @@ final class CloudModel: ObservableObject {
             }
             self.nativeConfiguredAccount = nil
             self.credentials = DAVAccessCredentials(endpoint: url, username: name, password: secret, connectionID: id)
-            self.inspectNativeFinder(configure: !supplied.isEmpty)
+            do {
+                try await self.syncNativeState(account: id, configure: !supplied.isEmpty || self.authorizationFailureDate != nil)
+            } catch {
+                if same && self.authorizationFailureDate != nil { throw error }
+                self.nativeFinderSummary = error.localizedDescription
+            }
+            self.didVerifyAuthorization(id)
             self.markHealthy(check)
             self.password = ""
             self.endpoint = url.absoluteString
@@ -455,6 +496,10 @@ final class CloudModel: ObservableObject {
             let check: DAVProbeResult
             do {
                 check = try await DAVProbe.check(endpoint: profile.endpoint, username: profile.username, password: secret, timeout: 12)
+                if self.authorizationFailureDate != nil {
+                    try await self.syncNativeState(account: profile.credentialID, configure: true)
+                    self.didVerifyAuthorization(profile.credentialID)
+                }
                 if self.nativeFinderEnabled { try await NativeProviderHost.refresh(account: profile.credentialID) }
             } catch {
                 self.refreshState()

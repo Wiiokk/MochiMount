@@ -1,4 +1,22 @@
 import Foundation
+import Security
+
+enum MissingAppPassword: LocalizedError {
+    case missing
+    var errorDescription: String? { "请到连接管理输入此账号的 123 应用密码。" }
+}
+
+enum ReconnectReason {
+    static func recognizes(_ error: Error) -> Bool {
+        switch error {
+        case is MissingAppPassword, DAVProbeError.invalidCredentials, DAVProbeError.http(401): return true
+        default:
+            let ns = error as NSError
+            return ns.domain == NSOSStatusErrorDomain &&
+                [errSecInteractionNotAllowed, errSecAuthFailed, errSecItemNotFound].map(Int.init).contains(ns.code)
+        }
+    }
+}
 
 enum CredentialStore {
     private static let service = "app.kcloudplus.desktop.webdav"
@@ -6,7 +24,7 @@ enum CredentialStore {
     static func read(_ id: String) throws -> String {
         guard let data = try QuietKeychain.current(service: service, account: id),
               let value = String(data: data, encoding: .utf8) else {
-            throw CloudFailure("请到连接管理输入此账号的 123 应用密码。")
+            throw MissingAppPassword.missing
         }
         return value
     }

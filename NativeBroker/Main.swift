@@ -39,6 +39,24 @@ struct CloudFailure: LocalizedError {
         case .revealOfflineItem, .retryOfflineItem:
             guard let folder = request.offlineFolder, let item = request.offlineItem else { throw CloudFailure("缺少离线项目标识。") }
             try await DomainManager.offlineTarget(account: account, folder: folder, item: item, retry: request.operation == .retryOfflineItem)
+        case .pinSelection:
+            guard let ticket = request.transferID else { throw CloudFailure("缺少访达选择。") }
+            response.pinSelection = try await DomainManager.providerResponse(account: account) { proxy, reply in
+                proxy.pinSelection(ticket: ticket.uuidString, reply: reply)
+            }
+        case .applyDeadline:
+            guard let ticket = request.transferID, let until = request.keepUntil, until > Date(),
+                  let domain = try await DomainManager.domain(account), domain.userEnabled else { throw CloudFailure("所选位置或日期已失效。") }
+            try await DomainManager.message(domain, timeout: 165) { proxy, reply in
+                proxy.retentionAction(identifier: ticket.uuidString, action: "keepUntil/" + String(until.timeIntervalSince1970), reply: reply)
+            }
+        case .protectedTrash:
+            guard let input = request.trashRequest else { throw CloudFailure("缺少删除保护请求。") }
+            let bytes = try JSONEncoder().encode(input)
+            let timeout: TimeInterval = input.action == .restore ? 7 * 24 * 3600 : 165
+            response.trashSnapshot = try await DomainManager.providerResponse(account: account, timeout: timeout) { proxy, reply in
+                proxy.protectedTrash(request: bytes, reply: reply)
+            }
         case .runtimeBuild: response.runtimeBuild = try await DomainManager.runtimeBuild(account: account)
         case .state:
             let state = try await DomainManager.state(account: account)

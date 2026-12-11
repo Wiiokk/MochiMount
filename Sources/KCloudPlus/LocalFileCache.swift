@@ -242,14 +242,16 @@ actor LocalFileCache {
 
     /// Resolve a recorded remote target only inside the private offline cache.
     func recentUploadCopy(id: UUID, remote: URL, account: String, endpoint: URL, username: String,
-                          evict shouldEvict: Bool) async throws -> UploadCopyResult {
+                          verify: UploadReleaseVerification? = nil,
+                          beforeRelease: @Sendable (URL) async throws -> Void = { _ in }) async throws -> UploadCopyResult {
         let accountPath = accountDirectory(account: account, endpoint: endpoint, username: username)
         let directory = accountPath.appendingPathComponent(try itemKey(remote, under: endpoint), isDirectory: true)
         guard existingDirectory(directory) else { return .init(id: id, state: .cloudOnly) }
         guard let lock = try tryLock(directory) else {
             return .init(id: id, state: .protected, message: "应用正在使用本地副本。")
         }
-        defer { release(lock) }
+        var heldLock: Int32? = lock
+        defer { if let heldLock { release(heldLock) } }
         guard let record = try active(directory), let local = fileStat(path(record, directory)) else {
             return .init(id: id, state: .cloudOnly)
         }
@@ -261,11 +263,26 @@ actor LocalFileCache {
         guard Identity(local) == record.file, local.st_nlink == 1 else {
             return .init(id: id, state: .protected, bytes: bytes, message: "副本有本地更改或其他链接，已保留。")
         }
-        guard shouldEvict else { return .init(id: id, state: .available, bytes: bytes) }
+        guard let verify else { return .init(id: id, state: .available, bytes: bytes) }
+        guard verify.remote == remote, verify.credentials.connectionID == account, verify.credentials.endpoint == endpoint,
+              verify.credentials.username == username, verify.matchesVersion(record.entry) else { throw UploadReleaseError.versionChanged }
+        guard record.digest == verify.fingerprint.hex else { throw UploadReleaseError.localMismatch }
+        release(lock)
+        heldLock = nil
+        let file = path(record, directory)
+        try await beforeRelease(file)
+        guard try await hashFile(file) == verify.fingerprint.hex else { throw UploadReleaseError.localMismatch }
+        try await verify.verifyCloud()
+        try await beforeRelease(file)
         try Task.checkCancellation()
-        try await discardVerified(record, directory: directory)
+        guard let finalLock = try tryLock(directory) else { throw UploadReleaseError.pending }
+        heldLock = finalLock
+        guard let current = try active(directory), current.generation == record.generation, !current.pinned,
+              current.accessed == record.accessed, let final = fileStat(file), Identity(final) == Identity(local),
+              final.st_nlink == 1, (final.st_flags & UInt32(SF_DATALESS)) == 0 else { throw UploadReleaseError.pending }
+        try unlinkVerified(file)
         try fm.removeItem(at: manifest(directory))
-        return .init(id: id, state: .released, bytes: bytes)
+        return .init(id: id, state: .released, bytes: bytes, message: "云端和本机 SHA-256 均与上传原件一致。")
     }
 
     func status(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws -> LocalCacheStatus? {
@@ -578,6 +595,11 @@ actor LocalFileCache {
         // Hash before every deliberate removal, even if length and timestamps appear unchanged.
         let digest = try await hashFile(file)
         guard digest == record.digest, let after = fileStat(file), Identity(after) == Identity(before) else { throw FileCacheError.locallyEdited }
+        try Task.checkCancellation()
+        try unlinkVerified(file)
+    }
+
+    private func unlinkVerified(_ file: URL) throws {
         // Atomically refuse deletion if another process still has the payload open.
         guard unlinkat(AT_FDCWD, file.path, AT_NODELETEBUSY) == 0 else {
             if errno == EBUSY { throw POSIXError(.EBUSY) }

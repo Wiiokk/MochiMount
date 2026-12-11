@@ -38,7 +38,7 @@ enum ProviderDAVWrites {
 
     /// 123 assigns a new creation date, modification date and ETag even to a pure rename.
     /// Keep an independent fingerprint before we move an original into a recovery slot.
-    private static func fingerprint(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws -> Data {
+    static func fingerprint(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws -> Data {
         if entry.isDirectory {
             let children = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: entry.url)
             struct Child: Codable {
@@ -128,7 +128,7 @@ enum ProviderDAVWrites {
         return baseline
     }
 
-    private static func park(_ original: DAVEntry, at slot: URL, baseline: Data, _ c: DAVAccessCredentials) async throws -> DAVEntry {
+    private static func park(_ original: DAVEntry, at slot: URL, baseline: Data, verifyParkedBytes: Bool = false, _ c: DAVAccessCredentials) async throws -> DAVEntry {
         do { try await DAVFiles.move(original, to: slot, credentials: c) }
         catch {
             // A timeout may mask a successful MOVE. Restoration never overwrites a concurrent writer.
@@ -144,7 +144,7 @@ enum ProviderDAVWrites {
             guard parked.isDirectory == original.isDirectory, parked.size == original.size else { throw ProviderWriteError.versionChanged }
             // Even conventional DAV backends may change ETag when renaming. An unchanged strong
             // validator is a shortcut. A changed validator needs an independent comparison.
-            if original.isDirectory || Pan123WebDAV.recognizes(c.endpoint) || !sameVersion(original, parked) || original.etag == nil || original.etag != parked.etag || original.etag?.hasPrefix("W/") == true {
+            if verifyParkedBytes || original.isDirectory || Pan123WebDAV.recognizes(c.endpoint) || !sameVersion(original, parked) || original.etag == nil || original.etag != parked.etag || original.etag?.hasPrefix("W/") == true {
                 guard try await fingerprint(parked, c) == baseline else { throw ProviderWriteError.versionChanged }
             }
         } catch { try await restore(parked, original.url, c, failure: error) }
@@ -158,28 +158,34 @@ enum ProviderDAVWrites {
     }
 
     static func replace(_ original: DAVEntry, to destination: URL, contents: URL, _ c: DAVAccessCredentials,
+                        reviewedFingerprint: UploadFingerprint? = nil,
                         record: (DAVEntry, UploadFingerprint) throws -> Void = { _, _ in },
                         recovery: @escaping @Sendable (String) -> Void = { _ in },
-                        beforeCommit: @escaping @Sendable () throws -> Void = {},
-                        warning: @escaping @Sendable (String) -> Void,
+                        beforeUpload: @escaping @Sendable () async throws -> Void = {},
+                        beforeCommit: @escaping @Sendable () async throws -> Void = {},
+                        warning: @escaping @Sendable (String) async -> Void,
                         progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
         guard !original.isDirectory else { throw ProviderWriteError.fileType }
         let dir = destination.deletingLastPathComponent()
         let upload = ".kcloud-edit-" + UUID().uuidString.lowercased() + ".part"
         let slot = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: original.url.deletingLastPathComponent(), name: parkedName())
         try await checkOriginal(original, c)
-        let uploaded = try await ManagedUpload.sendRecorded(file: contents, name: upload, directory: dir, credentials: c, progress: progress)
+        let uploaded = try await ManagedUpload.sendRecorded(file: contents, name: upload, directory: dir, credentials: c,
+                                                          beforeUpload: beforeUpload, beforeCommit: beforeUpload, progress: progress)
         let staged = uploaded.entry
         let committed: DAVEntry
         do {
             let baseline = try await verifiedFingerprint(original, c)
+            if let reviewedFingerprint, baseline != reviewedFingerprint.sha256 {
+                throw ProviderWriteError.versionChanged
+            }
             try Task.checkCancellation()
-            try beforeCommit()
+            try await beforeCommit()
             committed = try await Task.detached {
-                let journal = try ProviderRecovery(original.url, backup: slot, to: destination, deleting: false, credentials: c)
+                let journal = try ProviderRecovery(original.url, backup: slot, to: destination, deleting: false, credentials: c, backupSHA256: baseline)
                 defer { withExtendedLifetime(journal) {} }
                 recovery("若同步中断，原目录内的“" + slot.lastPathComponent + "”是本次操作的备份名。")
-                let parked = try await park(original, at: slot, baseline: baseline, c)
+                let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: reviewedFingerprint != nil, c)
                 do { try await DAVFiles.move(staged, to: destination, credentials: c) }
                 catch { try await restore(parked, original.url, c, failure: error) }
                 let new: DAVEntry
@@ -188,9 +194,16 @@ enum ProviderDAVWrites {
                 guard !new.isDirectory, new.size == staged.size else {
                     throw ProviderWriteError.recovery(parked.name, "云端未确认新文件字节数。")
                 }
+                if reviewedFingerprint != nil {
+                    do {
+                        guard try await ManagedUpload.matches(new, proof: uploaded.proof, credentials: c) else {
+                            throw ProviderWriteError.versionChanged
+                        }
+                    } catch { throw ProviderWriteError.recovery(parked.name, "新版内容未通过核对，已保留备份。") }
+                }
                 // Do not turn a successful edit into an automatic retry if old-version cleanup fails.
                 do { try await removeUnchanged(parked, c); journal.resolved() }
-                catch { warning(ProviderWriteError.cleanup(parked.name).localizedDescription) }
+                catch { await warning(ProviderWriteError.cleanup(parked.name).localizedDescription) }
                 return new
             }.value
         } catch {

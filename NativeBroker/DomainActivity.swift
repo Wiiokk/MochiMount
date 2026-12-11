@@ -63,8 +63,9 @@ extension DomainManager {
     static func uploadCopies(account: String, ids: [UUID], release: Bool) async throws -> [UploadCopyResult] {
         guard ids.count <= UploadCopyResult.limit else { throw CloudFailure("已超过单次操作的文件数量。") }
         let payload = try JSONEncoder().encode(ids)
-        return try await providerResponse(account: account, timeout: 105) { proxy, reply in
-            proxy.uploadCopies(request: payload, release: release, reply: reply)
+        return try await providerResponse(account: account, timeout: release ? 7 * 24 * 3600 : 105) { proxy, reply in
+            if release { proxy.verifyAndReleaseUploadCopies(request: payload, reply: reply) }
+            else { proxy.uploadCopies(request: payload, release: false, reply: reply) }
         }
     }
 

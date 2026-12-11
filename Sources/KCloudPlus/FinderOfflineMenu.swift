@@ -91,9 +91,9 @@ private extension FinderOfflineFolder {
             if let failure = state.failure ?? state.snapshot?.error {
                 Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
             } else if let snapshot = state.snapshot, snapshot.folders.isEmpty && !snapshot.scanning {
-                Text("在访达中右键点按云盘文件夹，选择「长期保留」即可查看准备进度。").foregroundStyle(.secondary)
+                Text("在访达中右键点按云盘文件夹，选择「长期保留」或「保留到指定日期」即可查看准备进度。").foregroundStyle(.secondary)
             } else if state.snapshot?.folders.isEmpty != false {
-                Text("正在读取访达的长期保留记录…").foregroundStyle(.secondary)
+                Text("正在读取访达的保留记录…").foregroundStyle(.secondary)
             }
             if let folders = state.snapshot?.folders {
                 ForEach(folders) { folder in
@@ -152,6 +152,10 @@ private struct OfflineFolderRow: View {
                 Text(folder.name).lineLimit(1).truncationMode(.middle).fontWeight(.semibold)
                 Spacer()
                 Text(!scanning && !folder.finished ? "未完成检查" : folder.statusLabel).foregroundStyle(folder.isReady ? Color.green : .secondary).font(.callout)
+            }
+            if let until = folder.keepUntil {
+                Text("离线保留至 " + until.addingTimeInterval(-1).formatted(date: .abbreviated, time: .omitted))
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if folder.files > 0 { ProgressView(value: Double(folder.ready), total: Double(folder.files)).accessibilityLabel("文件就绪进度") }
             Text("\(folder.ready) / \(folder.files) 个\(folder.finished && folder.unreadDirectories == 0 ? "" : "已发现")文件就绪")

@@ -2,19 +2,42 @@ import Foundation
 
 /// The runner supplies credentials through stdin. It creates one unique child before performing any writes.
 @main enum DAVWriteChecks {
-    struct Login: Decodable { let endpoint: URL; let username: String; let password: String }
+    struct Login: Codable { let endpoint: URL; let username: String; let password: String; var account: String? }
     enum Check: Error { case mismatch(String) }
     static func expect(_ ok: Bool, _ operation: String) throws {
         if !ok { throw Check.mismatch(operation) }
     }
     static func main() async {
-        do { try await run() } catch {
+        do {
+            if CommandLine.arguments.dropFirst().first == "recover" {
+                let login = try JSONDecoder().decode(Login.self, from: FileHandle.standardInput.readDataToEndOfFile())
+                guard let account = login.account else { throw Check.mismatch("missing recovery account") }
+                await ProviderRecovery.recover(.init(endpoint: login.endpoint, username: login.username,
+                                                    password: login.password, connectionID: account))
+            } else { try await run() }
+        } catch {
             // No credentials, server payloads, user paths, or signed URLs are emitted.
             let failure = error as NSError
-            print("Native write checks failed",failure.domain,failure.code,(error as? ProviderWriteError)?.localizedDescription ?? "")
+            print("Native write checks failed", failure.domain, failure.code,
+                  (error as? ProviderWriteError)?.localizedDescription ?? (error as? ProtectedTrash.Failure)?.localizedDescription ?? "")
+            if case Check.mismatch(let stage) = error { print("Check:", stage) }
             exit(1)
         }
     }
+    static func recoverInSeparateProcess(_ c: DAVAccessCredentials) throws {
+        let child = Process()
+        let pipe = Pipe()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = ["recover"]
+        child.standardInput = pipe
+        try child.run()
+        let login = Login(endpoint: c.endpoint, username: c.username, password: c.password, account: c.connectionID)
+        try pipe.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(login))
+        try pipe.fileHandleForWriting.close()
+        child.waitUntilExit()
+        try expect(child.terminationStatus == 0, "recovery worker")
+    }
+
     static func run() async throws {
         let login = try JSONDecoder().decode(Login.self, from: FileHandle.standardInput.readDataToEndOfFile())
         let original = DAVAccessCredentials(endpoint: login.endpoint, username: login.username, password: login.password, connectionID: UUID().uuidString)
@@ -30,7 +53,12 @@ import Foundation
         do {
             let e = try await ProviderDAVWrites.require(root, c)
             try expect(e.isDirectory, "confirmed new collection")
-            try await exercise(c, work)
+            if CommandLine.arguments.contains("--trash-smoke") {
+                try await smokeTrash(c, work)
+            } else {
+                try await exercise(c, work)
+                try await checkTrash(c, work)
+            }
         } catch { issue = error }
         let ownedEntry = try await ProviderDAVWrites.require(root, original)
         try await DAVFiles.delete(endpoint: original.endpoint, username: original.username, password: original.password, entry: ownedEntry)
@@ -67,13 +95,17 @@ import Foundation
         try await ProviderDAVWrites.delete(copy, recursive: false, c)
         let recoveryName = "KCloud-Recovery-" + UUID().uuidString.lowercased()
         let backup = try DAVFiles.safeChildURL(endpoint: root, directory: root, name: recoveryName)
-        var interrupted: ProviderRecovery? = try ProviderRecovery(updated.url, backup: backup, to: updated.url, deleting: false, credentials: c)
+        var interrupted: ProviderRecovery? = try ProviderRecovery(updated.url, backup: backup, to: updated.url, deleting: false, credentials: c, backupSHA256: newProof.sha256)
         try await DAVFiles.move(updated, to: backup, credentials: c)
-        await ProviderRecovery.recover(c)
-        try expect(try await DAVFiles.metadata(at: backup, credentials: c) != nil, "live recovery lock")
+        try recoverInSeparateProcess(c)
+        try expect(try await DAVFiles.metadata(at: backup, credentials: c) != nil, "cross-process live recovery lock")
         withExtendedLifetime(interrupted) {}
         interrupted = nil
-        await ProviderRecovery.recover(c)
+        let other = DAVAccessCredentials(endpoint: c.endpoint, username: c.username, password: c.password, connectionID: UUID().uuidString)
+        try recoverInSeparateProcess(other)
+        await ProviderRecovery.recover(c) { throw ProviderWriteError.readOnly }
+        try expect(try await DAVFiles.metadata(at: updated.url, credentials: c) == nil, "account change and read-only recovery guard")
+        try recoverInSeparateProcess(c)
         let recovered = try await ProviderDAVWrites.require(updated.url, c)
         try expect(recovered.size == updated.size, "interrupted edit restored")
         print("Conflict copy and interrupted commit verified")

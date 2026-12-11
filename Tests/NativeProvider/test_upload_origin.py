@@ -7,8 +7,8 @@ repo = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory(prefix="mochimount-origin-") as tmp:
     scratch = Path(tmp)
     executable = scratch / "checks"
-    shared = ["DAVFiles", "DAVSharedTypes", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "LocalCacheDownload", "UploadEvidence",
-              "CacheDiskUsage", "FinderOfflineReadiness", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "NativeRetentionStore"]
+    shared = ["DAVFiles", "DAVSharedTypes", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "ProviderDAVWrites", "ProviderRecovery", "LocalCacheDownload", "UploadEvidence",
+              "CacheDiskUsage", "FinderOfflineReadiness", "FinderTrash", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "NativeRetentionStore"]
     sources = [*(repo / "Sources/KCloudPlus" / (name + ".swift") for name in shared),
                *sorted((repo / "NativeProvider").glob("*.swift"))]
     for main, program in [("OfflineReadinessChecks", scratch / "readiness"), ("UploadOriginChecks", executable)]:

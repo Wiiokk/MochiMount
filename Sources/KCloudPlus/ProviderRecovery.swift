@@ -10,6 +10,7 @@ final class ProviderRecovery: @unchecked Sendable {
         let backup: URL
         let target: URL?
         let deleting: Bool
+        var backupSHA256: Data?
     }
     private let file: URL
     private let descriptor: Int32
@@ -23,13 +24,13 @@ final class ProviderRecovery: @unchecked Sendable {
         return dir
     }
 
-    init(_ source: URL, backup: URL, to target: URL?, deleting: Bool, credentials: DAVAccessCredentials) throws {
+    init(_ source: URL, backup: URL, to target: URL?, deleting: Bool, credentials: DAVAccessCredentials, backupSHA256: Data? = nil) throws {
         let dir = try Self.directory(credentials)
         let file = dir.appendingPathComponent(backup.lastPathComponent)
         let descriptor = open(file.path, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR | O_EXLOCK, 0o600)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         do {
-            let bytes = try JSONEncoder().encode(Record(original: source, backup: backup, target: target, deleting: deleting))
+            let bytes = try JSONEncoder().encode(Record(original: source, backup: backup, target: target, deleting: deleting, backupSHA256: backupSHA256))
             try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: bytes)
             guard fsync(descriptor) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
@@ -46,9 +47,10 @@ final class ProviderRecovery: @unchecked Sendable {
 
     /// If a replacement's original name is empty and the commit target is also absent, move the
     /// parked original back with Overwrite:F. Ambiguous states and acknowledged deletes stay intact.
-    static func recover(_ c: DAVAccessCredentials) async {
+    static func recover(_ c: DAVAccessCredentials, authorize: () async throws -> Void = {}) async {
         guard let dir = try? directory(c), let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for file in files {
+            guard !Task.isCancelled else { return }
             // Previous releases may still have a journal and its matching remote backup.
             let name = file.lastPathComponent
             guard let prefix = ["MochiMount-Recovery-", "KCloud-Recovery-"].first(where: name.hasPrefix),
@@ -68,6 +70,11 @@ final class ProviderRecovery: @unchecked Sendable {
                 guard !record.deleting, try await DAVFiles.metadata(at: record.original, credentials: c) == nil else { continue }
                 if let target = record.target, target.pathComponents != record.original.pathComponents,
                    try await DAVFiles.metadata(at: target, credentials: c) != nil { continue }
+                if let expected = record.backupSHA256 {
+                    guard try await ProviderDAVWrites.fingerprint(parked, c) == expected else { continue }
+                }
+                do { try await authorize(); try Task.checkCancellation() }
+                catch { return }
                 try await DAVFiles.move(parked, to: record.original, credentials: c)
                 _ = unlink(file.path)
             } catch { continue }

@@ -45,6 +45,7 @@ struct UploadBatchSheet: View {
                         }
                     }
                     .padding(14)
+                    BatchAlertControls(alerts: workspace.batchAlerts, batch: batch, account: workspace.batchAccount)
                     Divider()
                     HStack(spacing: 12) {
                         Picker("筛选批次项目", selection: $attentionOnly) {

@@ -12,6 +12,9 @@ struct NativeRetentionStore {
         var accessed: Date
         var name: String?
         var isDirectory: Bool?
+        var keepUntil: Date?
+
+        func isHeld(at now: Date) -> Bool { pinned || (keepUntil.map { $0 > now } ?? false) }
     }
     private let directory: URL
     private static let lock = NSLock()
@@ -33,14 +36,14 @@ struct NativeRetentionStore {
         return try? JSONDecoder().decode(Record.self, from: data)
     }
     func isPinned(_ id: NSFileProviderItemIdentifier) -> Bool {
-        Self.lock.withLock { record(id)?.pinned == true }
+        Self.lock.withLock { record(id)?.isHeld(at: clock()) == true }
     }
     func pinnedIdentifiers() -> Set<String> {
         Self.lock.withLock {
             let names = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
             return Set(names.compactMap { file in
                 guard file.pathExtension == "json", let data = try? Data(contentsOf: file),
-                      let entry = try? JSONDecoder().decode(Record.self, from: data), entry.pinned else { return nil }
+                      let entry = try? JSONDecoder().decode(Record.self, from: data), entry.isHeld(at: clock()) else { return nil }
                 return entry.identifier
             })
         }
@@ -54,8 +57,48 @@ struct NativeRetentionStore {
                 try Task.checkCancellation()
                 guard file.pathExtension == "json" else { return nil }
                 let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
-                return record.pinned && record.isDirectory != false ? record : nil
+                return record.isHeld(at: clock()) && record.isDirectory != false ? record : nil
             }
+        }
+    }
+
+    func pinSettings(_ id: NSFileProviderItemIdentifier) -> (permanent: Bool, until: Date?) {
+        Self.lock.withLock {
+            let item = record(id)
+            return (item?.pinned == true, item?.keepUntil.flatMap { $0 > clock() ? $0 : nil })
+        }
+    }
+
+    func setDeadline(_ id: NSFileProviderItemIdentifier, until: Date?, name: String?, isDirectory: Bool?) throws {
+        try Self.lock.withLock {
+            if let until, until <= clock() { throw NSError(domain: "MochiMount.Retention", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择今天或之后的保留日期。"]) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var item = record(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
+            item.keepUntil = until
+            if let name { item.name = name }
+            if let isDirectory { item.isDirectory = isDirectory }
+            try JSONEncoder().encode(item).write(to: file(id), options: .atomic)
+        }
+    }
+
+    func expiredDeadlines() throws -> [Record] {
+        let files: [URL]
+        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        return try files.compactMap { url in
+            guard url.pathExtension == "json" else { return nil }
+            try Task.checkCancellation()
+            let value = try JSONDecoder().decode(Record.self, from: Data(contentsOf: url))
+            return value.keepUntil.map { $0 <= clock() } == true ? value : nil
+        }
+    }
+
+    func acknowledgeExpiry(_ old: Record) throws {
+        try Self.lock.withLock {
+            let id = NSFileProviderItemIdentifier(old.identifier)
+            guard var value = record(id), value.keepUntil == old.keepUntil else { return }
+            value.keepUntil = nil
+            try JSONEncoder().encode(value).write(to: file(id), options: .atomic)
         }
     }
 
@@ -69,7 +112,7 @@ struct NativeRetentionStore {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             var item = record(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
             item.accessed = clock()
-            if let pinned { item.pinned = pinned }
+            if let pinned { item.pinned = pinned; if pinned { item.keepUntil = nil } }
             if let name { item.name = name }
             if let isDirectory { item.isDirectory = isDirectory }
             try JSONEncoder().encode(item).write(to: file(id), options: .atomic)
@@ -79,7 +122,7 @@ struct NativeRetentionStore {
         let names = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         return names.compactMap { url in
             guard !Task.isCancelled, url.pathExtension == "json", let data = try? Data(contentsOf: url),
-                  let item = try? JSONDecoder().decode(Record.self, from: data), !item.pinned, item.accessed < cutoff else { return nil }
+                  let item = try? JSONDecoder().decode(Record.self, from: data), !item.isHeld(at: clock()), item.accessed < cutoff else { return nil }
             return item
         }
     }
@@ -88,8 +131,8 @@ struct NativeRetentionStore {
     /// During that await the file may have been opened, pinned, or moved under a pinned folder.
     private func stillEvictable(_ old: Record, ancestors: [NSFileProviderItemIdentifier]) -> Bool {
         Self.lock.withLock {
-            guard let current = record(.init(old.identifier)), !current.pinned, current.accessed == old.accessed else { return false }
-            return !ancestors.contains { record($0)?.pinned == true }
+            guard let current = record(.init(old.identifier)), !current.isHeld(at: clock()), current.accessed == old.accessed else { return false }
+            return !ancestors.contains { record($0)?.isHeld(at: clock()) == true }
         }
     }
 
@@ -100,7 +143,7 @@ struct NativeRetentionStore {
                  evict: (NSFileProviderItemIdentifier) async throws -> Void,
                  download: (NSFileProviderItemIdentifier) async throws -> Void) async throws {
         let retained = NSError(domain: "MochiMount.Retention", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "请先取消此项目或上级文件夹的长期保留，再释放访达本地副本。"
+            NSLocalizedDescriptionKey: "请先取消此项目或上级文件夹的保留设置，再释放访达本地副本。"
         ])
         guard !(try ancestors(id)).contains(where: isPinned) else { throw retained }
         let previous = Self.lock.withLock { record(id) }
@@ -218,7 +261,7 @@ struct NativeRetentionStore {
     func removeIfUnchanged(_ old: Record) {
         Self.lock.withLock {
             let id = NSFileProviderItemIdentifier(old.identifier)
-            if let item = record(id), !item.pinned, item.accessed == old.accessed { try? FileManager.default.removeItem(at: file(id)) }
+            if let item = record(id), !item.isHeld(at: clock()), item.accessed == old.accessed { try? FileManager.default.removeItem(at: file(id)) }
         }
     }
 }

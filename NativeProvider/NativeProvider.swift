@@ -21,19 +21,24 @@ final class NativeProvider: NSObject, NSFileProviderReplicatedExtension, NSFileP
     let domain: NSFileProviderDomain
     let index: NativeProviderIndex
     let service: ProviderService
+    private var recoveryTask: Task<Void, Never>?
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         index = NativeProviderIndex(account:domain.identifier.rawValue)
         service = ProviderService(domain)
         super.init()
-        Task {
+        recoveryTask = Task {
             if (try? isReadOnly()) == false, let login = try? credentials() {
-                await ProviderRecovery.recover(login)
+                await ProviderRecovery.recover(login) {
+                    let active = try self.login()
+                    guard !active.readOnly, active.endpoint == login.endpoint, active.username == login.username,
+                          active.password == login.password else { throw ProviderWriteError.readOnly }
+                }
             }
         }
     }
-    func invalidate() { service.invalidate() }
+    func invalidate() { recoveryTask?.cancel(); service.invalidate() }
     private func login() throws -> NativeProviderLogin {
         do { return try NativeProviderVault.read(domain:domain.identifier.rawValue) }
         catch { throw NSFileProviderError(.notAuthenticated) }

@@ -56,6 +56,7 @@ private final class VerificationModel: ObservableObject {
         do {
             guard let account = cloud.savedConnectionID else { throw CloudFailure("请先连接这个文件所属的账号。") }
             let target = try await NativeProviderHost.verificationTarget(account: account, ticket: ticket)
+            guard target.purpose == nil || target.purpose == "verify" else { throw CloudFailure("请在访达重新选择文件。") }
             try Task.checkCancellation()
             let c = try cloud.accessCredentials()
             guard c.connectionID == account else { throw CloudFailure("连接已切换。请在访达中重新选择文件。") }

@@ -216,6 +216,8 @@ final class NativeProviderIndex: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS uploadIdentity(nodeID TEXT PRIMARY KEY, baseline TEXT, originalPath TEXT, firstMove REAL, lastMove REAL);
             CREATE TRIGGER IF NOT EXISTS discardUploadIdentity AFTER DELETE ON nodes BEGIN DELETE FROM uploadIdentity WHERE nodeID=OLD.id; END;
             CREATE TABLE IF NOT EXISTS verifyTickets(token TEXT PRIMARY KEY, nodeID TEXT NOT NULL, issued REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS folderTicketPurpose(token TEXT PRIMARY KEY, purpose TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS discardFolderPurpose AFTER DELETE ON verifyTickets BEGIN DELETE FROM folderTicketPurpose WHERE token=OLD.token; END;
             """
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw storageError }
     }
@@ -230,14 +232,52 @@ final class NativeProviderIndex: @unchecked Sendable {
         }
     }
 
-    func issueVerification(for id: NSFileProviderItemIdentifier, now: Date = Date()) throws -> UUID {
+    func uploadBaseline(for id: NSFileProviderItemIdentifier) throws -> UploadBaseline? {
         try database { db in
             try verificationTables(db)
-            guard let entry = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first,
-                  try !JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory else { throw NSFileProviderError(.noSuchItem) }
+            guard let json = try rows(db, "SELECT baseline FROM uploadIdentity WHERE nodeID=?", [id.rawValue]).first?.first,
+                  !json.isEmpty else { return nil }
+            return try JSONDecoder().decode(UploadBaseline.self, from: Data(json.utf8))
+        }
+    }
+
+    func issuePinTicket(_ items: [NSFileProviderItemIdentifier], now: Date = Date()) throws -> UUID {
+        try database { db in
+            guard !items.isEmpty, items.allSatisfy({ ![.rootContainer, .workingSet, .trashContainer].contains($0) }) else {
+                throw CocoaError(.featureUnsupported)
+            }
+            let token = UUID()
+            let data = try JSONEncoder().encode(items.map(\.rawValue))
+            _ = try rows(db, "CREATE TABLE IF NOT EXISTS pinTickets(token TEXT PRIMARY KEY,items TEXT NOT NULL,issued REAL NOT NULL)")
+            _ = try rows(db, "DELETE FROM pinTickets WHERE issued < ?", [String(now.addingTimeInterval(-900).timeIntervalSince1970)])
+            _ = try rows(db, "INSERT INTO pinTickets VALUES(?,?,?)", [token.uuidString, String(decoding: data, as: UTF8.self), String(now.timeIntervalSince1970)])
+            return token
+        }
+    }
+
+    func pinTicketItems(_ token: UUID, consume: Bool, now: Date = Date()) throws -> [NSFileProviderItemIdentifier] {
+        try database { db in
+            guard let value = try rows(db, "SELECT items FROM pinTickets WHERE token=? AND issued>=?",
+                [token.uuidString, String(now.addingTimeInterval(-900).timeIntervalSince1970)]).first?.first else {
+                throw NSFileProviderError(.noSuchItem)
+            }
+            if consume { _ = try rows(db, "DELETE FROM pinTickets WHERE token=?", [token.uuidString]) }
+            return try JSONDecoder().decode([String].self, from: Data(value.utf8)).map { NSFileProviderItemIdentifier($0) }
+        }
+    }
+
+    func issueVerification(for id: NSFileProviderItemIdentifier, purpose: String = "verify", now: Date = Date()) throws -> UUID {
+        try database { db in
+            try verificationTables(db)
+            guard ["verify", "watchfolder", "scanfolder"].contains(purpose),
+                  let entry = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first,
+                  try JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory == (purpose != "verify") else { throw NSFileProviderError(.noSuchItem) }
             _ = try rows(db, "DELETE FROM verifyTickets WHERE issued < ?", [String(now.addingTimeInterval(-600).timeIntervalSince1970)])
             let token = UUID()
             _ = try rows(db, "INSERT INTO verifyTickets VALUES(?,?,?)", [token.uuidString, id.rawValue, String(now.timeIntervalSince1970)])
+            if purpose != "verify" {
+                _ = try rows(db, "INSERT INTO folderTicketPurpose VALUES(?,?)", [token.uuidString, purpose])
+            }
             return token
         }
     }
@@ -246,7 +286,8 @@ final class NativeProviderIndex: @unchecked Sendable {
         try database { db in
             try verificationTables(db)
             guard let row = try rows(db, """
-                SELECT n.path,u.baseline,u.originalPath,u.firstMove,u.lastMove FROM verifyTickets t
+                SELECT n.path,u.baseline,u.originalPath,u.firstMove,u.lastMove,coalesce(p.purpose,'verify') FROM verifyTickets t
+                LEFT JOIN folderTicketPurpose p ON t.token=p.token
                 JOIN nodes n ON n.id=t.nodeID LEFT JOIN uploadIdentity u ON u.nodeID=n.id
                 WHERE t.token=? AND t.issued>=?
                 """, [token.uuidString, String(now.addingTimeInterval(-600).timeIntervalSince1970)]).first else { throw NSFileProviderError(.noSuchItem) }
@@ -255,7 +296,7 @@ final class NativeProviderIndex: @unchecked Sendable {
                 baseline: row[1].isEmpty ? nil : JSONDecoder().decode(UploadBaseline.self, from: Data(row[1].utf8)),
                 previousPath: row[2].isEmpty ? nil : remote(row[2], endpoint: endpoint),
                 firstMovedAt: Double(row[3]).map(Date.init(timeIntervalSince1970:)),
-                lastMovedAt: Double(row[4]).map(Date.init(timeIntervalSince1970:)))
+                lastMovedAt: Double(row[4]).map(Date.init(timeIntervalSince1970:)), purpose: row[5])
         }
     }
 

@@ -64,6 +64,16 @@ import Foundation
         let entry = DAVEntry(url: endpoint.appendingPathComponent("saved"), name: "saved", isDirectory: false,
                              size: 5, createdAt: nil, modifiedAt: Date(timeIntervalSince1970: 1), etag: "etag")
         let node = try index.remember([entry], endpoint: endpoint)[0]
+        let issued = Date(timeIntervalSince1970: 1_600_000_000)
+        let token = try index.issuePinTicket([node.0], now: issued)
+        let selected = try index.pinTicketItems(token, consume: false, now: issued)
+        precondition(selected == [node.0])
+        let consumed = try index.pinTicketItems(token, consume: true, now: issued)
+        precondition(consumed == selected)
+        precondition((try? index.pinTicketItems(token, consume: true, now: issued)) == nil)
+        let expired = try index.issuePinTicket([node.0], now: issued)
+        precondition((try? index.pinTicketItems(expired, consume: true, now: issued.addingTimeInterval(901))) == nil)
+        precondition((try? index.issuePinTicket([.rootContainer], now: issued)) == nil)
         let original = try ProviderItem(id: node.0, parent: node.1, entry: entry, domain: domain, readOnly: true)
         var stamp = ProviderLocalMetadata()
         stamp.lastUsedDate = Date(timeIntervalSince1970: 333)

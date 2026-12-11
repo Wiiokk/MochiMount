@@ -7,6 +7,7 @@ struct UploadConfirmation: Codable, Equatable, Sendable {
     let confirmedAt: Date
     let etag: String?
     let modifiedAt: Date?
+    var fingerprint: UploadFingerprint? = nil
 }
 
 struct UploadFingerprint: Codable, Equatable, Sendable {
@@ -57,15 +58,22 @@ struct FinderVerificationTarget: Codable, Sendable {
     let previousPath: URL?
     let firstMovedAt: Date?
     let lastMovedAt: Date?
+    var purpose: String? = nil
 
-    static func launchURL(ticket: UUID) -> URL {
-        URL(string: "mochimount://verify/" + ticket.uuidString)!
+    static func launchURL(ticket: UUID, purpose: String = "verify") -> URL {
+        URL(string: "mochimount://" + purpose + "/" + ticket.uuidString)!
     }
 
-    static func ticket(from url: URL) -> UUID? {
-        guard url.scheme?.lowercased() == "mochimount", url.host == "verify",
+    static func ticket(from url: URL, purpose: String = "verify") -> UUID? {
+        guard url.scheme?.lowercased() == "mochimount", url.host == purpose,
               url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
               url.pathComponents.count == 2 else { return nil }
         return UUID(uuidString: url.lastPathComponent)
     }
+}
+
+struct FinderPinSelection: Codable, Sendable {
+    let count: Int
+    let firstName: String
+    let currentDeadline: Date?
 }

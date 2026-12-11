@@ -35,6 +35,12 @@ import Foundation
         let file = try index.isKnownFile(firstChild.0)
         let folder = try index.isKnownFile(ids[0].0)
         precondition(file && !folder)
+        let selectedFolder = ids[0].0
+        let scanTicket = try index.issueVerification(for: selectedFolder, purpose: "scanfolder")
+        let scanTarget = try index.consumeVerification(scanTicket, endpoint: endpoint)
+        precondition(scanTarget.purpose == "scanfolder")
+        do { _ = try index.issueVerification(for: firstChild.0, purpose: "watchfolder"); fatalError("file accepted as folder") } catch { }
+        do { _ = try index.issueVerification(for: selectedFolder); fatalError("folder accepted for file verification") } catch { }
         let checkIndex = NativeProviderIndex(account: "verification", base: base)
         let otherAccount = NativeProviderIndex(account: "other", base: base)
         let original = entry(endpoint.appendingPathComponent("original"), folder: false)

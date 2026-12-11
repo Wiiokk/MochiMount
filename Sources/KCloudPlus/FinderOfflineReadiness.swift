@@ -20,6 +20,7 @@ struct FinderOfflineFolder: Codable, Identifiable, Sendable {
 
     let id: String
     let name: String
+    var keepUntil: Date?
     var finished = false
     var files = 0
     var ready = 0

@@ -5,13 +5,40 @@ import Combine
 final class KCloudRuntime: NSObject, NSApplicationDelegate {
     let cloud = CloudModel()
     lazy var workspace = WorkspaceModel(cloud: cloud)
-    lazy var status = CloudStatusItem(cloud: cloud, workspace: workspace, show: { [weak self] page in
+    lazy var folderTools = FolderTools(cloud)
+    lazy var folderWindow = FolderToolsWindow(folderTools)
+    private var launchedFromFolderAction = false
+    lazy var status = CloudStatusItem(cloud: cloud, workspace: workspace, folderTools: folderTools, show: { [weak self] page in
         self?.show(page)
     })
+    private var pinWindows: [UUID: FinderPinWindow] = [:]
     private var verificationWindows: [UUID: FinderVerificationWindow] = [:]
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
+            if let ticket = FinderVerificationTarget.ticket(from: url, purpose: "keep-until") {
+                if pinWindows[ticket] == nil {
+                    pinWindows[ticket] = FinderPinWindow(cloud: cloud, ticket: ticket) { [weak self] in
+                        self?.pinWindows.removeValue(forKey: ticket)
+                    }
+                }
+                continue
+            }
+            if let purpose = url.host, ["watchfolder", "scanfolder"].contains(purpose),
+               let token = FinderVerificationTarget.ticket(from: url, purpose: purpose) {
+                launchedFromFolderAction = true
+                folderWindow.present()
+                Task {
+                    do {
+                        guard let account = cloud.savedConnectionID else { throw CloudFailure("请先连接云盘。") }
+                        let target = try await NativeProviderHost.verificationTarget(account: account, ticket: token)
+                        guard account == cloud.savedConnectionID, target.purpose == purpose else { throw CloudFailure("请在访达重新选择文件夹操作。") }
+                        if purpose == "watchfolder" { try await folderTools.addWatch(target.remote) }
+                        else { folderTools.count(target.remote) }
+                    } catch { folderTools.showError(error) }
+                }
+                continue
+            }
             guard let ticket = FinderVerificationTarget.ticket(from: url), verificationWindows[ticket] == nil else { continue }
             verificationWindows[ticket] = FinderVerificationWindow(cloud: cloud, ticket: ticket) { [weak self] in
                 self?.verificationWindows.removeValue(forKey: ticket)
@@ -27,7 +54,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // AppKit only exposes the initial Apple event during this callback.
         let quietLogin = LoginLaunchContext.currentIsLoginItem && LoginWindowPreference.isEnabled()
-        workspace.installIssueNotifications { [weak self] in self?.show("issues") }
+        workspace.installIssueNotifications(openBatch: { [weak self] in self?.show("transfers") }) { [weak self] in self?.show("issues") }
         maintenance = Task {
             while !Task.isCancelled {
                 do {
@@ -42,10 +69,11 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 catch { try? await Task.sleep(for: .seconds(900)) }
             }
         }
+        folderTools.start()
         status.install()
         cloud.start()
         // AppKit can deliver the Finder URL before didFinishLaunching. Keep its result window in front.
-        if !quietLogin && verificationWindows.isEmpty {
+        if !quietLogin && !launchedFromFolderAction && verificationWindows.isEmpty && pinWindows.isEmpty {
             presentMainWindow()
         } else if #unavailable(macOS 15.0) {
             // Sonoma can restore a window saved by an older release before didFinishLaunching.
@@ -69,10 +97,21 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if cancellingForQuit { return .terminateLater }
-        guard workspace.hasManagedWork else { return .terminateNow }
+        guard workspace.hasManagedWork else {
+            guard DropPreflightPresenter.hasActiveDelivery else { return .terminateNow }
+            cancellingForQuit = true
+            Task {
+                await DropPreflightPresenter.stopForQuit()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
         let alert = NSAlert()
         alert.messageText = "还有 MochiMount 传输正在处理"
         alert.informativeText = "保留任务后，上传可在下次启动时恢复，暂停的下载可在传输队列中继续。"
+        if DropPreflightPresenter.hasActiveDelivery {
+            alert.informativeText += " 投递窗口将停止后续文件，并完成已开始的提交。"
+        }
         alert.addButton(withTitle: "继续传输").keyEquivalent = "\r"
         alert.addButton(withTitle: "保留任务并退出")
         alert.addButton(withTitle: "取消传输并退出").hasDestructiveAction = true
@@ -80,13 +119,15 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         guard choice == .alertSecondButtonReturn || choice == .alertThirdButtonReturn else { return .terminateCancel }
         cancellingForQuit = true
         Task {
+            async let dropFinished: Void = DropPreflightPresenter.stopForQuit()
             await workspace.prepareManagedForQuit(keepingUploads: choice == .alertSecondButtonReturn)
+            await dropFinished
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
 
-    func applicationWillTerminate(_ notification: Notification) { maintenance?.cancel(); status.remove() }
+    func applicationWillTerminate(_ notification: Notification) { maintenance?.cancel(); folderTools.stop(); workspace.batchAlerts.stop(); status.remove() }
 
     func setWindowOpener(_ open: @escaping () -> Void) {
         openMainWindow = open
@@ -103,6 +144,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     }
 
     func show(_ page: String) {
+        if page == "folder-activity" { folderTools.mode = 0; folderWindow.present(); return }
         cloud.pendingPage = page
         presentMainWindow()
         NSApp.activate()
@@ -113,6 +155,8 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
 final class CloudStatusItem: NSObject, NSMenuDelegate {
     private let cloud: CloudModel
     private let workspace: WorkspaceModel
+    private let folderTools: FolderTools
+    private let watchMenu = NSMenuItem()
     private let show: (String) -> Void
     private(set) var item: NSStatusItem?
     private var observations = Set<AnyCancellable>()
@@ -124,16 +168,19 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private let finder = NSMenuItem()
     private let mount = NSMenuItem()
     private let health = NSMenuItem()
+    private let connection = NSMenuItem()
     private let transfers = NSMenuItem()
     private let issues = NSMenuItem()
     private let uploadBatch = NSMenuItem()
+    private let trashMenu = FinderTrashMenu()
     private let offline = FinderOfflineMenu()
     private let extraCount = NSMenuItem()
     private let activeRows = (0..<3).map { _ in NSMenuItem() }
 
-    init(cloud: CloudModel, workspace: WorkspaceModel, show: @escaping (String) -> Void) {
+    init(cloud: CloudModel, workspace: WorkspaceModel, folderTools: FolderTools, show: @escaping (String) -> Void) {
         self.cloud = cloud
         self.workspace = workspace
+        self.folderTools = folderTools
         self.show = show
         super.init()
         prepareMenu()
@@ -191,6 +238,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { render() }
     func menuWillOpen(_ menu: NSMenu) {
+        trashMenu.refresh(cloud)
         offline.open(cloud)
         dropTray.refreshMenu()
         workspace.refreshFinderActivity()
@@ -215,6 +263,9 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             row.indentationLevel = 1
         }
         add(offline.item, "文件夹离线状态", #selector(openStorage))
+        add(watchMenu, "文件夹动态", #selector(openFolderActivity))
+        menu.addItem(trashMenu.item)
+        add(NSMenuItem(), "最近删除…", #selector(openTrash))
         add(issues, "同步问题", #selector(openIssues))
         add(uploadBatch, "上传批次", #selector(openUploadBatch))
         uploadBatch.image = NSImage(systemSymbolName: "tray.full", accessibilityDescription: nil)
@@ -223,7 +274,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         health.isEnabled = false
         add(files, "应用文件浏览器", #selector(openFiles))
         add(mount, "启用访达位置", #selector(toggleMount))
-        add(NSMenuItem(), "连接管理…", #selector(openConnection))
+        add(connection, "连接管理…", #selector(openConnection))
         add(NSMenuItem(), "偏好设置…", #selector(openSettings))
         menu.addItem(.separator())
         let quit = NSMenuItem()
@@ -241,6 +292,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
 
     private func render() {
         guard let button = item?.button else { return }
+        connection.title = cloud.authorizationFailureDate == nil ? "连接管理…" : "重新连接 123 云盘…"
         offline.configure(cloud)
         let running = workspace.jobs.filter { $0.state == .running }
         let count = running.count
@@ -321,6 +373,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         mount.title = cloud.isMounted ? "停用访达位置…" : "启用访达位置"
     }
 
+    @objc private func openTrash() { show("trash") }
     @objc private func openStorage() { show("storage") }
     @objc private func openOverview() { show("overview") }
     @objc private func openUploadBatch() {
@@ -330,6 +383,33 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     @objc private func openFiles() { show("files") }
     @objc private func openTransfers() { show("transfers") }
     @objc private func openIssues() { show("issues") }
+    private struct WatchedLocation {
+        let account: String
+        let url: URL
+    }
+
+    private func refreshWatchMenu() {
+        let submenu = NSMenu(title: "文件夹动态")
+        let manage = submenu.addItem(withTitle: "查看与管理关注的文件夹…", action: #selector(openFolderActivity), keyEquivalent: "")
+        manage.target = self
+        if let account = cloud.savedConnectionID, !folderTools.changes.isEmpty {
+            submenu.addItem(.separator())
+            for change in folderTools.changes.prefix(5) {
+                let label = change.kind + " · " + change.url.lastPathComponent
+                let row = submenu.addItem(withTitle: label, action: #selector(revealWatchedLocation(_:)), keyEquivalent: "")
+                row.target = self
+                row.representedObject = WatchedLocation(account: account, url: change.kind == "移出" ? change.url.deletingLastPathComponent() : change.url)
+                row.toolTip = change.date.formatted() + " · 在访达定位"
+            }
+        }
+        watchMenu.submenu = submenu
+    }
+
+    @objc private func revealWatchedLocation(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? WatchedLocation, target.account == cloud.savedConnectionID else { return }
+        folderTools.reveal(target.url)
+    }
+    @objc private func openFolderActivity() { show("folder-activity") }
     @objc private func openConnection() { show("connection") }
     @objc private func openSettings() { show("advanced") }
     @objc private func openFinder() { cloud.openVolume() }

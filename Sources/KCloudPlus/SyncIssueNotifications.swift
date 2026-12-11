@@ -3,6 +3,7 @@ import UserNotifications
 
 @MainActor
 final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
+    var openBatch: ((String, UUID) -> Void)?
     private var center: UNUserNotificationCenter?
     private var openIssue: ((String, String) -> Void)?
     private var throttle = IssueNotificationThrottle()
@@ -52,6 +53,23 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
         center?.removeAllDeliveredNotifications()
     }
 
+    static func issueIdentifiers(in requests: [UNNotificationRequest]) -> [String] {
+        requests.compactMap { request in
+            request.content.userInfo["issue"] is String ? request.identifier : nil
+        }
+    }
+
+    func clearIssues() {
+        throttle.reset()
+        guard let center else { return }
+        Task {
+            let pending = await center.pendingNotificationRequests()
+            center.removePendingNotificationRequests(withIdentifiers: Self.issueIdentifiers(in: pending))
+            let delivered = await center.deliveredNotifications().map(\.request)
+            center.removeDeliveredNotifications(withIdentifiers: Self.issueIdentifiers(in: delivered))
+        }
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list])
@@ -63,6 +81,10 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
            let account = payload["account"] as? String, let issue = payload["issue"] as? String {
             Task { @MainActor in self.openIssue?(account, issue) }
+        }
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           let account = payload["account"] as? String, let raw = payload["batch"] as? String, let batch = UUID(uuidString: raw) {
+            Task { @MainActor in self.openBatch?(account, batch) }
         }
         completionHandler()
     }

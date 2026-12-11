@@ -95,6 +95,7 @@ struct ProviderIssueContext {
 struct ProviderUploadTarget {
     let item: NSFileProviderItemIdentifier
     let expectedBytes: Int64
+    let started: Date
     let confirmation: UploadConfirmation?
 }
 
@@ -189,7 +190,7 @@ final class ProviderActivity: @unchecked Sendable {
                       row.uploadConfirmation != nil || (isLegacyUpload && row.done == length) else { continue }
                 let identifier = NSFileProviderItemIdentifier(item)
                 guard ![.rootContainer, .workingSet, .trashContainer].contains(identifier) else { continue }
-                found[row.id] = ProviderUploadTarget(item: identifier, expectedBytes: length, confirmation: row.uploadConfirmation)
+                found[row.id] = ProviderUploadTarget(item: identifier, expectedBytes: length, started: Date(timeIntervalSince1970: row.started / 1000), confirmation: row.uploadConfirmation)
             }
             return found
         }
@@ -301,6 +302,9 @@ final class ProviderTransferProgress: @unchecked Sendable {
     private let activity: ProviderActivity
     private let reportsFailure: Bool
     private let lock = NSLock()
+    private var proof: UploadFingerprint?
+    func recordProof(_ fingerprint: UploadFingerprint) { lock.withLock { proof = fingerprint } }
+
     private var started = false
     private var finished = false
     private var warning = ""
@@ -387,11 +391,18 @@ final class ProviderTransferProgress: @unchecked Sendable {
                 }
             }
             let message = sourceRemoved ? "源文件已移走或移除，本次上传已停止。" : (cancelled ? "已取消。" : (cause ?? warning))
-            let kind = context.conflictItemID != nil ? "conflictCopy" : (error == nil && !warning.isEmpty ? "warning" : nil)
+            let auth = error.map { error -> Bool in
+                let ns = error as NSError
+                if ns.domain == NSFileProviderErrorDomain, ns.code == NSFileProviderError.notAuthenticated.rawValue { return true }
+                switch error { case DAVProbeError.invalidCredentials, DAVProbeError.http(401): return true; default: return false }
+            } ?? false
+            let kind = context.conflictItemID != nil ? "conflictCopy" : (auth ? "authorization" : (error == nil && !warning.isEmpty ? "warning" : nil))
+            var receipt = confirmedUpload
+            receipt?.fingerprint = proof
             activity.record(domain: domain, id: row, name: name, direction: direction, done: confirmedUpload?.bytes,
                             total: confirmedUpload?.bytes, state: state, message: message, context: context, issueKind: kind,
                             retryKind: context.conflictItemID == nil && !hasRecoveryCheckpoint ? retryKind : nil,
-                            uploadConfirmation: confirmedUpload)
+                            uploadConfirmation: receipt)
         }
     }
 }

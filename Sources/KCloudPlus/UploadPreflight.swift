@@ -3,7 +3,7 @@ import Foundation
 
 /// The directory descriptor binds publication to the reviewed directory. RENAME_EXCL
 /// makes a destination created after review a collision instead of an overwrite.
-private final class DropDirectory {
+final class DropDirectory {
     struct Identity: Equatable {
         let device: dev_t
         let inode: ino_t
@@ -58,6 +58,10 @@ struct DropSourceStamp: Equatable {
     init(_ url: URL) throws {
         var info = stat()
         guard lstat(url.path, &info) == 0 else { throw DropDirectory.systemError() }
+        self.init(info)
+    }
+
+    init(_ info: stat) {
         device = info.st_dev
         inode = info.st_ino
         mode = info.st_mode
@@ -85,7 +89,11 @@ struct DropReviewItem: Identifiable {
     var fileCount = 0
     var bytes: Int64 = 0
     var selected = true
-    fileprivate var stamps: [String: DropSourceStamp] = [:]
+    var existingFolderName: String?
+    var existingFolderIdentity: DropDirectory.Identity?
+    var update: FolderUpdate?
+    var outputName: String { update?.root.name ?? name }
+    var stamps: [String: DropSourceStamp] = [:]
     var isDirectory: Bool { stamps[""]?.isDirectory == true }
     var canSelect: Bool { issues.isEmpty }
 }
@@ -98,7 +106,7 @@ struct UploadPreflight {
     let existingNames: Set<String>
     var items: [DropReviewItem]
 
-    private static func nameKey(_ name: String) -> String {
+    static func nameKey(_ name: String) -> String {
         name.precomposedStringWithCanonicalMapping.lowercased()
     }
 
@@ -111,10 +119,10 @@ struct UploadPreflight {
     }
 
     func nameProblem(for item: DropReviewItem) -> String? {
-        if let error = Self.nameError(item.name, endpoint: endpoint) { return error }
-        let key = Self.nameKey(item.name)
-        if existingNames.contains(key) { return "目标已有同名项目，请改名或跳过。" }
-        if items.contains(where: { $0.id != item.id && $0.selected && $0.canSelect && Self.nameKey($0.name) == key }) {
+        if let error = Self.nameError(item.outputName, endpoint: endpoint) { return error }
+        let key = Self.nameKey(item.outputName)
+        if item.update == nil && existingNames.contains(key) { return "目标已有同名项目，请改名或跳过。" }
+        if items.contains(where: { $0.id != item.id && $0.selected && $0.canSelect && Self.nameKey($0.outputName) == key }) {
             return "另一个投递项目使用了相同名称。"
         }
         return nil
@@ -136,7 +144,8 @@ struct UploadPreflight {
     static func inspect(sources: [URL], destination: URL, root: URL, endpoint: URL) async throws -> Self {
         let directory = try DropDirectory(root: root, destination: destination)
         let names = try FileManager.default.contentsOfDirectory(atPath: destination.path)
-        let existing = Set(names.map(nameKey))
+        let byName = Dictionary(grouping: names, by: nameKey)
+        let existing = Set(byName.keys)
         var taken = existing
         let destPath = destination.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         var rows: [DropReviewItem] = []
@@ -152,6 +161,12 @@ struct UploadPreflight {
                 try snapshot(source, endpoint: endpoint, into: &row)
             }
             let key = nameKey(row.name)
+            if row.isDirectory, let matches = byName[key], matches.count == 1,
+               let existingName = matches.first,
+               let folder = try? DropDirectory(root: root, destination: destination.appendingPathComponent(existingName)) {
+                row.existingFolderName = existingName
+                row.existingFolderIdentity = folder.identity
+            }
             if taken.contains(key) {
                 row.name = numbered(row.name, taken: taken, directory: row.isDirectory)
                 row.notice = "同名项目将保留，已建议新名称。"
@@ -201,11 +216,25 @@ struct UploadPreflight {
         }
     }
 
+    func validateDestination(forUpdate row: DropReviewItem) throws {
+        try validateDestination()
+        guard let name = row.existingFolderName, let expected = row.existingFolderIdentity,
+              try DropDirectory(root: domainRoot, destination: destination.appendingPathComponent(name)).identity == expected else {
+            throw CloudFailure("要更新的文件夹已移动或更换，请重新投递。")
+        }
+    }
+
+    private func validateDestination() throws {
+        guard try DropDirectory(root: domainRoot, destination: destination).identity == directoryIdentity else {
+            throw CloudFailure("目标文件夹已移动或更换，请重新选择。")
+        }
+    }
+
     /// Prepare the whole top-level item outside the provider before a single atomic publication.
     /// Re-check both trees to catch additions, removals and symlink swaps since review.
     func deliver(_ item: DropReviewItem, validate: @escaping @MainActor () async throws -> Void) async throws -> URL {
         try Task.checkCancellation()
-        guard item.canSelect, let approved = items.first(where: { $0.id == item.id }), approved.selected,
+        guard item.update == nil, item.canSelect, let approved = items.first(where: { $0.id == item.id }), approved.selected,
               approved.name == item.name, nameProblem(for: approved) == nil else { throw CloudFailure("请重新检查投递项目和目标名称。") }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("MochiMount-Drop-" + UUID().uuidString, isDirectory: true)
         guard !temp.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with:

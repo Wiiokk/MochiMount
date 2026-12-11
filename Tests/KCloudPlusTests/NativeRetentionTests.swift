@@ -29,6 +29,40 @@ struct NativeRetentionTests {
         #expect(reopened.isPinned(file))
     }
 
+    @Test func timedPinExpiresRestoresAndHonorsRepinning() async throws {
+        let f = try RetentionFixture()
+        defer { f.clean() }
+        let end = f.epoch.addingTimeInterval(3600)
+        let later = NativeRetentionStore(account: "fixture", base: f.base, clock: { end })
+        try f.store.setDeadline(f.parent, until: end, name: "folder", isDirectory: true)
+        #expect(f.store.pinnedIdentifiers().contains(f.parent.rawValue))
+        #expect(try f.store.readinessPins().map(\.identifier) == [f.parent.rawValue])
+        #expect(f.store.policy(for: f.parent) == .downloadEagerlyAndKeepDownloaded)
+        await #expect(throws: (any Error).self) {
+            try await f.store.release(f.file, ancestors: { [$0, f.parent, .rootContainer] },
+                                      evict: { _ in Issue.record("Inherited temporary pin was lost") }, download: { _ in })
+        }
+        #expect(later.policy(for: f.parent) == .inherited)
+        var evicted = false
+        try await later.release(f.file, ancestors: { [$0, f.parent, .rootContainer] }, evict: { _ in evicted = true }, download: { _ in })
+        #expect(evicted)
+        #expect(try later.readinessPins().isEmpty)
+        let expired = try #require(later.expiredDeadlines().first)
+        try later.setDeadline(f.parent, until: end.addingTimeInterval(3600), name: nil, isDirectory: nil)
+        try later.acknowledgeExpiry(expired)
+        #expect(later.isPinned(f.parent))
+        try later.setDeadline(f.parent, until: nil, name: nil, isDirectory: nil)
+        #expect(!later.isPinned(f.parent))
+        try f.store.set(f.file, pinned: true)
+        try f.store.setDeadline(f.file, until: end, name: nil, isDirectory: nil)
+        #expect(later.isPinned(f.file))
+        try later.acknowledgeExpiry(try #require(later.expiredDeadlines().first))
+        #expect(later.isPinned(f.file))
+        try f.store.setDeadline(f.parent, until: end, name: nil, isDirectory: nil)
+        try f.store.set(f.parent, pinned: true)
+        #expect(later.isPinned(f.parent) && later.pinSettings(f.parent).until == nil)
+    }
+
     @Test func manualReleaseProtectsPinsAndPropagatesSystemRefusals() async throws {
         let f = try RetentionFixture()
         defer { f.clean() }

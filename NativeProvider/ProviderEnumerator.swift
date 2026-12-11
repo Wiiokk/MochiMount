@@ -59,7 +59,8 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                                 let entries = try await DAVFiles.list(endpoint: c.endpoint, username: c.username,
                                     password: c.password, directory: directory, timeout: 12)
                                 try Task.checkCancellation()
-                                _ = try provider.index.remember(entries, endpoint: c.endpoint, completeDirectory: directory)
+                                let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
+                                _ = try provider.index.remember(visible, endpoint: c.endpoint, completeDirectory: directory)
                             } catch DAVProbeError.http(let status) where (status == 404 || status == 410) && id != .rootContainer {
                                 try provider.index.forget(id)
                             } catch DAVProbeError.http(401) { throw NSFileProviderError(.notAuthenticated) }
@@ -73,7 +74,7 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     try await group.waitForAll()
                 }
             }
-            nodes = try provider.index.known(endpoint:c.endpoint)
+            nodes = try await ProtectedTrash(c).visible(provider.index.known(endpoint: c.endpoint), url: { $0.2.url })
         } else {
             let directory = try provider.url(for:container,using:c)
             if try provider.index.isKnownFile(container) {
@@ -82,7 +83,8 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
             }
             let entries = try await DAVFiles.list(endpoint:c.endpoint,username:c.username,password:c.password,directory:directory)
             try Task.checkCancellation()
-            nodes = try provider.index.remember(entries,endpoint:c.endpoint,completeDirectory:directory)
+            let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
+            nodes = try provider.index.remember(visible,endpoint:c.endpoint,completeDirectory:directory)
         }
         let many = nodes.count > 24
         let files = many ? try ProviderLocalMetadata.storedFiles(in: provider.domain) : []

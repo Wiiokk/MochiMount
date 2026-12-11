@@ -168,6 +168,15 @@ final class ProviderPendingWrites: @unchecked Sendable {
         }
     }
 
+    func isBusy(domain: String, items: [String]) -> Bool {
+        lock.withLock {
+            items.contains { item in
+                let key = Key(domain: domain, item: item)
+                return writes[key] != nil || deletes[key] != nil
+            }
+        }
+    }
+
     func beginDelete(_ key: Key) async -> [ProviderUploadOrigin.Receipt] {
         let active = lock.withLock {
             deletes[key, default: 0] += 1

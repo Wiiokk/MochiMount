@@ -18,9 +18,11 @@ enum FinderCacheRetention {
 
 @objc(KCloudProviderBootstrap)
 protocol NativeProviderBootstrap {
+    func protectedTrash(request: Data, reply: @escaping (Data?, String?) -> Void)
     func runtimeBuild(reply: @escaping (Data?, String?) -> Void)
     func configure(endpoint: String, username: String, password: String, readOnly: Bool, reply: @escaping (String?) -> Void)
     func checkConfiguration(reply: @escaping (String?) -> Void)
+    func pinSelection(ticket: String, reply: @escaping (Data?, String?) -> Void)
     func retentionAction(identifier: String, action: String, reply: @escaping (String?) -> Void)
     func maintainRetention(reply: @escaping (String?) -> Void)
     func maintainRetention(maxAgeHours: Int, reply: @escaping (String?) -> Void)
@@ -32,6 +34,7 @@ protocol NativeProviderBootstrap {
     func verificationTarget(ticket: String, reply: @escaping (Data?, String?) -> Void)
     func uploadCloudCheck(identifier: String, reply: @escaping (Data?, String?) -> Void)
     func conflictLocations(identifier: String, reply: @escaping (Data?, String?) -> Void)
+    func verifyAndReleaseUploadCopies(request: Data, reply: @escaping (Data?, String?) -> Void)
     func uploadCopies(request: Data, release: Bool, reply: @escaping (Data?, String?) -> Void)
     func cancelDownload(identifier: String, reply: @escaping (String?) -> Void)
     func revoke(reply: @escaping (String?) -> Void)

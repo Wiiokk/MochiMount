@@ -2,6 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <array>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key>
+        <string>app.kcloudplus.protectDeletes</string>
+        <key>NSExtensionFileProviderActionName</key>
+        <string>开启删除保护（7 天）</string>
+        <key>NSExtensionFileProviderActionActivationRule</key>
+        <string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.isFolder == YES AND $file.isTrashed != YES AND $file.userInfo.kcloudBandizipWritable == YES).@count == fileproviderItems.@count</string>
+    </dict>
 	<dict>
 		<key>NSExtensionFileProviderActionIdentifier</key>
 		<string>app.kcloudplus.verifyCloudFile</string>
@@ -32,7 +40,7 @@
 		<key>NSExtensionFileProviderActionName</key>
 		<string>长期保留</string>
 		<key>NSExtensionFileProviderActionActivationRule</key>
-		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPinned != YES).@count == fileproviderItems.@count</string>
+		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPermanent != YES).@count == fileproviderItems.@count</string>
 	</dict>
 	<dict>
 		<key>NSExtensionFileProviderActionIdentifier</key>
@@ -40,7 +48,7 @@
 		<key>NSExtensionFileProviderActionName</key>
 		<string>取消长期保留</string>
 		<key>NSExtensionFileProviderActionActivationRule</key>
-		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPinned == YES).@count == fileproviderItems.@count</string>
+		<string>SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudPermanent == YES).@count == fileproviderItems.@count</string>
 	</dict>
 	<dict>
 		<key>NSExtensionFileProviderActionIdentifier</key>
@@ -50,5 +58,25 @@
 		<key>NSExtensionFileProviderActionActivationRule</key>
 		<string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudCanRelease == YES AND ($file.isDownloaded == YES OR $file.userInfo.kcloudFolder == YES)).@count == fileproviderItems.@count</string>
 	</dict>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>app.kcloudplus.watchFolder</string>
+        <key>NSExtensionFileProviderActionName</key><string>关注此文件夹</string>
+        <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $file, $file.isFolder == YES AND $file.isTrashed != YES).@count == 1</string>
+    </dict>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>app.kcloudplus.scanFolder</string>
+        <key>NSExtensionFileProviderActionName</key><string>统计云端文件夹大小</string>
+        <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $file, $file.isFolder == YES AND $file.isTrashed != YES).@count == 1</string>
+    </dict>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>app.kcloudplus.keepUntil</string>
+        <key>NSExtensionFileProviderActionName</key><string>保留到指定日期…</string>
+        <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.isTrashed != YES).@count == fileproviderItems.@count</string>
+    </dict>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>app.kcloudplus.cancelDeadline</string>
+        <key>NSExtensionFileProviderActionName</key><string>取消限期保留</string>
+        <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudTimed == YES).@count == fileproviderItems.@count</string>
+    </dict>
 </array>
 </plist>

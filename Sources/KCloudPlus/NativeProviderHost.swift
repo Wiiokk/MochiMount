@@ -8,7 +8,8 @@ import Foundation
             throw CloudFailure("当前构建未包含原生访达组件，请打开完整的 MochiMount 应用。")
         }
         // Launch Services discovers the nested application and its extension when MochiMount opens.
-        return try await Task.detached(priority: .utility) {
+        let execution = BrokerExecution()
+        let work = Task.detached(priority: .utility) {
             let input = Pipe(), output = Pipe()
             let task = Process()
             task.executableURL = executable
@@ -17,12 +18,15 @@ import Foundation
             task.standardError = FileHandle.nullDevice
             let payload = try JSONEncoder().encode(request)
             guard payload.count <= 1_048_576 else { throw CloudFailure("访达配置请求过长。") }
-            try task.run()
+            try execution.start(task)
             let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
             // Preserving locally modified documents during removal can take longer than a status query.
-            let timeoutSeconds: TimeInterval = [.disable, .diskUsage, .prune, .inspectUploadCopies, .releaseUploadCopies]
+            let timeoutSeconds: TimeInterval = [.applyDeadline, .protectedTrash, .disable, .diskUsage, .prune, .inspectUploadCopies, .releaseUploadCopies]
                 .contains(request.operation) ? 180 : 30
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
+            let readsContents = request.operation == .releaseUploadCopies ||
+                (request.operation == .protectedTrash && request.trashRequest?.action == .restore)
+            let limit = readsContents ? 7 * 24 * 3600 + 15 : timeoutSeconds
+            DispatchQueue.global().asyncAfter(deadline: .now() + limit, execute: timeout)
             defer {
                 timeout.cancel()
                 try? input.fileHandleForWriting.close()
@@ -42,13 +46,29 @@ import Foundation
             let reply = try JSONDecoder().decode(NativeBrokerReply.self, from: data)
             if let error = reply.error { throw CloudFailure(error) }
             return reply
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            let response = try await work.value
+            try Task.checkCancellation()
+            return response
+        } onCancel: {
+            if request.operation == .releaseUploadCopies || request.operation == .pinSelection {
+                work.cancel()
+                execution.cancel()
+            }
+        }
     }
 
     static func state(account: String) async throws -> (root: URL?, enabled: Bool) {
         guard Bundle(url: broker) != nil else { return (nil, false) }
         let response = try await send(.init(operation: .state, account: account))
         return (response.root, response.flag)
+    }
+    static func protectedTrash(account: String, _ request: FinderTrashRequest) async throws -> FinderTrashSnapshot {
+        guard let result = try await send(.init(operation: .protectedTrash, account: account, trashRequest: request)).trashSnapshot else {
+            throw CloudFailure("访达尚未返回最近删除记录。")
+        }
+        return result
     }
     static func runtimeBuild(account: String) async throws -> MochiBuild? {
         try await send(.init(operation: .runtimeBuild, account: account)).runtimeBuild
@@ -101,6 +121,17 @@ import Foundation
         }
         return pair
     }
+    static func pinSelection(account: String, ticket: UUID) async throws -> FinderPinSelection {
+        guard let selection = try await send(.init(operation: .pinSelection, account: account, transferID: ticket)).pinSelection else {
+            throw CloudFailure("访达未返回选中的项目。")
+        }
+        return selection
+    }
+
+    static func setDeadline(account: String, ticket: UUID, until: Date) async throws {
+        _ = try await send(.init(operation: .applyDeadline, account: account, transferID: ticket, keepUntil: until))
+    }
+
     static func verificationTarget(account: String, ticket: UUID) async throws -> FinderVerificationTarget {
         guard let target = try await send(.init(operation: .verificationTarget, account: account, transferID: ticket)).verificationTarget else {
             throw CloudFailure("访达未返回选中的文件。")
@@ -117,5 +148,27 @@ import Foundation
     static func uploadCopies(account: String, ids: [UUID], release: Bool) async throws -> [UploadCopyResult] {
         try await send(.init(operation: release ? .releaseUploadCopies : .inspectUploadCopies, account: account,
                              transferIDs: ids)).uploadCopies ?? []
+    }
+}
+
+
+private final class BrokerExecution: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    func start(_ task: Process) throws {
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            try task.run()
+            process = task
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let process, process.isRunning { process.terminate() }
+        }
     }
 }

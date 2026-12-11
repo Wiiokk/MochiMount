@@ -10,6 +10,8 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     let readOnly: Bool
     let local: ProviderLocalMetadata
     let pinned: Bool
+    let permanent: Bool
+    let keepUntil: Date?
     let contentPolicy: NSFileProviderContentPolicy
     init(id: NSFileProviderItemIdentifier, parent: NSFileProviderItemIdentifier, entry: DAVEntry,
          domain: NSFileProviderDomain, readOnly: Bool, cachedLocal: ProviderLocalMetadata? = nil, cachedPinned: Bool? = nil) throws {
@@ -20,7 +22,10 @@ final class ProviderItem: NSObject, NSFileProviderItem {
         self.readOnly = readOnly
         local = try cachedLocal ?? ProviderLocalMetadata.read(domain:domain,identifier:id)
         let retention = NativeRetentionStore(account:domain.identifier.rawValue)
-        pinned = cachedPinned ?? retention.isPinned(id)
+        let settings = cachedPinned == false ? (permanent: false, until: nil as Date?) : retention.pinSettings(id)
+        permanent = settings.permanent
+        keepUntil = settings.until
+        pinned = cachedPinned ?? (settings.permanent || settings.until != nil)
         contentPolicy = pinned ? .downloadEagerlyAndKeepDownloaded : (id == .rootContainer ? .downloadLazily : .inherited)
     }
     var filename: String { itemIdentifier == .rootContainer ? "123云盘" : entry.name }
@@ -50,7 +55,7 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     }
     var typeAndCreator: NSFileProviderTypeAndCreator {local.typeAndCreator ?? NSFileProviderTypeAndCreator(type:0,creator:0)}
     var userInfo: [AnyHashable:Any]? {
-        ["kcloudPinned": pinned, "kcloudCanRelease": itemIdentifier != .rootContainer && !pinned,
+        ["kcloudPinned": pinned, "kcloudPermanent": permanent, "kcloudTimed": keepUntil != nil, "kcloudCanRelease": itemIdentifier != .rootContainer && !pinned,
          "kcloudFolder": entry.isDirectory, "kcloudBandizipWritable": itemIdentifier != .rootContainer && !readOnly]
     }
     static func contentVersion(for entry: DAVEntry) -> Data {
@@ -69,6 +74,8 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     var itemVersion: NSFileProviderItemVersion {
         let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
         var meta = Data([filename,parentItemIdentifier.rawValue,String(capabilities.rawValue),String(contentPolicy.rawValue),String(pinned)].joined(separator:"|").utf8)
+        if let keepUntil { meta.append(Data(String(keepUntil.timeIntervalSince1970).utf8)) }
+        if permanent { meta.append(Data("permanent".utf8)) }
         if entry.isDirectory { meta.append(Data(ts.utf8)) }
         meta.append(local.digest)
         return NSFileProviderItemVersion(contentVersion:Self.contentVersion(for: entry),metadataVersion:Data(SHA256.hash(data:meta)))

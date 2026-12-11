@@ -81,7 +81,8 @@ enum OfflineTree {
             try Task.checkCancellation()
             let known = try index.cachedEntry(for: .init(pin.identifier))
             if known?.entry.isDirectory == false { continue }
-            folders.append(FinderOfflineFolder(id: pin.identifier, name: known?.entry.name ?? pin.name ?? "原保留文件夹"))
+            folders.append(FinderOfflineFolder(id: pin.identifier, name: known?.entry.name ?? pin.name ?? "原保留文件夹",
+                                               keepUntil: pin.pinned ? nil : pin.keepUntil))
         }
         folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         await publish(folders)

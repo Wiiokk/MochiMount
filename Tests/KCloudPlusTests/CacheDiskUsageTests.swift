@@ -82,26 +82,80 @@ struct CacheDiskUsageTests {
         let base = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: base) }
         let cache = LocalFileCache(root: base.appendingPathComponent("cache"))
-        let endpoint = URL(string: "https://offline.invalid/dav")!
-        let c = DAVAccessCredentials(endpoint: endpoint, username: "fixture", password: "", connectionID: "recent")
+        let server = try CacheDAVServer()
+        defer { server.stop() }
+        let c = server.credentials
         let file = base.appendingPathComponent("original.bin")
-        let bytes = Data(repeating: 77, count: 12_000)
+        let bytes = Data(repeating: 1, count: 1024 * 1024)
         try bytes.write(to: file)
-        let entry = DAVEntry(url: endpoint.appendingPathComponent("upload.bin"), name: "upload.bin", isDirectory: false,
-                             size: Int64(bytes.count), createdAt: nil, modifiedAt: nil, etag: "\"version\"")
+        let entry = try #require(try await DAVFiles.metadata(at: server.entry().url, credentials: c))
+        let receipt = try #require(UploadConfirmation(entry))
+        let digest = try await ManagedUpload.fingerprint(file)
+        let verification = try UploadReleaseVerification(remote: entry.url, credentials: c, receipt: receipt, fingerprint: digest)
         _ = try await cache.adoptDownload(entry, credentials: c, file: file, receivedAt: Date())
         let id = UUID()
-        func remove(_ release: Bool) async throws -> UploadCopyResult.State {
-            try await cache.recentUploadCopy(id: id, remote: entry.url, account: c.connectionID, endpoint: endpoint,
-                                             username: c.username, evict: release).state
+        func remove(_ verification: UploadReleaseVerification?, before: @Sendable (URL) async throws -> Void = { _ in }) async throws -> UploadCopyResult.State {
+            try await cache.recentUploadCopy(id: id, remote: entry.url, account: c.connectionID, endpoint: c.endpoint,
+                                             username: c.username, verify: verification, beforeRelease: before).state
         }
-        #expect(try await remove(false) == .available)
+        #expect(try await remove(nil) == .available)
         try await cache.setPinned(true, entry: entry, credentials: c)
-        #expect(try await remove(true) == .retained)
+        #expect(try await remove(verification) == .retained)
         try await cache.setPinned(false, entry: entry, credentials: c)
-        #expect(try await remove(true) == .released)
-        #expect(try await remove(true) == .cloudOnly)
+        let different = try UploadReleaseVerification(remote: entry.url, credentials: c, receipt: receipt,
+            fingerprint: .init(bytes: digest.bytes, sha256: Data(repeating: 0, count: 32)))
+        await #expect(throws: UploadReleaseError.localMismatch) { _ = try await remove(different) }
+        await #expect(throws: UploadReleaseError.pending) {
+            _ = try await remove(verification) { _ in throw UploadReleaseError.pending }
+        }
+        #expect(try await server.getCount() == 0)
+        await #expect(throws: UploadReleaseError.pending) {
+            _ = try await remove(verification) { _ in
+                if try await server.getCount() == 1 { try await cache.setPinned(true, entry: entry, credentials: c) }
+            }
+        }
+        #expect(try await remove(nil) == .retained)
+        try await cache.setPinned(false, entry: entry, credentials: c)
+        #expect(try await remove(verification) == .released)
+        #expect(try await remove(verification) == .cloudOnly)
+        #expect(try await server.getCount() == 2)
         #expect(try Data(contentsOf: file) == bytes)
+
+        _ = try await cache.adoptDownload(entry, credentials: c, file: file, receivedAt: Date())
+        try await server.change("change")
+        await #expect(throws: UploadReleaseError.versionChanged) { _ = try await remove(verification) }
+        #expect(try await remove(nil) == .available)
+        #expect(throws: UploadReleaseError.noBaseline) {
+            try UploadReleaseVerification(remote: entry.url, credentials: c, receipt: receipt, fingerprint: nil)
+        }
+    }
+
+    @Test func sameLengthCloudMismatchAndCancellationPreserveLocalCopy() async throws {
+        let server = try CacheDAVServer()
+        defer { server.stop() }
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let cache = LocalFileCache(root: base.appendingPathComponent("cache"))
+        let c = server.credentials
+        let entry = try #require(try await DAVFiles.metadata(at: server.entry("slow").url, credentials: c))
+        let file = base.appendingPathComponent("original")
+        try Data(repeating: 3, count: 1024 * 1024).write(to: file)
+        _ = try await cache.adoptDownload(entry, credentials: c, file: file, receivedAt: Date())
+        let evidence = try await UploadReleaseVerification(remote: entry.url, credentials: c, receipt: UploadConfirmation(entry),
+                                                            fingerprint: ManagedUpload.fingerprint(file))
+        func release() async throws -> UploadCopyResult {
+            try await cache.recentUploadCopy(id: UUID(), remote: entry.url, account: c.connectionID, endpoint: c.endpoint,
+                                             username: c.username, verify: evidence)
+        }
+        let work = Task { try await release() }
+        for _ in 0..<150 {
+            if try await server.getCount() == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        work.cancel()
+        await #expect(throws: (any Error).self) { _ = try await work.value }
+        await #expect(throws: UploadReleaseError.cloudMismatch) { _ = try await release() }
+        #expect(try await cache.status(entry, credentials: c) != nil)
     }
 
     @Test func finderPressureRevalidatesPinsAndAccessAndStopsAtTarget() async throws {

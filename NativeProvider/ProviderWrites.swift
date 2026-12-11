@@ -89,6 +89,7 @@ extension NativeProvider {
                 let dir = try self.url(for: itemTemplate.parentItemIdentifier, using: c)
                 job.setDestinationName(itemTemplate.parentItemIdentifier == .rootContainer ? "授权目录" : dir.lastPathComponent)
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename)
+                try ProtectedTrash(c).guardUserPath(target)
                 if itemTemplate.contentType?.conforms(to: .symbolicLink) == true { throw ProviderWriteError.fileType }
                 let receipt = try ProviderStorage.directory(domain)
                     .appendingPathComponent("create-" + ProviderStorage.key(itemTemplate.itemIdentifier.rawValue))
@@ -145,7 +146,10 @@ extension NativeProvider {
                 guard let remote else { throw ProviderWriteError.missingContents }
                 let result = try item(remote, using: c)
                 job.identify(result)
-                if let uploadedProof { try index.recordUpload(uploadedProof, for: result.itemIdentifier) }
+                if let uploadedProof {
+                    try index.recordUpload(uploadedProof, for: result.itemIdentifier)
+                    job.recordProof(uploadedProof)
+                }
                 let savedReceipt = CreationReceipt(id: result.itemIdentifier.rawValue, version: result.itemVersion.contentVersion)
                 try JSONEncoder().encode(savedReceipt).write(to: receipt, options: .atomic)
                 try? FileManager.default.removeItem(at: state)
@@ -208,6 +212,7 @@ extension NativeProvider {
                 }
                 let id = changed.itemIdentifier
                 let source = try self.url(for: id, using: c)
+                try ProtectedTrash(c).guardUserPath(source)
                 guard let current = try await DAVFiles.metadata(at: source, credentials: c) else {
                     throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: id)
                 }
@@ -223,6 +228,7 @@ extension NativeProvider {
                     let name = fields.contains(.filename) ? changed.filename : old.filename
                     target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: self.url(for: parent, using: c), name: name)
                 } else { target = current.url }
+                try ProtectedTrash(c).guardUserPath(target)
                 let moving = target.pathComponents != current.url.pathComponents
                 let strict: Bool
                 if #available(macOS 26, *) { strict = options.contains(.failOnConflict) } else { strict = false }
@@ -233,6 +239,7 @@ extension NativeProvider {
                                                                        record: { entry, proof in
                                                                            let id = try self.item(entry, using: c).itemIdentifier
                                                                            try self.index.recordUpload(proof, for: id)
+                                                                           job.recordProof(proof)
                                                                        }, beforeCommit: { try origin.beginCommit() },
                                                                        progress: { job.update($0, $1) })
                     let conflict = try item(copy, using: c)
@@ -251,11 +258,16 @@ extension NativeProvider {
                     guard let newContents else { throw ProviderWriteError.missingContents }
                     result = try await ProviderDAVWrites.replace(current, to: target, contents: checkedContents(newContents), c,
                                                                  record: { _, proof in
+                                                                     job.recordProof(proof)
                                                                      do { try self.index.recordUpload(proof, for: id) }
                                                                      catch { job.setWarning("新版本已提交，但本机未能保存上传指纹。") }
                                                                  }, recovery: { job.checkpoint($0) }, beforeCommit: { try origin.beginCommit() },
                                                                  warning: { job.setWarning($0) }, progress: { job.update($0, $1) })
                 } else if moving {
+                    if current.isDirectory {
+                        try await ProtectedTrash(c).trackFolderMove(from: current.url, item: id.rawValue,
+                            lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) })
+                    }
                     result = try await ProviderDAVWrites.rename(current, to: target, c)
                 }
                 if moving { try relocate(id, to: result.url, using: c) }
@@ -323,6 +335,7 @@ extension NativeProvider {
                 }
                 let stableID = provisional.map { NSFileProviderItemIdentifier($0.id) } ?? identifier
                 guard let remote = try await DAVFiles.metadata(at: target, credentials: c) else {
+                    try await ProtectedTrash(c).acknowledgeMissing(stableID.rawValue)
                     try forget(stableID)
                     completionHandler(nil)
                     return
@@ -340,9 +353,13 @@ extension NativeProvider {
                 let activity = ProviderActivity.shared
                 let checkpointName = name, checkpointContext = context
                 do {
-                    try await ProviderDAVWrites.delete(remote, recursive: options.contains(.recursive), c, recovery: {
-                        activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
-                    })
+                    let recursive = options.contains(.recursive)
+                    try await ProtectedTrash(providerCredentials: c).routeDelete(remote, key: stableID.rawValue, recursive: recursive,
+                        lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
+                        try await ProviderDAVWrites.delete(remote, recursive: recursive, c, recovery: {
+                            activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
+                        })
+                    }
                 } catch {
                     activity.record(domain: domain, id: note, name: name, state: error is CancellationError ? "cancelled" : "failed",
                                     message: error.localizedDescription, recoveryOnly: true, context: context)

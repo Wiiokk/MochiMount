@@ -67,7 +67,7 @@ enum ManagedUpload {
 
     @discardableResult
     static func send(file: URL, name: String, directory: URL, credentials: DAVAccessCredentials, attempt: UUID = UUID(),
-                     beforeCommit: @Sendable () throws -> Void = {},
+                     beforeCommit: @Sendable () async throws -> Void = {},
                      checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
                      progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
         try await sendRecorded(file: file, name: name, directory: directory, credentials: credentials, attempt: attempt,
@@ -75,7 +75,8 @@ enum ManagedUpload {
     }
 
     static func sendRecorded(file: URL, name: String, directory: URL, credentials: DAVAccessCredentials, attempt: UUID = UUID(),
-                             beforeCommit: @Sendable () throws -> Void = {},
+                             beforeUpload: @Sendable () async throws -> Void = {},
+                             beforeCommit: @Sendable () async throws -> Void = {},
                              checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
                              progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> (entry: DAVEntry, proof: UploadFingerprint) {
         let destination: URL
@@ -94,6 +95,9 @@ enum ManagedUpload {
         try Task.checkCancellation()
         var journal = InterruptedUpload(attempt: attempt, target: destination)
         try await checkpoint?(journal)
+
+        try await beforeUpload()
+        try Task.checkCancellation()
 
         // 123 may ignore If-None-Match on PUT. Only the random staging object receives the bytes.
         // The server commits the user's chosen name with a single non-overwriting MOVE.
@@ -131,7 +135,7 @@ enum ManagedUpload {
             journal.stagingETag = stagedTag
             try await checkpoint?(journal)
             try Task.checkCancellation()
-            try beforeCommit()
+            try await beforeCommit()
 
             // Once the commit starts, finish it even if the user presses Cancel. A cancelled network
             // request at this point could hide a successful MOVE and encourage an accidental retry.
@@ -236,6 +240,10 @@ enum ManagedUpload {
             throw error
         }
         defer { try? reader.close() }
+        return try fingerprint(reader)
+    }
+
+    static func fingerprint(_ reader: FileHandle) throws -> UploadFingerprint {
         var hash = SHA256()
         var bytes: Int64 = 0
         while let buffer = try reader.read(upToCount: 1024 * 1024), !buffer.isEmpty {
@@ -348,5 +356,62 @@ private final class StreamedDAVUpload: NSObject, URLSessionDataDelegate, @unchec
         }
         else if let response = task.response as? HTTPURLResponse { result?.resume(returning: response.statusCode) }
         else { result?.resume(throwing: DAVFileError.malformed) }
+    }
+}
+
+/// Connects the upload receipt, cloud readback and the local copy to one version.
+struct UploadReleaseVerification: Sendable {
+    let remote: URL
+    let credentials: DAVAccessCredentials
+    let receipt: UploadConfirmation
+    let fingerprint: UploadFingerprint
+
+    init(remote: URL, credentials: DAVAccessCredentials, receipt: UploadConfirmation?, fingerprint: UploadFingerprint?) throws {
+        guard let receipt, let fingerprint, fingerprint.sha256.count == 32, fingerprint.bytes == receipt.bytes else {
+            throw UploadReleaseError.noBaseline
+        }
+        self.remote = remote
+        self.credentials = credentials
+        self.receipt = receipt
+        self.fingerprint = fingerprint
+    }
+
+    func matchesVersion(_ entry: DAVEntry) -> Bool {
+        guard !entry.isDirectory, entry.url == remote, entry.size == receipt.bytes,
+              receipt.etag?.isEmpty == false || receipt.modifiedAt != nil else { return false }
+        if let tag = receipt.etag, !tag.isEmpty {
+            guard let current = entry.etag else { return false }
+            func normalized(_ value: String) -> String { value.hasPrefix("W/") ? String(value.dropFirst(2)) : value }
+            guard normalized(tag) == normalized(current) else { return false }
+        }
+        return receipt.modifiedAt == nil || receipt.modifiedAt == entry.modifiedAt
+    }
+
+    func currentVersion() async throws -> DAVEntry {
+        try Task.checkCancellation()
+        guard let entry = try await DAVFiles.metadata(at: remote, credentials: credentials, timeout: 18),
+              matchesVersion(entry) else { throw UploadReleaseError.versionChanged }
+        return entry
+    }
+
+    func verifyCloud() async throws {
+        let entry = try await currentVersion()
+        guard try await ManagedUpload.readback(entry, credentials: credentials) == fingerprint else {
+            throw UploadReleaseError.cloudMismatch
+        }
+        try Task.checkCancellation()
+    }
+}
+
+enum UploadReleaseError: LocalizedError {
+    case noBaseline, versionChanged, localMismatch, cloudMismatch, pending
+    var errorDescription: String? {
+        switch self {
+        case .noBaseline: return "缺少本次上传的 SHA-256 指纹，已保留副本。"
+        case .versionChanged: return "文件版本已变化或缺少版本记录，已保留副本。"
+        case .localMismatch: return "本机副本与上传原件不同，已保留副本。"
+        case .cloudMismatch: return "云端 SHA-256 与上传原件不同，已保留副本。"
+        case .pending: return "存在待同步操作或无法确认同步状态，已保留副本。"
+        }
     }
 }
