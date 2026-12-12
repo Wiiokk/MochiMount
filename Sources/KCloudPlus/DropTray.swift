@@ -137,12 +137,33 @@ final class DropTrayController: NSObject {
 
     func refreshMenu() {
         menu.removeAllItems()
+        add("整包核对…", to: menu, symbol: "checklist") { [weak self] in
+            guard let self else { return }
+            DeliveryDesk.show(workspace: self.workspace)
+        }
+        menu.addItem(.separator())
+        if !NetworkPolicy.shared.privateMenu, let key = cloud.savedConnectionID, let path = cloud.mountedPath, cloud.nativeFinderEnabled {
+            let favorites = store.favorites(for: key)
+            if !favorites.isEmpty {
+                let shortcuts = NSMenu(title: "在访达中打开")
+                menu.addItem(withTitle: shortcuts.title, action: nil, keyEquivalent: "").submenu = shortcuts
+                for folder in favorites {
+                    add(Choice.folder(folder).title, to: shortcuts, symbol: "folder") { [weak self] in
+                        guard let self, self.cloud.savedConnectionID == key, self.cloud.mountedPath == path else { return }
+                        do {
+                            let url = try DropDestinations.folder(folder, in: URL(fileURLWithPath: path, isDirectory: true))
+                            NSWorkspace.shared.open(url)
+                        } catch { NSAlert(error: error).runModal() }
+                    }
+                }
+            }
+        }
         guard let domain else {
             let hint = cloud.savedReadOnly ? "当前连接为只读" : "请先启用访达位置"
             menu.addItem(withTitle: hint, action: nil, keyEquivalent: "").isEnabled = false
             return
         }
-        let favorites = store.favorites(for: domain.account)
+        let favorites = NetworkPolicy.shared.privateMenu ? [] : store.favorites(for: domain.account)
         menu.addItem(.sectionHeader(title: "选择文件投递到"))
         for choice in [Choice.folder([])] + favorites.map(Choice.folder) + [.browse] {
             add(choice.title, to: menu, symbol: choice.symbol) { [weak self] in
@@ -151,14 +172,13 @@ final class DropTrayController: NSObject {
             }
         }
         menu.addItem(.separator())
-        let addItem = add("添加常用目录…", to: menu, symbol: "folder.badge.plus") { [weak self] in
+        add("添加常用目录…", to: menu, symbol: "folder.badge.plus") { [weak self] in
             guard let self else { return }
             self.withActiveDomain(domain) { active in
                 guard let folder = self.chooseFolder(in: active.root, title: "添加常用目录") else { return }
                 try self.store.add(folder, in: active.root, account: active.account)
             }
         }
-        addItem.isEnabled = favorites.count < DropDestinations.limit
         if !favorites.isEmpty {
             let remove = NSMenu(title: "移除常用目录")
             let removeItem = menu.addItem(withTitle: remove.title, action: nil, keyEquivalent: "")
@@ -216,8 +236,10 @@ final class DropTrayController: NSObject {
     private func showTray() -> Bool {
         guard let active = domain, let button, let window = button.window else { return false }
         if tray != nil { return true }
-        let choices = [Choice.folder([])] + store.favorites(for: active.account).map(Choice.folder) + [.browse]
         let width: CGFloat = 254, rowHeight: CGFloat = 36
+        let maxRows = max(0, Int(((window.screen?.visibleFrame.height ?? 450) - 150) / rowHeight) - 2)
+        let favorites = NetworkPolicy.shared.privateMenu ? [] : store.favorites(for: active.account)
+        let choices = [Choice.folder([])] + favorites.prefix(maxRows).map(Choice.folder) + [.browse]
         let height = 42 + rowHeight * CGFloat(choices.count) + 9
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

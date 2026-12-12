@@ -2,10 +2,10 @@ import Foundation
 
 struct NativeBrokerRequest: Codable, Sendable {
     enum Operation: String, Codable, Sendable {
-        case offlineReadiness, revealOfflineItem, retryOfflineItem
+        case offlineLocal, cacheTool, offlineReadiness, revealOfflineItem, retryOfflineItem
         case pinSelection, applyDeadline
         case protectedTrash
-        case runtimeBuild
+        case librarySnapshot, runtimeBuild
         case revealIssue, retryIssue, verifyUpload, inspectUploadCopies, releaseUploadCopies
         case verificationTarget, conflictLocations
         case state, enable, configured, configure, disable, refresh, prune, diskUsage, activity, cancelDownload, open
@@ -22,6 +22,7 @@ struct NativeBrokerRequest: Codable, Sendable {
     var transferID: UUID?
     var revealConflict: Bool?
     var transferIDs: [UUID]?
+    var cacheTool: CacheToolRequest?
     var offlineFolder: String?
     var offlineItem: String?
     var refreshReadiness: Bool?
@@ -30,9 +31,11 @@ struct NativeBrokerRequest: Codable, Sendable {
 
 struct NativeBrokerReply: Codable, Sendable {
     var trashSnapshot: FinderTrashSnapshot?
+    var librarySnapshot: LibrarySnapshot?
     var runtimeBuild: MochiBuild?
     var root: URL?
     var flag = false
+    var cacheResult: CacheToolResult?
     var diskUsage: CacheDiskUsage?
     var activity: Data?
     var verificationTarget: FinderVerificationTarget?

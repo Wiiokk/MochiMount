@@ -61,6 +61,7 @@ private enum CloudPage: String, Identifiable {
     @Published var confirmDisableFinder = false
     @Published var confirmReadOnly = false
     @Published var justCopied = false
+    @Published var settingsFilter = ""
 }
 
 @MainActor struct CloudRootView: View {
@@ -68,6 +69,7 @@ private enum CloudPage: String, Identifiable {
     @ObservedObject var workspace: WorkspaceModel
     @StateObject private var navigation = CloudViewState()
     @ObservedObject private var cache: CacheShelf
+    @ObservedObject private var policy = NetworkPolicy.shared
     @AppStorage(LoginWindowPreference.key) private var hideMainWindowAtLogin = LoginWindowPreference.defaultValue
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -438,7 +440,30 @@ private enum CloudPage: String, Identifiable {
         return "限制访达和应用内的云端写入。关闭后按云盘授权读写。"
     }
 
+    private var settingsGroups: Set<Int> {
+        let catalog = ["启动与通知 mac 登录 启动 隐藏主窗口 打开 访达位置 开机 自动挂载 同步失败 冲突 通知",
+                       "访问与恢复 只读模式 允许写入 网络 自动恢复 中断 断网 检查间隔",
+                       "下载与磁盘 临时下载保留时间 缓存 磁盘可用空间阈值",
+                       "网络与传输 上传 下载 策略 流量 低电量 限速 热点 自动识别 优先",
+                       "快捷键与隐私 菜单栏 文件名 隐藏 投屏 快速搜索 组合键",
+                       "迁移与索引 导入 导出 设置 备份 保护规则 常用目录 清除 搜索索引"]
+        let words = navigation.settingsFilter.split(separator: " ")
+        return Set(catalog.indices.filter { i in words.allSatisfy { catalog[i].localizedStandardContains(String($0)) } })
+    }
+
     @ViewBuilder private var advanced: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(Workbench.stone)
+            TextField("搜索偏好设置", text: $navigation.settingsFilter).textFieldStyle(.plain)
+            if !navigation.settingsFilter.isEmpty {
+                Button { navigation.settingsFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(Workbench.stone).accessibilityLabel("清空搜索")
+            }
+        }.padding(.horizontal, 12).frame(height: 34).mochiPaper(cornerRadius: 10)
+        if settingsGroups.isEmpty {
+            Text("没有匹配的设置。请尝试“恢复”“限速”或“缓存”。").foregroundStyle(Workbench.stone).padding(.vertical, 18)
+        }
+        if settingsGroups.contains(0) {
         settingsSection("启动与通知", symbol: "power", accessory: {
             Label("更改自动保存", systemImage: "checkmark.circle")
                 .font(Workbench.meta).foregroundStyle(Workbench.stone)
@@ -455,6 +480,8 @@ private enum CloudPage: String, Identifiable {
                       binding: Binding(get: { workspace.failureNotificationsEnabled }, set: { workspace.setFailureNotificationsEnabled($0) }))
         }
         .onAppear { model.refreshLoginItem(); workspace.refreshNotificationStatus() }
+        }
+        if settingsGroups.contains(1) {
         settingsSection("访问与恢复", symbol: "arrow.triangle.2.circlepath") {
             switchRow("只读模式", hint: accessHint, binding: Binding(
                 get: { model.readOnly }, set: { _ in navigation.confirmReadOnly = true }),
@@ -471,6 +498,8 @@ private enum CloudPage: String, Identifiable {
             }
         }
         .disabled(model.isBusy)
+        }
+        if settingsGroups.contains(2) {
         settingsSection("下载与磁盘", symbol: "externaldrive") {
             preferencePicker("临时下载保留时间", help: "闲置的临时下载到期后可释放；标记为“长期保留”的文件继续保存在本机。") {
                 Picker("临时下载保留时间", selection: preference(\.finderCacheHours)) {
@@ -490,6 +519,45 @@ private enum CloudPage: String, Identifiable {
                 }.labelsHidden()
             }
         }.disabled(model.isBusy)
+        }
+        if settingsGroups.contains(3) { networkSettings }
+        if settingsGroups.contains(4) {
+            settingsSection("快捷键与隐私", symbol: "keyboard") {
+                switchRow("菜单栏隐私模式", hint: "收起近期活动和目录名，传输面板只显示操作和进度。", binding: $policy.privateMenu)
+                settingRule
+                switchRow("全局搜索快捷键", hint: LocalizedStringKey(policy.shortcutIssue.isEmpty ? "按 ⇧⌥⌘M 搜索本机已索引的云盘文件。" : policy.shortcutIssue),
+                          binding: $policy.shortcut)
+            }
+        }
+        if settingsGroups.contains(5) {
+            settingsSection("迁移与索引", symbol: "arrow.up.and.down.text.horizontal") { PortableSettings(cloud: model) }
+        }
+    }
+
+    private var networkSettings: some View {
+        settingsSection("网络与传输", symbol: "antenna.radiowaves.left.and.right") {
+            preferencePicker("传输策略", help: "低流量与低电量会延后非必要后台工作。优先传输仅在有传输时延后后台工作。") {
+                Picker("传输策略", selection: $policy.mode) {
+                    ForEach(NetworkMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden()
+            }
+            settingRule
+            switchRow("自动识别高成本网络和低电量", hint: LocalizedStringKey("正常模式下跟随 macOS。当前为" + policy.effective.rawValue + "模式。"),
+                      binding: $policy.automatic)
+            settingRule
+            limitPicker("上传限速", $policy.upload)
+            settingRule
+            limitPicker("下载限速", $policy.download)
+        }
+    }
+    private func limitPicker(_ title: LocalizedStringKey, _ value: Binding<Int>) -> some View {
+        preferencePicker(title, help: "应用新传输的单任务目标速率。允许短时突发，访达由系统调度。") {
+            Picker(title, selection: value) {
+                ForEach(NetworkPolicy.limits, id: \.self) { n in
+                    Text(n == 0 ? "不限速" : String(n) + " MB/s").tag(n)
+                }
+            }.labelsHidden()
+        }
     }
 
     private var healthColor: Color {
@@ -550,6 +618,14 @@ private enum CloudPage: String, Identifiable {
                 Text(model.healthMessage).font(Workbench.note).foregroundStyle(healthColor)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.vertical, 11)
             }
+        }
+        settingsSection("健康检查", symbol: "stethoscope") {
+            HealthPanel(cloud: model, workspace: workspace, navigate: { raw in
+                if let page = CloudPage(rawValue: raw) { navigation.page = page }
+            })
+        }
+        settingsSection("近七天流量", symbol: "chart.bar.xaxis") {
+            TrafficPanel(cloud: model)
         }
         settingsSection("诊断摘要", symbol: "doc.text.magnifyingglass") {
             VStack(alignment: .leading, spacing: 10) {

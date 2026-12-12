@@ -35,6 +35,7 @@ extension DAVWriteChecks {
         try expect(try await ProviderDAVWrites.fingerprint(nested, c) == Data(SHA256.hash(data: bytes)), "restored folder hash")
         try expect(try await restarted.snapshot().items.isEmpty, "empty history")
         print("Protected folder restored and nested SHA-256 matched")
+        try await checkHistory(c, work, online: true)
     }
 
     static func checkTrash(_ c: DAVAccessCredentials, _ work: URL) async throws {
@@ -184,5 +185,83 @@ extension DAVWriteChecks {
         try await store.unprotect(rule.id)
         try expect(try await store.snapshot().folders.isEmpty, "protection disabled")
         print("Protected delete, crash recovery, collision-safe restore, folder history and scoped expiry verified")
+        try await checkHistory(c, work, online: false)
+    }
+}
+
+extension DAVWriteChecks {
+    static func checkHistory(_ c: DAVAccessCredentials, _ work: URL, online: Bool) async throws {
+        let store = ProtectedTrash(c, base: work.appendingPathComponent("history"))
+        try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
+                                        directory: c.endpoint, name: "Versions")
+        let folder = try await ProviderDAVWrites.require(c.endpoint.appendingPathComponent("Versions"), c)
+        try await store.protect(folder, item: "versions")
+        guard let rule = try await store.snapshot(rulesOnly: true).folders.first else { throw Check.mismatch("missing rule") }
+        try expect(rule.history == nil, "version history defaults off")
+        try await store.setHistory(rule.id, policy: FinderVersionPolicy())
+        let input = work.appendingPathComponent("version-input")
+        let old = Data(("original-" + UUID().uuidString).utf8)
+        var new = old
+        new[0] ^= 1
+        try old.write(to: input)
+        _ = try await ManagedUpload.send(file: input, name: "版本样本.txt", directory: folder.url, credentials: c) { _, _ in }
+        let file = try await ProviderDAVWrites.require(folder.url.appendingPathComponent("版本样本.txt"), c)
+        func replace(_ source: DAVEntry, with data: Data, at instant: Date = Date()) async throws -> DAVEntry {
+            try data.write(to: input)
+            return try await ProviderDAVWrites.replace(source, to: source.url, contents: input, c, verifyContents: true,
+                archivePrevious: { parked, hash in
+                    try await store.archiveVersion(original: source.url, parked: parked.url, proof: hash, at: instant)
+                }, warning: { _ in }, progress: { _, _ in })
+        }
+        let current = try await replace(file, with: new)
+        let snapshot = try await store.snapshot()
+        guard snapshot.latest == nil, let version = snapshot.items.first, version.isVersion == true else {
+            throw Check.mismatch("missing version or version confused with last deletion")
+        }
+        let package = try await store.exportJournal()
+        let migrated = ProtectedTrash(c, base: work.appendingPathComponent("reimport"))
+        try await migrated.importJournal(package)
+        try expect(try await migrated.snapshot().items.first?.id == version.id, "migration identity")
+        try expect(try await migrated.snapshot().folders.first?.history == FinderVersionPolicy(), "migration settings")
+        let restored = try await store.restore(version.id)
+        guard restored.last != file.name, let leaf = restored.last else { throw Check.mismatch("unsafe original name") }
+        let copy = try await ProviderDAVWrites.require(folder.url.appendingPathComponent(leaf), c)
+        try expect(try await ProviderDAVWrites.fingerprint(copy, c) == Data(SHA256.hash(data: old)), "version digest")
+        try expect(try await ProviderDAVWrites.fingerprint(current, c) == Data(SHA256.hash(data: new)), "current digest")
+        print("Same-size replacement, version journal migration, restore as copy and both SHA-256 fingerprints verified")
+        try await store.routeDelete(copy, key: "version-copy", recursive: false, lookup: { _ in nil }) {
+            throw Check.mismatch("protected version copy")
+        }
+        guard let deleted = try await store.snapshot().latest else { throw Check.mismatch("missing delete receipt") }
+        try await store.extend(deleted.id)
+        let extended = try await store.snapshot().latest
+        try expect((extended?.expires ?? .distantPast) > deleted.expires, "record extension")
+        try await store.prune(at: deleted.expires.addingTimeInterval(1))
+        let alternate = try await store.restore(deleted.id, parent: [], rename: true)
+        try expect(alternate == [leaf], "different parent")
+        let moved = try await ProviderDAVWrites.require(c.endpoint.appendingPathComponent(leaf), c)
+        try expect(try await ProviderDAVWrites.fingerprint(moved, c) == Data(SHA256.hash(data: old)), "alternate restore")
+        print("Seven-day extension and alternate-folder recovery verified")
+        if online { return }
+        let foreign = DAVAccessCredentials(endpoint: c.endpoint, username: "different-user", password: "unused", connectionID: "test")
+        do {
+            try await ProtectedTrash(foreign, base: work).importJournal(package)
+            throw Check.mismatch("wrong-account import")
+        } catch ProtectedTrash.Failure.invalidBackup {}
+        let other = try await replace(current, with: old)
+        var last = try await replace(other, with: new)
+        try expect(try await store.snapshot().items.count == 1, "autosave coalescing")
+        for i in 1...4 {
+            last = try await replace(last, with: Data("commit \(i)".utf8), at: Date().addingTimeInterval(Double(301 * i)))
+        }
+        try expect(try await store.snapshot(at: Date().addingTimeInterval(1300)).items.filter(\.ready).count == 3, "history count limit")
+        try await store.prune(at: Date().addingTimeInterval(1300))
+        try expect(try await store.snapshot().items.count == 3, "only expired versions cleaned")
+        try await store.routeDelete(last, key: "renamed", recursive: false, lookup: { _ in nil }) { throw Check.mismatch("reroute") }
+        _ = try await ManagedUpload.send(file: input, name: file.name, directory: folder.url, credentials: c) { _, _ in }
+        guard let again = try await store.snapshot().latest else { throw Check.mismatch("missing restore source") }
+        let changed = try await store.restore(again.id, rename: true)
+        try expect(changed.last != file.name, "safe auto rename")
+        print("Account isolation, autosave coalescing, expiry cap and rename-on-collision verified")
     }
 }

@@ -63,7 +63,11 @@ import SwiftUI
 
     private var disabled: Bool { model.nativeFinderBusy || model.isBusy }
     private var lastConfirmation: RecentUpload? { workspace.recentUploads.first { $0.confirmation != nil } }
-    private var currentTransfer: CloudTransferItem? { workspace.jobs.first { $0.state == .running } }
+    @ViewState private var review = false
+    private var currentTransfer: CloudTransferItem? {
+        workspace.jobs.first { $0.state == .running } ?? workspace.jobs.first { $0.state == .queued }
+    }
+    private var needsAttention: Bool { !workspace.syncIssues.isEmpty || !workspace.reviewIDs.isEmpty }
 
     private func primaryAction() {
         if !model.isConfigured || model.authorizationFailureDate != nil { openConnection() }
@@ -135,8 +139,10 @@ import SwiftUI
                     Divider().mochiTrayEdge()
                     Group {
                         if let job = currentTransfer { activeTransfer(job) }
+                        else if needsAttention { attentionRow }
                         else { uploadReceipt }
                     }
+                    .sheet(isPresented: $review) { ReviewQueue(workspace: workspace) }
                     .padding(.horizontal, margin).padding(.vertical, 12)
                     .background(Workbench.inset)
                 }
@@ -189,6 +195,10 @@ import SwiftUI
                             if repairNeeded && model.nativeFinderEnabled {
                                 Button("在访达中打开", systemImage: "folder") { model.openNativeFinder() }
                             }
+                            Button("搜索云盘…", systemImage: "magnifyingglass") { SearchWindow.show(model) }
+                            Button("整包核对…", systemImage: "checklist") { DeliveryDesk.show(workspace: workspace) }
+                            Button("健康检查…", systemImage: "stethoscope") { model.pendingPage = "diagnostics" }
+                            Divider()
                             Button("管理连接…", systemImage: "network", action: openConnection)
                             Button("重新检查位置", systemImage: "arrow.clockwise") { model.refreshNativeFinder() }.disabled(disabled)
                             if model.nativeFinderRegistered {
@@ -221,13 +231,30 @@ import SwiftUI
                 FileGlyph(name: job.name, directory: job.isFolderTransfer, side: 28)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(job.name).font(Workbench.label).lineLimit(1).truncationMode(.middle)
-                    Text(job.isUpload ? (job.totalBytes == job.bytesDone ? "等待云端确认" : "正在上传") : "正在下载")
+                    Text(job.stage).lineLimit(1)
                         .font(Workbench.note).foregroundStyle(Workbench.stone)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 TransferMeter(job: job, compact: true).frame(maxWidth: 230)
                 Image(systemName: "chevron.right").font(Workbench.meta).foregroundStyle(Workbench.stone)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain).help("查看当前传输").accessibilityElement(children: .combine)
+    }
+
+    private var attentionRow: some View {
+        let issues = workspace.syncIssues.count
+        let checks = workspace.reviewIDs.count
+        return HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.icloud").font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Workbench.warning).frame(width: 32, height: 32)
+                .background(Circle().fill(Workbench.warning.opacity(0.08))).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("需要查看").font(Workbench.label)
+                Text("同步问题 \(issues)  ·  上传待核对 \(checks)").font(Workbench.note.monospacedDigit())
+                    .foregroundStyle(Workbench.stone)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if issues > 0 { Button("查看问题", action: openIssues).mochiSecondaryControl() }
+            if checks > 0 { Button("核对回执") { review = true }.mochiSecondaryControl() }
+        }
     }
 
     private var uploadReceipt: some View {
@@ -273,9 +300,10 @@ import SwiftUI
     }
 
     private func overview(narrow: Bool) -> some View {
-        let waiting = workspace.recentUploads.filter { workspace.uploadStatus(for: $0)?.needsAttention == true }.count
+        let waiting = workspace.reviewIDs.count
+        let queued = workspace.unsettled.count - workspace.activeTransferCount
         return HStack(alignment: .top, spacing: 0) {
-            metric("文件传输", divided: false, value: workspace.activeTransferCount == 0 ? "空闲" : "\(workspace.activeTransferCount) 项",
+            metric("文件传输", divided: false, value: workspace.activeTransferCount == 0 ? (queued > 0 ? "\(queued) 项等待" : (waiting > 0 ? "待核对" : "空闲")) : "\(workspace.activeTransferCount) 项",
                    symbol: "arrow.up.arrow.down", tint: Workbench.accent,
                    hint: workspace.activeTransferCount == 0 ? (waiting == 0 ? "查看传输队列" : "\(waiting) 项回执待核对") : "上传 \(workspace.activeUploadCount) · 下载 \(workspace.activeDownloadCount)",
                    action: openTransfers)
@@ -324,7 +352,7 @@ import SwiftUI
                 Button(action: openTransfers) { Label("查看全部", systemImage: "arrow.right") }
                     .mochiSecondaryControl().controlSize(.small)
             }
-            let featured = currentTransfer?.id ?? lastConfirmation?.id
+            let featured = currentTransfer?.id ?? (needsAttention ? nil : lastConfirmation?.id)
             let jobs = Array(workspace.jobs.lazy.filter { $0.id != featured }.prefix(4))
             if jobs.isEmpty {
                 Label(featured == nil ? "暂无传输记录" : "暂无其他记录", systemImage: "tray").font(.callout).foregroundStyle(Workbench.stone)

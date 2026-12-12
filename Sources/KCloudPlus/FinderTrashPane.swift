@@ -1,5 +1,7 @@
 import AppKit
 import SwiftUI
+import UserNotifications
+import QuickLook
 
 extension Notification.Name {
     static let finderTrashChanged = Self("MochiMountFinderTrashChanged")
@@ -29,7 +31,7 @@ extension Notification.Name {
         item.isEnabled = false
         guard !restoring, cloud.nativeFinderEnabled, !cloud.savedReadOnly, let account else { return }
         loading = Task {
-            let state = try? await NativeProviderHost.protectedTrash(account: account, .init(action: .list))
+            let state = try? await NativeProviderHost.protectedTrash(account: account, .init(action: .summary))
             guard !Task.isCancelled, account == cloud.savedConnectionID, cloud.nativeFinderEnabled, !cloud.savedReadOnly,
                   let recent = state?.latest, let name = recent.path.last else { return }
             self.latest = recent
@@ -47,7 +49,8 @@ extension Notification.Name {
             defer { restoring = false }
             let alert = NSAlert()
             do {
-                _ = try await NativeProviderHost.protectedTrash(account: account, .init(action: .restore, id: id))
+                let result = try await NativeProviderHost.protectedTrash(account: account, .init(action: .restore, id: id))
+                if UserDefaults.standard.bool(forKey: FinderTrashReminders.key) { FinderTrashReminders.update(result) }
                 NotificationCenter.default.post(name: .finderTrashChanged, object: account)
                 alert.messageText = "已恢复到原位置"
                 alert.informativeText = latest?.path.joined(separator: "/") ?? ""
@@ -73,6 +76,19 @@ extension Notification.Name {
     @ViewState private var askDisable: FinderTrashFolder?
     @ViewState private var failed = false
 
+    @AppStorage(FinderTrashReminders.key) private var reminders = false
+    @ViewState private var editingFolder: FinderTrashFolder?
+    @ViewState private var selectingJournal = false
+    @ViewState private var importing = false
+    @ViewState private var versions = false
+    @ViewState private var selection = Set<UUID>()
+    @ViewState private var operation: String?
+    @ViewState private var verification: FinderTrashProgress?
+    @ViewState private var stopAfterCurrent = false
+    @ViewState private var previewFile: URL?
+    @ViewState private var previewSnapshot: ConflictSnapshot?
+    @ViewState private var fetching: Task<Void, Never>?
+
     private var readOnly: Bool { model.savedReadOnly || model.actualReadOnly == true }
 
     var body: some View {
@@ -84,6 +100,7 @@ extension Notification.Name {
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
                 if model.nativeFinderEnabled {
+                    if let operation { activity(operation) }
                     if let state {
                         rules(state)
                         history(state)
@@ -104,6 +121,28 @@ extension Notification.Name {
         .task(id: revision) {
             guard !busy, model.nativeFinderEnabled, let account = model.savedConnectionID else { return }
             await perform(.init(action: .list), account: account)
+        }
+        .quickLookPreview($previewFile)
+        .onChange(of: previewFile) { _, url in if url == nil { previewSnapshot = nil } }
+        .onDisappear { fetching?.cancel(); previewFile = nil; previewSnapshot = nil }
+        .sheet(item: $editingFolder) { folder in
+            HistoryRuleEditor(folder: folder) { policy in
+                act(.init(action: .configureHistory, id: folder.id, history: policy))
+            }
+        }
+        .sheet(isPresented: $selectingJournal) {
+            JournalPasswordSheet(importing: importing) { password in
+                Task { await journal(password: password, importing: importing) }
+            }
+        }
+        .task(id: busy) {
+            guard busy, let account = model.savedConnectionID else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                let update = try? await NativeProviderHost.protectedTrash(account: account, .init(action: .progress))
+                guard !Task.isCancelled, account == model.savedConnectionID else { return }
+                verification = update?.progress
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .finderTrashChanged)) { note in
             if note.object as? String == model.savedConnectionID { revision += 1 }
@@ -126,7 +165,7 @@ extension Notification.Name {
             Button("取消", role: .cancel) {}
             Button("关闭保护", role: .destructive) { act(.init(action: .unprotect, id: folder.id)) }
         } message: { folder in
-            Text("将移除“\(folder.path.last ?? "")”的删除保护与增强校验规则。其他文件夹的规则继续生效。已有删除记录保留至各自到期日。")
+            Text("将移除“\(folder.path.last ?? "")”的删除保护、版本历史与增强校验规则。其他文件夹的规则继续生效。已有删除记录保留至各自到期日。")
         }
     }
 
@@ -142,6 +181,13 @@ extension Notification.Name {
                     .font(Workbench.title).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 if busy { ProgressView().controlSize(.small) }
+                Menu {
+                    Button("导出加密记录…") { importing = false; selectingJournal = true }
+                    Button("导入恢复记录…") { importing = true; selectingJournal = true }.disabled(readOnly)
+                    Divider()
+                    Toggle("到期前一天提醒", isOn: Binding(get: { reminders }, set: { setReminders($0) }))
+                } label: { Label("更多", systemImage: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(busy)
                 Button { revision += 1 } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 16, height: 20)
                 }.mochiSecondaryControl().disabled(busy).help("刷新记录").accessibilityLabel("刷新记录")
@@ -162,7 +208,7 @@ extension Notification.Name {
                         $0.id != folder.id && $0.enhancedVerification == true && folder.path.starts(with: $0.path)
                     })
                 }
-                Text("增强校验会在上传后回读整个文件，对比 SHA-256。开启后会增加流量和传输时间。")
+                Text("增强校验会回读上传内容。保护删除和恢复通常各需回读两次，过期清理也需要下载核对。")
                     .font(Workbench.note).foregroundStyle(Workbench.stone)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -186,67 +232,176 @@ extension Notification.Name {
                 })).toggleStyle(.switch).font(Workbench.note).disabled(busy || readOnly)
                     .accessibilityLabel("为\(folder.path.last ?? "文件夹")启用增强校验")
             }
-            Button("关闭保护…") { askDisable = folder }
+            Button(folder.history.map { "保留 \($0.count) 版" } ?? "历史版本…") { editingFolder = folder }
                 .mochiSecondaryControl().controlSize(.small).disabled(busy || readOnly)
+            Menu {
+                Button("关闭保护…", role: .destructive) { askDisable = folder }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).fixedSize().disabled(busy || readOnly)
+            .accessibilityLabel("管理文件夹保护")
         }.padding(.vertical, 2)
     }
 
-    private func history(_ state: FinderTrashSnapshot) -> some View {
-        let ready = state.items.filter { $0.ready && $0.expires > Date() }.count
-        let expired = state.items.filter { $0.expires <= Date() }.count
-        let used = state.items.compactMap(\.bytes).filter { $0 > 0 }.reduce(Int64(0)) { a, b in a > Int64.max - b ? Int64.max : a + b }
-        let partial = state.items.contains { $0.bytes == nil }
-        return VStack(alignment: .leading, spacing: 12) {
+    private func activity(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("删除记录").font(Workbench.section).accessibilityAddTraits(.isHeader)
+                ProgressView().controlSize(.small)
+                Text(title).font(Workbench.label)
                 Spacer()
-                if !state.items.isEmpty {
-                    Text("\(ready) 项可恢复" + (expired > 0 ? " · \(expired) 项已到期" : "") +
-                         (used > 0 ? " · 云端占用" + (partial ? "至少 " : " ") + WorkspaceFormat.bytes(used) : ""))
-                        .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
+                if operation?.hasPrefix("正在恢复") == true {
+                    Button(stopAfterCurrent ? "即将停止" : "当前项后停止") { stopAfterCurrent = true }
+                        .mochiSecondaryControl().disabled(stopAfterCurrent)
                 }
             }
-            if state.items.isEmpty {
+            if let progress = verification {
+                Text("正在核对 · " + progress.name).font(Workbench.note).lineLimit(1).truncationMode(.middle)
+                if let total = progress.total, total > 0 {
+                    ProgressView(value: min(Double(progress.read) / Double(total), 1)).tint(Workbench.verified)
+                }
+                Text("已回读 " + WorkspaceFormat.bytes(progress.read)).font(Workbench.meta.monospacedDigit())
+                    .foregroundStyle(Workbench.stone)
+            }
+        }.padding(16).mochiPaper()
+    }
+
+    private func history(_ state: FinderTrashSnapshot) -> some View {
+        let rows = state.items.filter { ($0.isVersion == true) == versions }
+        let eligible = rows.filter { $0.ready && $0.expires > Date() }
+        let chosen = eligible.filter { selection.contains($0.id) }
+        let used = rows.compactMap(\.bytes).filter { $0 > 0 }.reduce(Int64(0)) { a, b in a > Int64.max - b ? Int64.max : a + b }
+        let partial = rows.contains { $0.bytes == nil }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Picker("记录", selection: $versions) {
+                    Text("最近删除").tag(false)
+                    Text("历史版本").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(busy)
+                    .onChange(of: versions) { _, _ in selection.removeAll() }
+                Spacer(minLength: 0)
+                if !rows.isEmpty {
+                    Text("\(eligible.count) 项可恢复 · " + (partial ? "至少 " : "云端占用 ") + WorkspaceFormat.bytes(used))
+                        .font(Workbench.note.monospacedDigit()).foregroundStyle(Workbench.stone)
+                }
+            }
+            if rows.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "tray").font(.system(size: 26)).foregroundStyle(Workbench.accent)
-                    Text(state.folders.isEmpty ? "开启保护后可撤销删除" : "暂无待恢复的项目").font(Workbench.label)
-                    Text("仅保护这台 Mac 通过访达删除的项目。恢复副本占用云端空间，7 天后自动清理。")
+                    Image(systemName: versions ? "clock.arrow.circlepath" : "tray")
+                        .font(.system(size: 26)).foregroundStyle(Workbench.accent)
+                    Text(versions ? "尚无历史版本" : "暂无待恢复的项目").font(Workbench.label)
+                    Text(versions ? "在上方为重要文件夹开启历史版本，可将被覆盖的旧文件另存为副本。" :
+                        "仅保护这台 Mac 通过访达删除的项目。恢复副本占用云端空间，7 天后可自动清理。")
                         .font(Workbench.note).foregroundStyle(Workbench.stone)
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                }.frame(maxWidth: .infinity).padding(.horizontal, 20).padding(.vertical, 34).mochiPaper()
+                }.frame(maxWidth: .infinity).padding(.horizontal, 20).padding(.vertical, 32).mochiPaper()
             } else {
-                Text("仅列出这台 Mac 通过访达删除的受保护项目。恢复副本到期后自动清理。")
-                    .font(Workbench.note).foregroundStyle(Workbench.stone)
+                selectionBar(eligible, chosen)
+                if versions {
+                    Text("还原时会将旧版移出历史记录，另存为带有“历史版本”的副本，当前文件保持不变。")
+                        .font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
+                }
                 LazyVStack(spacing: 10) {
-                    ForEach(state.items) { entry in
-                        HStack(spacing: 14) {
-                            FileGlyph(name: entry.path.last ?? "", directory: entry.directory, side: 32)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(entry.path.last ?? "").font(Workbench.label).lineLimit(1).truncationMode(.middle)
-                                Text(parentPath(entry.path)).lineLimit(2).textSelection(.enabled)
-                                    .font(Workbench.note).foregroundStyle(Workbench.stone)
-                                Text("删除 " + entry.deleted.formatted(date: .numeric, time: .shortened)
-                                     + " · 到期 " + entry.expires.formatted(date: .numeric, time: .shortened))
-                                    .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
-                                if let detail = entry.detail {
-                                    Text(detail).font(Workbench.note).foregroundStyle(Workbench.warning)
-                                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                                }
-                            }
-                            Spacer()
-                            if entry.ready && entry.expires > Date() {
-                                Button("恢复到原位置") { act(.init(action: .restore, id: entry.id)) }
-                                    .mochiSecondaryControl().disabled(busy || readOnly)
-                            }
-                        }.padding(16).mochiPaper()
-                    }
+                    ForEach(rows) { entry in entryRow(entry) }
                 }
             }
         }
     }
 
+    private func selectionBar(_ items: [FinderTrashItem], _ chosen: [FinderTrashItem]) -> some View {
+        HStack(spacing: 10) {
+            Button(chosen.count == items.count && !chosen.isEmpty ? "取消全选" : "全选") {
+                selection = chosen.count == items.count ? [] : Set(items.map(\.id))
+            }.mochiSecondaryControl().disabled(items.isEmpty)
+            Text("已选 \(chosen.count) 项").font(Workbench.note).foregroundStyle(Workbench.stone)
+            if !chosen.isEmpty {
+                Text(estimatedTraffic(chosen)).font(Workbench.note.monospacedDigit()).foregroundStyle(Workbench.stone)
+                    .lineLimit(1).help("按恢复前后各一次完整回读估算。")
+            }
+            Spacer(minLength: 0)
+            Menu {
+                Button("恢复到原目录，自动避让同名") { recover(chosen) }
+                Button("另选恢复目录…") { recover(chosen, choose: true) }
+                if !versions {
+                    Divider()
+                    Button("延长 7 天") { recover(chosen, extend: true) }
+                        .disabled(!chosen.allSatisfy { $0.canExtend == true })
+                }
+            } label: { Text("批量处理") }
+                .disabled(chosen.isEmpty).fixedSize()
+        }.disabled(busy || readOnly)
+    }
+
+    private func estimatedTraffic(_ rows: [FinderTrashItem]) -> String {
+        var total: Int64 = 0
+        for row in rows {
+            guard let size = row.bytes, size >= 0, size <= (Int64.max - total) / 2 else { return "恢复流量未知" }
+            total += size * 2
+        }
+        return "恢复预计回读 " + WorkspaceFormat.bytes(total)
+    }
+
+    private func entryRow(_ entry: FinderTrashItem) -> some View {
+        let ready = entry.ready && entry.expires > Date()
+        return HStack(spacing: 12) {
+            Toggle("选择", isOn: Binding(get: { selection.contains(entry.id) }, set: { value in
+                if value { selection.insert(entry.id) } else { selection.remove(entry.id) }
+            })).toggleStyle(.checkbox).labelsHidden().disabled(!ready || busy || readOnly)
+                .accessibilityLabel("选择 " + (entry.path.last ?? ""))
+            FileGlyph(name: entry.path.last ?? "", directory: entry.directory, side: 30)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Text(entry.path.last ?? "").font(Workbench.label).lineLimit(1).truncationMode(.middle)
+                    if let bytes = entry.bytes {
+                        Text(WorkspaceFormat.bytes(bytes)).font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
+                            .fixedSize()
+                    }
+                }
+                Text(parentPath(entry.path)).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    .font(Workbench.note).foregroundStyle(Workbench.stone)
+                Text((entry.isVersion == true ? "归档 " : "删除 ") + entry.deleted.formatted(date: .numeric, time: .shortened)
+                     + " · 到期 " + entry.expires.formatted(date: .numeric, time: .shortened))
+                    .font(Workbench.meta.monospacedDigit())
+                    .foregroundStyle(entry.expires.timeIntervalSinceNow < 86400 ? Workbench.warning : Workbench.stone)
+                if let detail = entry.detail {
+                    Text(detail).font(Workbench.note).foregroundStyle(Workbench.warning)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if ready {
+                Button(versions ? "恢复为副本" : "恢复") { recover([entry]) }
+                    .mochiSecondaryControl().disabled(busy || readOnly).help(estimatedTraffic([entry]))
+                Menu {
+                    if !entry.directory {
+                        Button("快速查看…") { readCopy(entry, save: false) }
+                        Button("另存副本…") { readCopy(entry, save: true) }
+                        Divider()
+                    }
+                    Button("另选恢复目录…") { recover([entry], choose: true) }.disabled(readOnly)
+                    if !versions {
+                        Button("延长 7 天") { recover([entry], extend: true) }.disabled(readOnly || entry.canExtend != true)
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton)
+                    .fixedSize().disabled(busy).accessibilityLabel("更多恢复选项")
+            }
+        }.padding(16).mochiPaper()
+    }
+
     private func parentPath(_ components: [String]) -> String {
         "123云盘" + components.dropLast().map { "/" + $0 }.joined()
+    }
+
+    private func setReminders(_ enabled: Bool) {
+        if !enabled {
+            reminders = false
+            FinderTrashReminders.update(nil)
+            return
+        }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        Task {
+            let granted = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+            reminders = granted == true
+            if granted == true { FinderTrashReminders.update(state) }
+            else { failed = true; message = "请在系统设置中允许 MochiMount 发送通知。" }
+        }
     }
 
     private func act(_ request: FinderTrashRequest) {
@@ -254,22 +409,172 @@ extension Notification.Name {
         Task { await perform(request, account: account) }
     }
 
+    private func readCopy(_ item: FinderTrashItem, save: Bool) {
+        guard !busy, !item.directory, let account = model.savedConnectionID else { return }
+        var target: URL?
+        if save {
+            let panel = NSSavePanel()
+            panel.title = "另存恢复副本"
+            let name = (item.path.last ?? "恢复") as NSString
+            let suffix = name.pathExtension
+            panel.nameFieldStringValue = name.deletingPathExtension + "（副本）" + (suffix.isEmpty ? "" : "." + suffix)
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard !FileManager.default.fileExists(atPath: url.path) else {
+                failed = true; message = "已有同名文件，请使用新名称。"; return
+            }
+            target = url
+        }
+        busy = true
+        message = nil
+        operation = "正在下载并核对副本…"
+        fetching = Task {
+            defer { busy = false; operation = nil; verification = nil; fetching = nil }
+            do {
+                let credentials = try model.accessCredentials()
+                let request = FinderTrashRequest(action: .preview, id: item.id)
+                let source = try await NativeProviderHost.protectedTrash(account: account, request)
+                guard credentials.connectionID == account, let url = source.previewURL, let hash = source.previewDigest,
+                      let file = try await DAVFiles.metadata(at: url, credentials: credentials), !file.isDirectory else {
+                    throw FileCacheError.remoteChanged
+                }
+                let copy = try await ConflictSnapshot.read(file, using: credentials)
+                guard try await ManagedUpload.fingerprint(copy.file).sha256 == hash else { throw FileCacheError.remoteChanged }
+                let after = try await NativeProviderHost.protectedTrash(account: account, request)
+                try Task.checkCancellation()
+                guard after.previewURL == url, after.previewDigest == hash, model.savedConnectionID == account else {
+                    throw FileCacheError.remoteChanged
+                }
+                if let target {
+                    try await copy.saveNewFile(at: target) {
+                        try await MainActor.run {
+                            guard model.savedConnectionID == account else { throw FileCacheError.remoteChanged }
+                        }
+                    }
+                    message = "已另存“" + target.lastPathComponent + "”，云端记录保留。"
+                } else {
+                    previewSnapshot = copy
+                    previewFile = copy.file
+                }
+                failed = false
+            } catch {
+                if !Task.isCancelled { failed = true; message = error.localizedDescription }
+            }
+        }
+    }
+
+    private func chooseParent(_ account: String) async throws -> [String]? {
+        guard let root = try await NativeProviderHost.state(account: account).root else {
+            throw CloudFailure("请先启用访达位置。")
+        }
+        let panel = NSOpenPanel()
+        panel.directoryURL = root
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "在当前「123云盘」访达位置中选择一个恢复目录。"
+        guard panel.runModal() == .OK, let chosen = panel.url else { return nil }
+        let prefix = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let parts = chosen.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        guard parts.starts(with: prefix) else { throw CloudFailure("请选择当前云盘内的文件夹。") }
+        return Array(parts.dropFirst(prefix.count))
+    }
+
+    private func recover(_ rows: [FinderTrashItem], choose: Bool = false, extend: Bool = false) {
+        guard !busy, !readOnly, !rows.isEmpty, let account = model.savedConnectionID else { return }
+        busy = true
+        stopAfterCurrent = false
+        message = nil
+        Task {
+            defer { busy = false; operation = nil; verification = nil }
+            do {
+                var parent: [String]?
+                if choose {
+                    guard let picked = try await chooseParent(account) else { return }
+                    parent = picked
+                }
+                var errors: [String] = []
+                var completed = 0
+                var resultPath: [String]?
+                for row in rows {
+                    guard !stopAfterCurrent, !Task.isCancelled, !readOnly, model.savedConnectionID == account else { break }
+                    operation = (extend ? "正在延期 " : "正在恢复 ") + "\(completed + errors.count + 1) / \(rows.count)"
+                    let request = FinderTrashRequest(action: extend ? .extend : .restore, id: row.id, parent: parent, rename: true)
+                    do {
+                        let result = try await NativeProviderHost.protectedTrash(account: account, request)
+                        guard account == model.savedConnectionID else { return }
+                        state = result
+                        resultPath = result.restoredPath
+                        selection.remove(row.id)
+                        completed += 1
+                    } catch { errors.append((row.path.last ?? "") + " · " + error.localizedDescription) }
+                }
+                if reminders { FinderTrashReminders.update(state) }
+                failed = !errors.isEmpty
+                let summary = (extend ? "已延长 7 天" : "已恢复") + " · \(completed)/\(rows.count) 项"
+                if let path = resultPath, rows.count == 1 { message = "已恢复到 123云盘/" + path.joined(separator: "/") }
+                else { message = summary + (errors.isEmpty ? "" : "\n" + errors.prefix(4).joined(separator: "\n")) }
+            } catch { failed = true; message = error.localizedDescription }
+        }
+    }
+
+    private func journal(password: String, importing: Bool) async {
+        guard !busy, let account = model.savedConnectionID else { return }
+        busy = true
+        message = nil
+        defer { busy = false; operation = nil; verification = nil }
+        do {
+            if importing {
+                let panel = NSOpenPanel()
+                panel.allowsMultipleSelection = false
+                guard panel.runModal() == .OK, let source = panel.url else { return }
+                guard let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= ProtectedJournalPackage.maximum else {
+                    throw CloudFailure("恢复记录文件过大。")
+                }
+                operation = "正在核对恢复记录…"
+                let bytes = try Data(contentsOf: source)
+                let data = try await Task.detached { try ProtectedJournalPackage.open(bytes, password: password) }.value
+                guard account == model.savedConnectionID, !readOnly else { throw CloudFailure("当前连接不能导入记录。") }
+                let request = FinderTrashRequest(action: .importJournal, journal: data)
+                let updated = try await NativeProviderHost.protectedTrash(account: account, request)
+                guard account == model.savedConnectionID else { return }
+                state = updated
+                if reminders { FinderTrashReminders.update(updated) }
+                message = "已合并有效记录，保留了当前保护规则。"
+            } else {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "MochiMount-恢复记录.mochi"
+                guard panel.runModal() == .OK, let target = panel.url else { return }
+                operation = "正在加密恢复记录…"
+                guard let data = try await NativeProviderHost.protectedTrash(account: account, .init(action: .exportJournal)).journal else {
+                    throw CloudFailure("未读取到可导出的恢复记录。")
+                }
+                let box = try await Task.detached { try ProtectedJournalPackage.seal(data, password: password) }.value
+                guard account == model.savedConnectionID else { return }
+                try box.write(to: target, options: .atomic)
+                message = "已导出加密记录。请妥善保存恢复口令。"
+            }
+            failed = false
+        } catch { failed = true; message = error.localizedDescription }
+    }
+
     private func perform(_ request: FinderTrashRequest, account: String) async {
         guard !busy else { return }
         busy = true
         message = nil
-        defer { busy = false }
+        defer { busy = false; verification = nil; operation = nil }
         do {
             let result = try await NativeProviderHost.protectedTrash(account: account, request)
             guard account == model.savedConnectionID, !Task.isCancelled else { return }
             state = result
+            selection.formIntersection(Set(result.items.filter(\.ready).map(\.id)))
             failed = false
             switch request.action {
-            case .restore: message = "已恢复到原位置。"
             case .enableVerification: message = "已开启增强校验，后续上传将回读云端文件。"
             case .disableVerification: message = "已移除这条增强校验规则，删除保护仍然生效。"
             case .unprotect: message = "已关闭这条保护规则。"
-            case .list, .rules: break
+            case .configureHistory: message = request.history == nil ? "已关闭此文件夹的版本历史。" : "已保存历史版本设置。"
+            default: break
             }
         } catch {
             guard account == model.savedConnectionID, !Task.isCancelled else { return }

@@ -61,6 +61,8 @@ struct RemoteFilesPane: View {
     @ObservedObject var cache: CacheShelf
     let configure: () -> Void
     let showTransfers: () -> Void
+    @ViewState private var scheduling = false
+    @ViewState private var scheduledAt = Date().addingTimeInterval(3600)
     @StateObject private var browser = FileBrowserState()
 
     private var canWrite: Bool { model.isConfigured && !model.savedReadOnly && !workspace.busy }
@@ -87,6 +89,19 @@ struct RemoteFilesPane: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("KCloudOfflineFilesChanged"))) { _ in
             Task { await cache.reload(model) }
+        }
+        .sheet(isPresented: $scheduling) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("定时上传").font(Workbench.title)
+                DatePicker("最早开始时间", selection: $scheduledAt, in: Date()..., displayedComponents: [.date,.hourAndMinute])
+                Text("使用届时的源文件。请保留原件并保持应用运行，休眠或断网时顺延到下次可用。").font(Workbench.note).foregroundStyle(Workbench.stone)
+                HStack {
+                    Button("取消") { scheduling = false }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("选择文件…") { scheduling = false; pickUploads(at: scheduledAt) }
+                        .keyboardShortcut(.defaultAction).disabled(scheduledAt <= Date())
+                }
+            }.frame(width: 360).padding(20)
         }
         .alert("释放本地副本？", isPresented: Binding(get: { browser.evict != nil }, set: { if !$0 { browser.evict = nil } }), presenting: browser.evict) { entry in
             Button("取消", role: .cancel) {}
@@ -150,6 +165,11 @@ struct RemoteFilesPane: View {
                     } label: { Image(systemName: "folder.badge.plus") }
                     .mochiSecondaryControl().disabled(!canWrite).accessibilityLabel("新建文件夹").help("新建文件夹")
                     Menu {
+                        Button("定时上传…") {
+                            scheduledAt = Date().addingTimeInterval(3600)
+                            scheduling = true
+                        }.disabled(!canWrite)
+                        Divider()
                         if let selected { fileCommands(selected) }
                         else { Text("请先选择文件或文件夹") }
                     } label: {
@@ -400,15 +420,21 @@ struct RemoteFilesPane: View {
         return overflow ? nil : sum
     }
 
-    private func chooseUploads() {
+    private func chooseUploads() { pickUploads(at: nil) }
+    private func pickUploads(at date: Date?) {
+        let account = model.savedConnectionID
+        let directory = workspace.breadcrumbs.last?.url
         let panel = NSOpenPanel()
         panel.title = "选择要上传的文件"
         panel.message = model.nativeFinderEnabled ? "开启增强校验的目录会回读上传内容，额外消耗同等下载流量。" : "访达未启用，将回读上传的文件核对内容，额外消耗同等下载流量。"
-        panel.prompt = "上传"
+        panel.prompt = date == nil ? "上传" : "加入定时队列"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        if panel.runModal() == .OK, canWrite { workspace.upload(panel.urls) }
+        if panel.runModal() == .OK, canWrite, model.savedConnectionID == account, workspace.breadcrumbs.last?.url == directory {
+            workspace.upload(panel.urls, notBefore: date)
+            if date != nil { showTransfers() }
+        }
     }
 
     private var folderSheet: some View {

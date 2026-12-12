@@ -175,7 +175,10 @@ struct FolderUpdate {
                     guard let original = entry.remote, let approved = entry.remoteProof, entry.localProof == proof,
                           original.url.pathComponents == target.pathComponents else { throw DAVFileError.stale }
                     final = try await ProviderDAVWrites.replace(original, to: target, contents: temp.file, c,
-                        reviewedFingerprint: approved, beforeUpload: guardCommit, beforeCommit: guardCommit, warning: { message in
+                        reviewedFingerprint: approved, archivePrevious: { parked, digest in
+                            guard let rules, rules.versionRule(for: try BrowserSafety.relative(original.url, endpoint: c.endpoint)) != nil else { return false }
+                            return try await NativeProviderHost.archiveVersion(account: c.connectionID, original: original.url, parked: parked.url, proof: digest)
+                        }, beforeUpload: guardCommit, beforeCommit: guardCommit, warning: { message in
                             await report(entry.path + " · " + message)
                         }, progress: { _, _ in })
                 }
@@ -194,7 +197,7 @@ struct FolderUpdate {
 
 extension DropReviewItem {
     /// Pin the reviewed vnode for the entire read, including when an ancestor is renamed.
-    fileprivate func readFile<T>(_ path: String, _ read: (FileHandle) throws -> T) throws -> T {
+    func readFile<T>(_ path: String, _ read: (FileHandle) throws -> T) throws -> T {
         let file = try checkedURL(path)
         let descriptor = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw DropDirectory.systemError() }
@@ -217,7 +220,8 @@ extension DropReviewItem {
     /// A parent can be replaced by a link even if the final component is a regular file.
     func checkedURL(_ path: String) throws -> URL {
         let changed = CloudFailure("源文件或上级目录在检查后发生变化，请重新投递。")
-        guard !path.isEmpty, let reviewedRoot = stamps[""], try DropSourceStamp(source) == reviewedRoot else { throw changed }
+        guard let reviewedRoot = stamps[""], try DropSourceStamp(source) == reviewedRoot else { throw changed }
+        if path.isEmpty && !reviewedRoot.isFile { throw changed }
         var file = source
         var prefix = ""
         for component in path.split(separator: "/").map(String.init) {

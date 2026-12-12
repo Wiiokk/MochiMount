@@ -2,7 +2,7 @@ import Foundation
 
 /// Streams into URLSession's download file. Redirects to signed content URLs get a fresh unauthenticated request.
 enum LocalCacheDownload {
-    static func fetch(_ remote: DAVEntry, credentials: DAVAccessCredentials, to path: URL,
+    static func fetch(_ remote: DAVEntry, credentials: DAVAccessCredentials, to path: URL, kind: TrafficMeter.Kind = .download,
                       progress: @escaping @Sendable (Int64, Int64?) -> Void) async throws {
         try DAVFiles.validateTarget(remote.url, under: credentials.endpoint)
         guard !credentials.username.isEmpty, !credentials.username.contains(":"), !credentials.password.isEmpty else {
@@ -18,7 +18,11 @@ enum LocalCacheDownload {
         let auth = "Basic " + Data("\(credentials.username):\(credentials.password)".utf8).base64EncodedString()
         let delegate = CacheDownloadDelegate(endpoint: credentials.endpoint, auth: auth, remote: remote, progress: progress)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        defer { delegate.stopProgress(); session.invalidateAndCancel() }
+        defer {
+            TrafficMeter.record(delegate.received(), kind: kind, account: credentials.connectionID)
+            delegate.stopProgress()
+            session.invalidateAndCancel()
+        }
         do {
             let request = delegate.request(remote.url, authenticated: true)
             progress(0, remote.size)
@@ -58,6 +62,9 @@ private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @un
     private let progressLock = NSLock()
     private var nextReport: TimeInterval = 0
     private var progressEnded = false
+    private let pacer = TransferPacer(upload: false)
+    private var completeBytes: Int64 = 0
+    func received() -> Int64 { progressLock.withLock { max(completeBytes, observedTask?.countOfBytesReceived ?? 0) } }
 
     init(endpoint: URL, auth: String, remote: DAVEntry, progress: @escaping @Sendable (Int64, Int64?) -> Void) {
         self.endpoint = endpoint
@@ -81,6 +88,7 @@ private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @un
     func finishProgress(_ bytes: Int64) {
         progressLock.withLock {
             progressEnded = true
+            completeBytes = bytes
             progress(bytes, remote.size ?? bytes)
         }
     }
@@ -103,6 +111,7 @@ private final class CacheDownloadDelegate: NSObject, URLSessionTaskDelegate, @un
         progressLock.withLock { observedTask = task }
         byteObservation = task.observe(\.countOfBytesReceived, options: [.new]) { [weak self] task, _ in
             guard let self, (task.response as? HTTPURLResponse)?.statusCode == 200, task.countOfBytesReceived > 0 else { return }
+            self.pacer.observe(task, bytes: task.countOfBytesReceived)
             let expected = task.countOfBytesExpectedToReceive
             let now = ProcessInfo.processInfo.systemUptime
             self.progressLock.withLock {

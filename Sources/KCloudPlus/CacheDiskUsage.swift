@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 
 /// Payload blocks allocated to each class. APFS clones and snapshots may share those blocks.
@@ -9,6 +10,9 @@ struct CacheDiskUsage: Codable, Equatable, Sendable {
     var availableBytes: Int64?
     var isPartial = false
     var protection: [String: Int64]?
+    var catalog: [CacheResident]?
+    var policy: FinderCachePolicy?
+    var omittedCount: Int?
     var protectedGroups: [(reason: String, bytes: Int64)] {
         var groups = protection ?? [:]
         let rest = protectedBytes - groups.values.reduce(0,+)
@@ -67,5 +71,116 @@ struct CacheAllocation {
             }
         }
         return usage
+    }
+}
+
+
+/// A row is only an observation. Release and hashing resolve the Finder ID again and
+/// require both the same physical file and the same relative location.
+struct CacheResident: Codable, Identifiable, Equatable, Sendable {
+    enum State: String, Codable, Sendable { case held, protected, candidate }
+    let id: String
+    let path: [String]
+    let parents: [String]
+    let bytes: Int64
+    let logical: Int64
+    let accessed: Date
+    let state: State
+    let reason: String?
+    let token: Data
+    var name: String { path.last ?? "未命名" }
+    var folder: String { path.dropLast().joined(separator: "/") }
+    var selectable: Bool { state == .candidate && bytes > 0 }
+
+    static func stamp(_ info: stat) -> Data {
+        let fields = [String(info.st_dev), String(info.st_ino), String(info.st_size),
+                      String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
+                      String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
+        return Data(SHA256.hash(data: Data(fields.joined(separator: "|").utf8)))
+    }
+
+    func matches(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFREG && info.st_flags & UInt32(SF_DATALESS) == 0 &&
+        info.st_nlink == 1 && info.st_size == logical && token == Self.stamp(info)
+    }
+
+    static func ranked(_ rows: [Self], idleDays: Int, now: Date = Date()) -> [Self] {
+        let cutoff = now.addingTimeInterval(-Double(idleDays) * 86_400)
+        return rows.filter { idleDays <= 0 || $0.accessed <= cutoff }.sorted {
+            $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes
+        }
+    }
+
+    static func potentialMatches(_ rows: [Self]) -> [Self] {
+        let grouped = Dictionary(grouping: rows.filter { $0.logical > 0 && $0.state != .protected }, by: \.logical)
+        return grouped.keys.sorted(by: >).flatMap { key in
+            guard let batch = grouped[key], batch.count > 1 else { return [Self]() }
+            return batch
+        }
+    }
+
+    static func folders(_ rows: [Self], at level: [String]) -> [(name: String, items: [Self], bytes: Int64)] {
+        let rows = rows.filter { $0.path.starts(with: level) && $0.path.count > level.count + 1 }
+        let groups = Dictionary(grouping: rows, by: { $0.path[level.count] })
+        return groups.map { (name: $0.key, items: $0.value, bytes: $0.value.reduce(0) { $0 + $1.bytes }) }
+            .sorted { $0.bytes == $1.bytes ? $0.name < $1.name : $0.bytes > $1.bytes }
+    }
+}
+
+/// Exclusions use persistent domain-specific folder IDs. Display paths are only hints.
+struct FinderCachePolicy: Codable, Equatable, Sendable {
+    static let limits = [0, 10, 20, 50, 100, 200, 500]
+    var limitGiB = 0
+    var exclusions: [String: String] = [:]
+    var budget: Int64? {
+        guard limitGiB > 0, Self.limits.contains(limitGiB) else { return nil }
+        return Int64(limitGiB) * 1_073_741_824
+    }
+    func excludes(_ chain: [String]) -> Bool { chain.contains { exclusions[$0] != nil } }
+    var valid: Bool {
+        Self.limits.contains(limitGiB) && exclusions.count <= 256 &&
+        exclusions.allSatisfy { UUID(uuidString: $0.key) != nil && !$0.value.isEmpty && $0.value.utf8.count <= 4096 }
+    }
+}
+
+struct CacheToolRequest: Codable, Sendable {
+    enum Action: String, Codable, Sendable { case limit, exclude, include, release, digest, fill }
+    let action: Action
+    var limit: Int?
+    var folder: String?
+    var row: CacheResident?
+    var targets: [String]?
+    var readsContents: Bool { action == .release || action == .digest || action == .fill }
+}
+
+struct CacheToolResult: Codable, Sendable {
+    var policy: FinderCachePolicy?
+    var digest: String?
+    var accepted: Int?
+    var skipped: Int?
+    var released: Bool?
+}
+
+/// A file can leave the pending set after a failed upload or a conflict. Keep both
+/// the original and any conflict copy protected until their issue is reconciled.
+enum CacheUploadGuard {
+    private struct Activity: Decodable {
+        let itemID: String?
+        let conflictItemID: String?
+        let direction: String?
+        let state: String
+        let resolvedBy: UUID?
+        let issueKind: String?
+    }
+
+    static func protectedIDs(_ data: Data) throws -> Set<String> {
+        let events = try JSONDecoder().decode([Activity].self, from: data)
+        var result: Set<String> = []
+        for event in events where event.direction != "download" && event.resolvedBy == nil {
+            guard event.state != "succeeded" || event.issueKind != nil || event.conflictItemID != nil else { continue }
+            if let item = event.itemID { result.insert(item) }
+            if let copy = event.conflictItemID { result.insert(copy) }
+        }
+        return result
     }
 }

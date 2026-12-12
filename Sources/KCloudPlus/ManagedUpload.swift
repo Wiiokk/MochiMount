@@ -224,7 +224,7 @@ enum ManagedUpload {
         guard !remote.isDirectory else { throw FileCacheError.notFile }
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
-        try await LocalCacheDownload.fetch(remote, credentials: credentials, to: temporary, progress: progress)
+        try await LocalCacheDownload.fetch(remote, credentials: credentials, to: temporary, kind: .verification, progress: progress)
         let proof = try await fingerprint(temporary)
         let final = try await DAVFiles.metadata(at: remote.url, credentials: credentials, timeout: 18)
         guard let final, final.size == remote.size, final.etag == remote.etag,
@@ -283,6 +283,7 @@ private final class StreamedDAVUpload: NSObject, URLSessionDataDelegate, @unchec
     private let total: Int64
     private let progress: @Sendable (Int64, Int64) -> Void
     private let lock = NSLock()
+    private let pacer = TransferPacer(upload: true)
     private var task: URLSessionUploadTask?
     private var continuation: CheckedContinuation<Int, Error>?
     private var cancelled = false
@@ -313,6 +314,7 @@ private final class StreamedDAVUpload: NSObject, URLSessionDataDelegate, @unchec
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let upload = session.uploadTask(with: request, fromFile: file)
+        defer { TrafficMeter.record(upload.countOfBytesSent, kind: .upload, account: credentials.connectionID) }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { result in
                 lock.lock()
@@ -339,6 +341,7 @@ private final class StreamedDAVUpload: NSObject, URLSessionDataDelegate, @unchec
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        pacer.observe(task, bytes: totalBytesSent)
         progress(min(max(0, totalBytesSent), total), total)
     }
 

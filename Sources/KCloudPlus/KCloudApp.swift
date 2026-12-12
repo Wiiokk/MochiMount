@@ -84,6 +84,9 @@ private struct CloudCommands: Commands {
                 .keyboardShortcut(",", modifiers: .command)
         }
         CommandMenu("云盘") {
+            Button("搜索云盘…") { SearchWindow.show(model) }
+                .keyboardShortcut("f", modifiers: [.shift, .command])
+            Divider()
             Button("启用访达位置") { model.mount() }.disabled(model.isBusy || model.isMounted || !model.isConfigured)
             Button("在访达中打开") { model.openVolume() }.disabled(!model.isMounted)
             Button("停用访达位置") { model.unmount() }.disabled(!model.isMounted || model.isBusy)

@@ -19,6 +19,7 @@ enum FinderCacheRetention {
 @objc(KCloudProviderBootstrap)
 protocol NativeProviderBootstrap {
     func protectedTrash(request: Data, reply: @escaping (Data?, String?) -> Void)
+    func librarySnapshot(includeIndex: Bool, reply: @escaping (Data?, String?) -> Void)
     func runtimeBuild(reply: @escaping (Data?, String?) -> Void)
     func configure(endpoint: String, username: String, password: String, readOnly: Bool, reply: @escaping (String?) -> Void)
     func checkConfiguration(reply: @escaping (String?) -> Void)
@@ -29,6 +30,8 @@ protocol NativeProviderBootstrap {
     func maintainRetention(maxAgeHours: Int, reserveGiB: Int, reply: @escaping (String?) -> Void)
     func offlineReadiness(refresh: Bool, reply: @escaping (Data?, String?) -> Void)
     func offlineTarget(folder: String, item: String, retry: Bool, reply: @escaping (String?) -> Void)
+    func cacheTool(request: Data, reply: @escaping (Data?, String?) -> Void)
+    func offlineLocal(refresh: Bool, reply: @escaping (Data?, String?) -> Void)
     func cacheDiskUsage(reply: @escaping (Data?, String?) -> Void)
     func transferActivity(reply: @escaping (Data?, String?) -> Void)
     func verificationTarget(ticket: String, reply: @escaping (Data?, String?) -> Void)

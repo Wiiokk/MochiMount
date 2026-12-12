@@ -15,7 +15,7 @@ private enum TransferFilter: String, CaseIterable, Identifiable {
     }
 }
 
-private enum TransferReadout {
+enum TransferReadout {
     static let downloadColor = Color(nsColor: NSColor(name: nil) { appearance in
         if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
             return NSColor(srgbRed: 0.50, green: 0.77, blue: 0.77, alpha: 1)
@@ -28,7 +28,7 @@ private enum TransferReadout {
     }
 
     static func fraction(_ job: CloudTransferItem) -> Double? {
-        guard let total = job.totalBytes, total > 0 else { return nil }
+        guard !job.awaitingReceipt, let total = job.totalBytes, total > 0 else { return nil }
         return min(1, max(0, Double(job.bytesDone) / Double(total)))
     }
 
@@ -47,9 +47,12 @@ private enum TransferReadout {
     static func label(_ job: CloudTransferItem) -> String {
         switch job.state {
         case .running:
+            if job.awaitingReceipt { return job.message.contains("回读") || job.message.contains("校验") ? "回读校验中" : "等待服务端确认" }
             if fraction(job) == 1 { return job.isUpload ? "等待服务端确认" : "正在完成下载" }
             return job.isUpload ? "正在上传" : "正在下载"
-        case .queued: return "等待中"
+        case .queued:
+            if let date = job.notBefore, date > Date() { return "定时 · " + date.formatted(date: .omitted, time: .shortened) }
+            return "等待中"
         case .paused: return "已暂停"
         case .succeeded: return job.reviewTitle ?? (job.isFolderTransfer ? "文件夹已处理" : "已完成")
         case .failed: return job.isUpload ? "上传失败" : "下载失败"
@@ -202,12 +205,13 @@ private struct ThroughputHistory: View {
     }
 }
 
-private struct TransferInstrument: View {
+struct TransferInstrument: View {
     let jobs: [CloudTransferItem]
     let uploads: [Double?]
     let downloads: [Double?]
     let showsChart: Bool
     let compact: Bool
+    var narrow = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var flat
@@ -275,22 +279,22 @@ private struct TransferInstrument: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Image(systemName: upload ? "arrow.up.right" : "arrow.down.left").font(.caption.bold())
-                    Text(upload ? "上传速率" : "下载速率").font(Workbench.note.weight(.semibold))
+                    Text(narrow ? (upload ? "上传" : "下载") : (upload ? "上传速率" : "下载速率")).font(Workbench.note.weight(.semibold))
                     Spacer(minLength: 3)
                     Text(active.isEmpty ? "空闲" : "\(active.count) 项")
                         .font(Workbench.meta.monospacedDigit()).foregroundStyle(InstrumentInk.label)
                 }
-                .foregroundStyle(ink)
+                .lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(ink)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(verbatim: parts?.first.map(String.init) ?? "—")
-                        .font(.system(size: 27, weight: .medium, design: .monospaced))
+                        .font(.system(size: narrow ? 21 : 27, weight: .medium, design: .monospaced))
                     if let parts, parts.count == 2 {
                         Text(verbatim: String(parts[1])).font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(ink)
                     }
                 }.lineLimit(1).minimumScaleFactor(0.72)
             }
-            .padding(.horizontal, 15)
+            .padding(.horizontal, narrow ? 10 : 15)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
         }
@@ -401,6 +405,7 @@ struct TransferMeter: View {
     @ObservedObject var workspace: WorkspaceModel
     let readOnly: Bool
     let showFiles: () -> Void
+    @ViewState private var review = false
     @StateObject private var local = QueueViewState()
 
     private var visible: [CloudTransferItem] { workspace.jobs.filter(local.filter.includes) }
@@ -422,8 +427,9 @@ struct TransferMeter: View {
                         HStack(spacing: 10) {
                             Image(systemName: batch.needsAttentionCount > 0 ? "exclamationmark.icloud" : "square.stack.3d.up")
                                 .foregroundStyle(batch.needsAttentionCount > 0 ? Workbench.warning : Workbench.stone)
-                            Text(batch.summary).font(Workbench.note.monospacedDigit()).lineLimit(1).help(batch.summary)
+                            Text((batch.origin == .finder ? "访达已上报 · " : "") + batch.summary).font(Workbench.note.monospacedDigit()).lineLimit(1).help(batch.summary)
                             Spacer(minLength: 5)
+                            if !workspace.reviewIDs.isEmpty { Button("待核对 \(workspace.reviewIDs.count)") { review = true }.mochiSecondaryControl() }
                             Button("上传批次…") { local.batch = batch }.mochiSecondaryControl()
                         }
                         .mochiListToolbar()
@@ -434,6 +440,13 @@ struct TransferMeter: View {
                             ForEach(TransferFilter.allCases) { Text($0.rawValue).tag($0) }
                         }.pickerStyle(.segmented).labelsHidden().fixedSize()
                         Spacer()
+                        Menu {
+                            Button("整包核对…") { DeliveryDesk.show(workspace: workspace) }
+                            Button("查看待核对的回执…") { review = true }
+                            Button(workspace.hasPanelPause ? "继续应用传输" : "暂停应用传输") { workspace.togglePanelPause() }
+                                .disabled(!workspace.hasPanelPause && !workspace.jobs.contains { $0.canPause && !$0.awaitingReceipt })
+                        } label: { Image(systemName: "ellipsis.circle") }
+                        .fixedSize().menuStyle(.borderlessButton).help("整包核对与批量操作")
                         Button(size.size.width >= 640 ? "清理已结束任务…" : "清理记录…") { local.clearingCompleted = true }
                             .mochiSecondaryControl()
                             .disabled(completedCount == 0)
@@ -480,6 +493,7 @@ struct TransferMeter: View {
         }
         .mochiFeedback(local.selectedID)
         .mochiFeedback(workspace.activeTransferCount > 0)
+        .sheet(isPresented: $review) { ReviewQueue(workspace: workspace) }
         .onChange(of: local.selectedID) { _, _ in local.showingMessage = false }
         .onAppear { focusRequestedTransfer() }
         .onChange(of: workspace.requestedUploadBatchID, initial: true) { _, id in
@@ -705,6 +719,9 @@ struct TransferMeter: View {
     }
 
     @ViewBuilder private func actions(for job: CloudTransferItem, inMenu: Bool) -> some View {
+        if job.state == .queued, let date = job.notBefore, date > Date() {
+            Button("立即开始") { workspace.runNow(job.id) }.controlSize(.small).disabled(readOnly)
+        }
         if job.canPause {
             Button { workspace.pause(job.id) } label: { Label("暂停", systemImage: "pause.fill") }
                 .controlSize(.small)

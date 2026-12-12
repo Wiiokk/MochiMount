@@ -53,9 +53,19 @@ enum NativeRetention {
                 try store.acknowledgeExpiry(old)
             } catch { continue }
         }
+        let pending = manager.enumeratorForPendingItems()
+        defer { pending.invalidate() }
+        guard let rows = try? await SystemSetPage.all(from: pending), !pending.isMaximumSizeReached,
+              let blocked = try? CacheUploadGuard.protectedIDs(ProviderActivity.shared.snapshot(domain)) else { return }
+        let pendingIDs = Set(rows.map(\.itemIdentifier))
         await store.prune(before: FinderCacheRetention.cutoff(at: now, maxAgeHours: maxAgeHours),
-                          ancestors: index.ancestors(of:), visibleURL: manager.getUserVisibleURL(for:),
-                          evict: manager.evictItem(identifier:), download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
+                          ancestors: index.ancestors(of:), visibleURL: manager.getUserVisibleURL(for:), evict: { id in
+            let chain = try index.ancestors(of: id)
+            guard !chain.contains(where: pendingIDs.contains), store.allowsRelease(chain),
+                  blocked.isDisjoint(with: chain.map(\.rawValue)),
+                  !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)) else { throw UploadReleaseError.pending }
+            try await manager.evictItem(identifier: id)
+        }, download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
     }
 }
 
@@ -64,7 +74,9 @@ extension ProviderService {
         let connection = NSXPCConnection.current()
         let work = Task {
             do {
-                let usage = try await ProviderCacheDisk.scan(domain: domain)
+                let usage = try await ProviderCacheDisk.scan(domain: domain) {
+                    ProviderPendingWrites.shared.isBusy(domain: self.domain.identifier.rawValue, items: $0)
+                }
                 if !Task.isCancelled { reply(try JSONEncoder().encode(usage), nil) }
             } catch { if !Task.isCancelled { reply(nil, error.localizedDescription) } }
         }
@@ -119,13 +131,17 @@ extension ProviderService {
         let work = Task {
             await NativeRetention.prune(domain: domain, maxAgeHours: maxAgeHours)
             do {
-                if !Task.isCancelled, CacheDiskPressure.validated(reserveGiB) > 0,
+                let account = domain.identifier.rawValue
+                let policy = try NativeRetentionStore(account: account).storagePolicy()
+                if !Task.isCancelled, CacheDiskPressure.validated(reserveGiB) > 0 || policy.budget != nil,
                    let manager = NSFileProviderManager(for: domain),
                    let root = try? await manager.getUserVisibleURL(for: .rootContainer) {
                     let scope = root.startAccessingSecurityScopedResource()
                     defer { if scope { root.stopAccessingSecurityScopedResource() } }
-                    if let free = CacheDiskPressure.available(at: root), free < CacheDiskPressure.bytes(reserveGiB) {
-                        _ = try await ProviderCacheDisk.scan(domain: domain, reserveGiB: reserveGiB)
+                    if let free = CacheDiskPressure.available(at: root), free < CacheDiskPressure.bytes(reserveGiB) || policy.budget != nil {
+                        _ = try await ProviderCacheDisk.scan(domain: domain, reserveGiB: reserveGiB, maintain: true) {
+                            ProviderPendingWrites.shared.isBusy(domain: account, items: $0)
+                        }
                     }
                 }
                 if !Task.isCancelled { reply(nil) }
@@ -145,7 +161,7 @@ extension NativeProvider: NSFileProviderCustomAction {
                 let prefix = "app.kcloudplus."
                 guard actionIdentifier.rawValue.hasPrefix(prefix) else { throw CocoaError(.featureUnsupported) }
                 let action = String(actionIdentifier.rawValue.dropFirst(prefix.count))
-                if ["verifyCloudFile", "watchFolder", "scanFolder"].contains(action) {
+                if ["verifyCloudFile", "watchFolder", "scanFolder", "copyPath"].contains(action) {
                     guard itemIdentifiers.count == 1, let id = itemIdentifiers.first else { throw CocoaError(.featureUnsupported) }
                     let purpose = action == "verifyCloudFile" ? "verify" : action.lowercased()
                     let ticket = try index.issueVerification(for: id, purpose: purpose)
@@ -193,5 +209,109 @@ extension NativeProvider: NSFileProviderCustomAction {
         }
         progress.cancellationHandler = { task.cancel() }
         return progress
+    }
+}
+
+
+extension ProviderService {
+    func cacheTool(request: Data, reply: @escaping (Data?, String?) -> Void) {
+        let connection = NSXPCConnection.current()
+        let worker = Task {
+            do {
+                let input = try JSONDecoder().decode(CacheToolRequest.self, from: request)
+                let response = try await CacheOperations.run(input, in: domain)
+                if !Task.isCancelled { reply(try JSONEncoder().encode(response), nil) }
+            } catch { if !Task.isCancelled { reply(nil, error.localizedDescription) } }
+        }
+        connection?.invalidationHandler = { worker.cancel() }
+    }
+}
+
+private enum CacheOperations {
+    static func run(_ input: CacheToolRequest, in domain: NSFileProviderDomain) async throws -> CacheToolResult {
+        let account = domain.identifier.rawValue
+        let index = NativeProviderIndex(account: account)
+        let store = NativeRetentionStore(account: account)
+        guard let manager = NSFileProviderManager(for: domain) else { throw NSFileProviderError(.providerNotFound) }
+        switch input.action {
+        case .limit:
+            guard let limit = input.limit, FinderCachePolicy.limits.contains(limit) else { throw CocoaError(.featureUnsupported) }
+            return try .init(policy: store.updateStoragePolicy { $0.limitGiB = limit })
+        case .include, .exclude:
+            guard let folder = input.folder, UUID(uuidString: folder) != nil else { throw NSFileProviderError(.noSuchItem) }
+            if input.action == .include {
+                return try .init(policy: store.updateStoragePolicy { $0.exclusions[folder] = nil })
+            }
+            let id = NSFileProviderItemIdentifier(folder)
+            guard try index.cachedEntry(for: id)?.entry.isDirectory == true else { throw NSFileProviderError(.noSuchItem) }
+            let root = try await manager.getUserVisibleURL(for: .rootContainer).standardizedFileURL.pathComponents
+            let path = try await manager.getUserVisibleURL(for: id).standardizedFileURL.pathComponents
+            guard path.starts(with: root), path.count > root.count else { throw NSFileProviderError(.noSuchItem) }
+            return try .init(policy: store.updateStoragePolicy { $0.exclusions[folder] = path.dropFirst(root.count).joined(separator: "/") })
+        case .fill:
+            return try await OfflineTree.requestDownloads(input, domain: domain, manager: manager)
+        case .digest, .release: break
+        }
+        guard let row = input.row, UUID(uuidString: row.id) != nil else { throw NSFileProviderError(.noSuchItem) }
+        let item = NSFileProviderItemIdentifier(row.id)
+        let root = try await manager.getUserVisibleURL(for: .rootContainer).standardizedFileURL.pathComponents
+        let url = try await manager.getUserVisibleURL(for: item)
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let chain = try index.ancestors(of: item)
+        func validate() throws {
+            try Task.checkCancellation()
+            guard url.standardizedFileURL.pathComponents == root + row.path,
+                  Array(chain.dropFirst().dropLast().reversed().map(\.rawValue)) == row.parents,
+                  try index.ancestors(of: item) == chain,
+                  !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)),
+                  input.action == .digest || (row.selectable && store.allowsRelease(chain)) else { throw UploadReleaseError.pending }
+            var info = stat()
+            guard lstat(url.path, &info) == 0, row.matches(info) else { throw UploadReleaseError.localMismatch }
+        }
+        try validate()
+        if input.action == .release { try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain) }
+        try validate()
+        let proof = try fingerprint(row, at: url)
+        try validate()
+        if input.action == .digest { return .init(digest: proof.hex) }
+
+        // The cached row is not evidence of a successful upload. Fetch the current
+        // cloud version independently, then check all gates once more before eviction.
+        let login = try NativeProviderVault.read(domain: account)
+        let remote = try index.url(for: item, endpoint: login.endpoint)
+        let credentials = DAVAccessCredentials(endpoint: login.endpoint, username: login.username, password: login.password, connectionID: account)
+        let entry = try await ProviderDAVWrites.require(remote, credentials)
+        let receipt = UploadConfirmation(name: entry.name, bytes: proof.bytes, confirmedAt: Date(), etag: entry.etag, modifiedAt: entry.modifiedAt)
+        let check = try UploadReleaseVerification(remote: remote, credentials: credentials, receipt: receipt, fingerprint: proof)
+        try await check.verifyCloud()
+        try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain)
+        _ = try await check.currentVersion()
+        let active = try NativeProviderVault.read(domain: account)
+        guard active.username == login.username, active.endpoint == login.endpoint,
+              try index.url(for: item, endpoint: login.endpoint) == remote,
+              try await manager.getUserVisibleURL(for: item).standardizedFileURL == url.standardizedFileURL else {
+            throw UploadReleaseError.versionChanged
+        }
+        try validate()
+        let blocked = try CacheUploadGuard.protectedIDs(ProviderActivity.shared.snapshot(domain))
+        guard blocked.isDisjoint(with: chain.map(\.rawValue)) else { throw UploadReleaseError.pending }
+        try await store.release(item, ancestors: index.ancestors(of:), evict: manager.evictItem(identifier:),
+                                download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
+        var after = stat()
+        let released = lstat(url.path, &after) == 0 && after.st_flags & UInt32(SF_DATALESS) != 0
+        return .init(released: released)
+    }
+
+    static func fingerprint(_ row: CacheResident, at url: URL) throws -> UploadFingerprint {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw UploadReleaseError.localMismatch }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, row.matches(info) else { throw UploadReleaseError.localMismatch }
+        let proof = try ManagedUpload.fingerprint(handle)
+        guard proof.bytes == row.logical, fstat(fd, &info) == 0, row.matches(info) else { throw UploadReleaseError.localMismatch }
+        return proof
     }
 }

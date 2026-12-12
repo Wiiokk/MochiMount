@@ -31,10 +31,15 @@ struct NativeRetentionStore {
     private func file(_ id: NSFileProviderItemIdentifier) -> URL {
         directory.appendingPathComponent(Self.key(id.rawValue)).appendingPathExtension("json")
     }
-    private func record(_ id: NSFileProviderItemIdentifier) -> Record? {
-        guard let data = try? Data(contentsOf: file(id)) else { return nil }
-        return try? JSONDecoder().decode(Record.self, from: data)
+    // Unknown pin state cannot be treated as a new unpinned record on access.
+    private func readRecord(_ id: NSFileProviderItemIdentifier) throws -> Record? {
+        do {
+            let value = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file(id)))
+            guard value.identifier == id.rawValue else { throw CocoaError(.fileReadCorruptFile) }
+            return value
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
+    private func record(_ id: NSFileProviderItemIdentifier) -> Record? { try? readRecord(id) }
     func isPinned(_ id: NSFileProviderItemIdentifier) -> Bool {
         Self.lock.withLock { record(id)?.isHeld(at: clock()) == true }
     }
@@ -48,7 +53,7 @@ struct NativeRetentionStore {
             })
         }
     }
-    func readinessPins() throws -> [Record] {
+    func readinessPins(includeFiles: Bool = false) throws -> [Record] {
         try Self.lock.withLock {
             let files: [URL]
             do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
@@ -57,9 +62,53 @@ struct NativeRetentionStore {
                 try Task.checkCancellation()
                 guard file.pathExtension == "json" else { return nil }
                 let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
-                return record.isHeld(at: clock()) && record.isDirectory != false ? record : nil
+                guard self.file(.init(record.identifier)).lastPathComponent == file.lastPathComponent else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return record.isHeld(at: clock()) && (includeFiles || record.isDirectory != false) ? record : nil
             }
         }
+    }
+
+    private var policyURL: URL { directory.appendingPathComponent("storage.policy") }
+
+    private func readPolicy() throws -> FinderCachePolicy {
+        do {
+            let policy = try JSONDecoder().decode(FinderCachePolicy.self, from: Data(contentsOf: policyURL))
+            guard policy.valid else { throw CocoaError(.fileReadCorruptFile) }
+            return policy
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return FinderCachePolicy() }
+    }
+
+    func storagePolicy() throws -> FinderCachePolicy { try Self.lock.withLock { try readPolicy() } }
+
+    func updateStoragePolicy(_ change: (inout FinderCachePolicy) -> Void) throws -> FinderCachePolicy {
+        try Self.lock.withLock {
+            var policy = try readPolicy()
+            change(&policy)
+            guard policy.valid else { throw CocoaError(.fileWriteInvalidFileName) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(policy).write(to: policyURL, options: .atomic)
+            return policy
+        }
+    }
+
+    /// Corrupt rules or unreadable pin state must never default to an eviction.
+    private func permitted(_ chain: [NSFileProviderItemIdentifier], automatic: Bool) -> Bool {
+        guard !chain.isEmpty else { return false }
+        if automatic {
+            guard let policy = try? readPolicy(), !policy.excludes(chain.map(\.rawValue)) else { return false }
+        }
+        for id in chain {
+            do {
+                if try readRecord(id)?.isHeld(at: clock()) == true { return false }
+            } catch { return false }
+        }
+        return true
+    }
+
+    func allowsRelease(_ chain: [NSFileProviderItemIdentifier], automatic: Bool = true) -> Bool {
+        Self.lock.withLock { permitted(chain, automatic: automatic) }
     }
 
     func pinSettings(_ id: NSFileProviderItemIdentifier) -> (permanent: Bool, until: Date?) {
@@ -73,7 +122,7 @@ struct NativeRetentionStore {
         try Self.lock.withLock {
             if let until, until <= clock() { throw NSError(domain: "MochiMount.Retention", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择今天或之后的保留日期。"]) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            var item = record(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
+            var item = try readRecord(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
             item.keepUntil = until
             if let name { item.name = name }
             if let isDirectory { item.isDirectory = isDirectory }
@@ -110,7 +159,7 @@ struct NativeRetentionStore {
     func set(_ id: NSFileProviderItemIdentifier, pinned: Bool?, name: String? = nil, isDirectory: Bool? = nil) throws {
         try Self.lock.withLock {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            var item = record(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
+            var item = try readRecord(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
             item.accessed = clock()
             if let pinned { item.pinned = pinned; if pinned { item.keepUntil = nil } }
             if let name { item.name = name }
@@ -132,7 +181,7 @@ struct NativeRetentionStore {
     private func stillEvictable(_ old: Record, ancestors: [NSFileProviderItemIdentifier]) -> Bool {
         Self.lock.withLock {
             guard let current = record(.init(old.identifier)), !current.isHeld(at: clock()), current.accessed == old.accessed else { return false }
-            return !ancestors.contains { record($0)?.isHeld(at: clock()) == true }
+            return permitted(ancestors, automatic: true)
         }
     }
 
@@ -145,7 +194,7 @@ struct NativeRetentionStore {
         let retained = NSError(domain: "MochiMount.Retention", code: 1, userInfo: [
             NSLocalizedDescriptionKey: "请先取消此项目或上级文件夹的保留设置，再释放访达本地副本。"
         ])
-        guard !(try ancestors(id)).contains(where: isPinned) else { throw retained }
+        guard allowsRelease(try ancestors(id), automatic: false) else { throw retained }
         let previous = Self.lock.withLock { record(id) }
         try Task.checkCancellation()
         do {
@@ -194,7 +243,7 @@ struct NativeRetentionStore {
                 guard lstat(url.path, &state) == 0 else { continue }
                 let fileType = state.st_mode & S_IFMT
                 if fileType == S_IFDIR { removeIfUnchanged(old); continue }
-                guard fileType == S_IFREG else { continue }
+                guard fileType == S_IFREG, state.st_nlink == 1 else { continue }
                 if (state.st_flags & UInt32(SF_DATALESS)) != 0 { removeIfUnchanged(old); continue }
                 let access = state.st_atimespec
                 let read = Date(timeIntervalSince1970: Double(access.tv_sec) + Double(access.tv_nsec) / 1_000_000_000)
@@ -222,13 +271,14 @@ struct NativeRetentionStore {
         fileprivate let device: dev_t
         fileprivate let inode: ino_t
         fileprivate let recordedAccess: Date?
+        fileprivate let token: Data
     }
 
     func pressureFile(_ id: NSFileProviderItemIdentifier, info: stat) -> PressureFile {
         let access = Self.lock.withLock { record(id)?.accessed }
         let diskAccess = Date(timeIntervalSince1970: Double(info.st_atimespec.tv_sec) + Double(info.st_atimespec.tv_nsec) / 1e9)
         return PressureFile(id: id, accessed: max(diskAccess, access ?? .distantPast), device: info.st_dev,
-                            inode: info.st_ino, recordedAccess: access)
+                            inode: info.st_ino, recordedAccess: access, token: CacheResident.stamp(info))
     }
 
     func relievePressure(_ candidates: [PressureFile], threshold: Int64, available: () -> Int64?,
@@ -246,7 +296,7 @@ struct NativeRetentionStore {
                 var info = stat()
                 guard lstat(url.path, &info) == 0, info.st_dev == file.device, info.st_ino == file.inode,
                       (info.st_mode & S_IFMT) == S_IFREG, (info.st_flags & UInt32(SF_DATALESS)) == 0, info.st_nlink == 1,
-                      (try ancestors(file.id)).allSatisfy({ !isPinned($0) }) else { continue }
+                      file.token == CacheResident.stamp(info), allowsRelease(try ancestors(file.id)) else { continue }
                 let current = pressureFile(file.id, info: info)
                 guard current.recordedAccess == file.recordedAccess, current.accessed <= file.accessed else { continue }
                 try Task.checkCancellation()

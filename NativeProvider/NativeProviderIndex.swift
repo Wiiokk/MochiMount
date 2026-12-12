@@ -269,9 +269,9 @@ final class NativeProviderIndex: @unchecked Sendable {
     func issueVerification(for id: NSFileProviderItemIdentifier, purpose: String = "verify", now: Date = Date()) throws -> UUID {
         try database { db in
             try verificationTables(db)
-            guard ["verify", "watchfolder", "scanfolder"].contains(purpose),
+            guard ["verify", "watchfolder", "scanfolder", "copypath"].contains(purpose),
                   let entry = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first,
-                  try JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory == (purpose != "verify") else { throw NSFileProviderError(.noSuchItem) }
+                  try purpose == "copypath" || JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory == (purpose != "verify") else { throw NSFileProviderError(.noSuchItem) }
             _ = try rows(db, "DELETE FROM verifyTickets WHERE issued < ?", [String(now.addingTimeInterval(-600).timeIntervalSince1970)])
             let token = UUID()
             _ = try rows(db, "INSERT INTO verifyTickets VALUES(?,?,?)", [token.uuidString, id.rawValue, String(now.timeIntervalSince1970)])

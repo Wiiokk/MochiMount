@@ -1,7 +1,6 @@
 import Foundation
 
 struct DropDestinations {
-    static let limit = 3
     let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
@@ -9,7 +8,15 @@ struct DropDestinations {
 
     func favorites(for account: String) -> [[String]] {
         let saved = defaults.array(forKey: key(account)) as? [[String]] ?? []
-        return Array(saved.filter { !$0.isEmpty && $0.allSatisfy(Self.validComponent) }.prefix(Self.limit))
+        return saved.filter { !$0.isEmpty && $0.allSatisfy(Self.validComponent) && !BrowserSafety.possibleVault($0) }
+    }
+
+    func replaceFavorites(_ folders: [[String]], account: String) throws {
+        guard !account.isEmpty, folders.allSatisfy({ !$0.isEmpty && $0.allSatisfy(Self.validComponent) && !BrowserSafety.possibleVault($0) }) else {
+            throw CloudFailure("常用目录包含无效或保留路径，未修改。")
+        }
+        var seen = Set<[String]>()
+        defaults.set(folders.filter { seen.insert($0).inserted }, forKey: key(account))
     }
 
     func add(_ folder: URL, in root: URL, account: String) throws {
@@ -17,9 +24,8 @@ struct DropDestinations {
         guard !path.isEmpty else { throw CloudFailure("云盘根目录已经列在投递口中。") }
         var items = favorites(for: account)
         guard !items.contains(path) else { return }
-        guard items.count < Self.limit else { throw CloudFailure("最多可添加三个常用目录，请先移除一个。") }
         items.append(path)
-        defaults.set(items, forKey: key(account))
+        try replaceFavorites(items, account: account)
     }
 
     func remove(_ path: [String], account: String) {
@@ -66,7 +72,7 @@ struct DropDestinations {
         return candidate
     }
 
-    private static func validComponent(_ component: String) -> Bool {
+    static func validComponent(_ component: String) -> Bool {
         !component.isEmpty && component != "." && component != ".." && !component.contains("/") && !component.contains("\0")
     }
 }

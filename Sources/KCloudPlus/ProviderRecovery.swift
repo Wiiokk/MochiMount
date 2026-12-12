@@ -17,6 +17,11 @@ final class ProviderRecovery: @unchecked Sendable {
     private let descriptor: Int32
     private let armedRecord: Data?
 
+    static func recordCount(_ c: DAVAccessCredentials) throws -> Int {
+        try FileManager.default.contentsOfDirectory(at: directory(c), includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("MochiMount-Recovery-") || $0.lastPathComponent.hasPrefix("KCloud-Recovery-") }.count
+    }
+
     static func directory(_ c: DAVAccessCredentials) throws -> URL {
         let address = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let identity = Data([c.connectionID, c.username, c.endpoint.absoluteString].joined(separator: "\u{0}").utf8)

@@ -78,5 +78,10 @@
         <key>NSExtensionFileProviderActionName</key><string>取消限期保留</string>
         <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count &gt; 0 AND SUBQUERY(fileproviderItems, $file, $file.userInfo.kcloudTimed == YES).@count == fileproviderItems.@count</string>
     </dict>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>app.kcloudplus.copyPath</string>
+        <key>NSExtensionFileProviderActionName</key><string>复制云盘相对路径</string>
+        <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $file, $file.isTrashed != YES).@count == 1</string>
+    </dict>
 </array>
 </plist>

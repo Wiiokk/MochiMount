@@ -43,7 +43,7 @@ final class DropDirectory {
     }
 }
 
-struct DropSourceStamp: Equatable {
+struct DropSourceStamp: Equatable, Codable, Sendable {
     let device: dev_t
     let inode: ino_t
     let mode: mode_t
@@ -77,6 +77,7 @@ struct DropFileIssue: Identifiable {
     var id: String { file.path }
     let file: URL
     let reason: String
+    var nameOnly = false
 }
 
 struct DropReviewItem: Identifiable {
@@ -94,6 +95,15 @@ struct DropReviewItem: Identifiable {
     var update: FolderUpdate?
     var outputName: String { update?.root.name ?? name }
     var stamps: [String: DropSourceStamp] = [:]
+    // Source-relative path -> new leaf name. Renames are applied only inside the private staging copy.
+    var renames: [String: String] = [:]
+    func mapped(_ path: String) -> String {
+        var current = ""
+        return path.split(separator: "/").map { part in
+            current = current.isEmpty ? String(part) : current + "/" + part
+            return renames[current] ?? String(part)
+        }.joined(separator: "/")
+    }
     var isDirectory: Bool { stamps[""]?.isDirectory == true }
     var canSelect: Bool { issues.isEmpty }
 }
@@ -132,12 +142,57 @@ struct UploadPreflight {
         let original = name as NSString
         let ext = directory ? "" : original.pathExtension
         let stem = ext.isEmpty ? name : original.deletingPathExtension
-        let suffix = ext.isEmpty ? "" : "." + ext
-        var number = 2
+        let suffix = ext.isEmpty || ext.utf8.count > 128 ? "" : "." + ext
+        var number = 1
         while true {
-            let name = "\(stem) (\(number))" + suffix
-            if !taken.contains(nameKey(name)) { return name }
+            let tail = (number == 1 ? "" : " (\(number))") + suffix
+            var body = suffix.isEmpty ? name : stem
+            while body.utf8.count + tail.utf8.count > Int(NAME_MAX), !body.isEmpty { body.removeLast() }
+            let proposal = (body.isEmpty ? "未命名" : body) + tail
+            if !taken.contains(nameKey(proposal)) { return proposal }
             number += 1
+        }
+    }
+
+    private static func sanitized(_ name: String, endpoint: URL) -> String {
+        var banned = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\"))
+        if Pan123WebDAV.recognizes(endpoint) { banned.formUnion(CharacterSet(charactersIn: "\"*?|><:")) }
+        let clean = name.components(separatedBy: banned).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["", ".", ".."].contains(clean) ? "未命名" : clean
+    }
+
+    /// Deterministic suggestions. Never rename the source, silently skip a child, or
+    /// turn a repaired name into an overwrite of an existing directory.
+    mutating func repairNames() {
+        var taken = existingNames.union(items.filter { $0.update != nil }.map { Self.nameKey($0.outputName) })
+        for i in items.indices where items[i].update == nil {
+            var row = items[i]
+            guard row.additionalIssueCount == 0, row.issues.allSatisfy(\.nameOnly), row.selected || !row.canSelect else { continue }
+            var children: [String: Set<String>] = [:]
+            for path in row.stamps.keys where !path.isEmpty {
+                let leaf = (path as NSString).lastPathComponent
+                children[(path as NSString).deletingLastPathComponent, default: []].insert(Self.nameKey(leaf))
+            }
+            for path in row.stamps.keys.sorted() where !path.isEmpty {
+                let parent = (path as NSString).deletingLastPathComponent
+                let leaf = (path as NSString).lastPathComponent
+                guard Self.nameError(leaf, endpoint: endpoint) != nil else { continue }
+                let candidate = Self.numbered(Self.sanitized(leaf, endpoint: endpoint),
+                                              taken: children[parent] ?? [], directory: row.stamps[path]?.isDirectory == true)
+                if leaf != candidate { row.renames[path] = candidate }
+                children[parent, default: []].insert(Self.nameKey(candidate))
+            }
+            let name = Self.numbered(Self.sanitized(row.name, endpoint: endpoint), taken: taken, directory: row.isDirectory)
+            if !row.renames.isEmpty {
+                row.existingFolderName = nil
+                row.existingFolderIdentity = nil
+            }
+            if name != row.name || !row.renames.isEmpty { row.notice = "已调整投递副本名称，原件保持不变。" }
+            row.name = name
+            row.issues = []
+            row.selected = true
+            taken.insert(Self.nameKey(name))
+            items[i] = row
         }
     }
 
@@ -191,7 +246,8 @@ struct UploadPreflight {
                 }
                 if stamp.isFile { row.fileCount += 1; row.bytes += stamp.bytes }
                 if !relative.isEmpty, let problem = nameError(file.lastPathComponent, endpoint: endpoint) {
-                    throw CloudFailure(problem)
+                    if row.issues.count < 100 { row.issues.append(.init(file: file, reason: problem, nameOnly: true)) }
+                    else { row.additionalIssueCount += 1 }
                 }
                 guard access(file.path, stamp.isDirectory ? R_OK | X_OK : R_OK) == 0 else {
                     throw DropDirectory.systemError()
@@ -201,7 +257,7 @@ struct UploadPreflight {
                 if fork < 0 && errno != ENOATTR && errno != ENOTSUP { throw DropDirectory.systemError() }
                 if stamp.isDirectory {
                     let names = try FileManager.default.contentsOfDirectory(atPath: file.path)
-                    guard Set(names.map(nameKey)).count == names.count else {
+                    if Set(names.map(nameKey)).count != names.count {
                         throw CloudFailure("文件夹中存在仅大小写或字符组合不同的同名项，请先整理。")
                     }
                     for name in names {
@@ -235,7 +291,8 @@ struct UploadPreflight {
     func deliver(_ item: DropReviewItem, validate: @escaping @MainActor () async throws -> Void) async throws -> URL {
         try Task.checkCancellation()
         guard item.update == nil, item.canSelect, let approved = items.first(where: { $0.id == item.id }), approved.selected,
-              approved.name == item.name, nameProblem(for: approved) == nil else { throw CloudFailure("请重新检查投递项目和目标名称。") }
+              approved.name == item.name, approved.source == item.source, approved.stamps == item.stamps,
+              approved.renames == item.renames, nameProblem(for: approved) == nil else { throw CloudFailure("请重新检查投递项目和目标名称。") }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("MochiMount-Drop-" + UUID().uuidString, isDirectory: true)
         guard !temp.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with:
                 item.source.resolvingSymlinksInPath().standardizedFileURL.pathComponents) else {
@@ -247,22 +304,41 @@ struct UploadPreflight {
         let changed = CloudFailure("源文件在检查后发生变化，请重新投递。")
         var current = DropReviewItem(source: item.source, name: item.name)
         try Self.snapshot(item.source, endpoint: endpoint, into: &current)
-        guard current.canSelect, current.stamps == item.stamps else { throw changed }
+        func matches(_ row: DropReviewItem) -> Bool {
+            row.additionalIssueCount == 0 && row.stamps == item.stamps &&
+                (row.canSelect || (!item.renames.isEmpty && row.issues.allSatisfy(\.nameOnly)))
+        }
+        guard matches(current) else { throw changed }
 
         // copyItem preserves file metadata and uses a fast clone on supporting volumes.
         try FileManager.default.copyItem(at: item.source, to: staged)
         try Task.checkCancellation()
         var copied = DropReviewItem(source: staged, name: item.name)
         try Self.snapshot(staged, endpoint: endpoint, into: &copied)
+        if !item.renames.isEmpty {
+            guard copied.additionalIssueCount == 0, copied.issues.allSatisfy(\.nameOnly),
+                  copied.stamps.keys == item.stamps.keys else { throw changed }
+            for path in item.renames.keys.sorted(by: { $0.utf8.count > $1.utf8.count }) {
+                guard let name = item.renames[path], copied.stamps[path] != nil,
+                      Self.nameError(name, endpoint: endpoint) == nil else { throw changed }
+                let file = staged.appendingPathComponent(path)
+                let dir = try DropDirectory(root: staged, destination: file.deletingLastPathComponent())
+                guard renameatx_np(dir.descriptor, file.lastPathComponent, dir.descriptor, name, UInt32(RENAME_EXCL)) == 0 else {
+                    throw DropDirectory.systemError()
+                }
+            }
+            copied = DropReviewItem(source: staged, name: item.name)
+            try Self.snapshot(staged, endpoint: endpoint, into: &copied)
+        }
         guard copied.canSelect, copied.stamps.count == item.stamps.count, item.stamps.allSatisfy({ path, expected in
-            guard let actual = copied.stamps[path] else { return false }
+            guard let actual = copied.stamps[item.mapped(path)] else { return false }
             return actual.isDirectory == expected.isDirectory && (expected.isDirectory || actual.bytes == expected.bytes)
         }) else { throw changed }
         try await validate()
         try Task.checkCancellation()
         current = DropReviewItem(source: item.source, name: item.name)
         try Self.snapshot(item.source, endpoint: endpoint, into: &current)
-        guard current.canSelect, current.stamps == item.stamps else { throw changed }
+        guard matches(current) else { throw changed }
         try Task.checkCancellation()
 
         let directory = try DropDirectory(root: domainRoot, destination: destination)

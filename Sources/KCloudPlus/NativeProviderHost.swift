@@ -23,8 +23,8 @@ import Foundation
             // Preserving locally modified documents during removal can take longer than a status query.
             let timeoutSeconds: TimeInterval = [.applyDeadline, .protectedTrash, .disable, .diskUsage, .prune, .inspectUploadCopies, .releaseUploadCopies]
                 .contains(request.operation) ? 180 : 30
-            let readsContents = request.operation == .releaseUploadCopies ||
-                (request.operation == .protectedTrash && request.trashRequest?.action == .restore)
+            let readsContents = request.cacheTool?.readsContents == true || request.operation == .releaseUploadCopies ||
+                (request.operation == .protectedTrash && request.trashRequest?.readsContents == true)
             let limit = readsContents ? 7 * 24 * 3600 + 15 : timeoutSeconds
             DispatchQueue.global().asyncAfter(deadline: .now() + limit, execute: timeout)
             defer {
@@ -52,7 +52,7 @@ import Foundation
             try Task.checkCancellation()
             return response
         } onCancel: {
-            if request.operation == .releaseUploadCopies || request.operation == .pinSelection {
+            if request.operation == .cacheTool || request.operation == .releaseUploadCopies || request.operation == .pinSelection {
                 work.cancel()
                 execution.cancel()
             }
@@ -69,6 +69,11 @@ import Foundation
             throw CloudFailure("访达尚未返回最近删除记录。")
         }
         return result
+    }
+    static func archiveVersion(account: String, original: URL, parked: URL, proof: Data) async throws -> Bool {
+        let result = try await protectedTrash(account: account, .init(action: .archiveVersion, original: original, parked: parked, proof: proof))
+        guard let archived = result.archivedVersion else { throw CloudFailure("未收到历史版本保存凭据，请保留恢复副本。") }
+        return archived
     }
     static func enhancedVerification(account: String, endpoint: URL, remote: URL) async throws -> Bool {
         try DAVFiles.validateTarget(remote, under: endpoint)
@@ -100,8 +105,14 @@ import Foundation
     static func prune(account: String, maxAgeHours: Int, reserveGiB: Int = 0) async throws {
         _ = try await send(.init(operation: .prune, account: account, maxAgeHours: maxAgeHours, reserveGiB: reserveGiB))
     }
-    static func offlineReadiness(account: String, refresh: Bool) async throws -> FinderOfflineSnapshot {
-        guard let snapshot = try await send(.init(operation: .offlineReadiness, account: account, refreshReadiness: refresh)).offlineReadiness else {
+    static func cacheTool(account: String, _ input: CacheToolRequest) async throws -> CacheToolResult {
+        guard let report = try await send(.init(operation: .cacheTool, account: account, cacheTool: input)).cacheResult else {
+            throw CloudFailure("访达未返回缓存处理结果。")
+        }
+        return report
+    }
+    static func offlineReadiness(account: String, refresh: Bool, localOnly: Bool = false) async throws -> FinderOfflineSnapshot {
+        guard let snapshot = try await send(.init(operation: localOnly ? .offlineLocal : .offlineReadiness, account: account, refreshReadiness: refresh)).offlineReadiness else {
             throw CloudFailure("访达尚未返回文件夹离线状态。")
         }
         return snapshot
@@ -112,6 +123,11 @@ import Foundation
     }
     static func diskUsage(account: String) async throws -> CacheDiskUsage? {
         try await send(.init(operation: .diskUsage, account: account)).diskUsage
+    }
+    static func library(account: String, includeIndex: Bool) async throws -> LibrarySnapshot {
+        guard let result = try await send(.init(operation: .librarySnapshot, account: account, refreshReadiness: includeIndex)).librarySnapshot
+        else { throw CloudFailure("请检查访达扩展是否已更新。") }
+        return result
     }
     static func activity(account: String) async throws -> Data? { try await send(.init(operation: .activity, account: account)).activity }
     static func cancelDownload(account: String, id: UUID) async throws {

@@ -23,7 +23,13 @@ struct DropDestinationsTests {
         try store.add(folders[0], in: root, account: "one")
         #expect(store.favorites(for: "one").count == 3)
         #expect(store.favorites(for: "two").isEmpty)
-        #expect(throws: CloudFailure.self) { try store.add(folders[3], in: root, account: "one") }
+        try store.add(folders[3], in: root, account: "one")
+        #expect(store.favorites(for: "one").count == 4)
+        #expect(throws: CloudFailure.self) { try store.replaceFavorites([[".."]], account: "one") }
+        #expect(store.favorites(for: "one").count == 4)
+        let snapshot = store.favorites(for: "one")
+        try store.replaceFavorites(snapshot + snapshot, account: "check")
+        #expect(store.favorites(for: "check") == snapshot)
         #expect(throws: CloudFailure.self) { try store.add(outside, in: root, account: "two") }
         #expect(throws: CloudFailure.self) { try DropDestinations.folder([".."], in: root) }
 

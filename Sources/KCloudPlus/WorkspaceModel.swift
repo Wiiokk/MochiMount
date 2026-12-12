@@ -31,6 +31,7 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     var totalBytes: Int64?
     var state: CloudTransferState = .queued
     var message = ""
+    var notBefore: Date? = nil
     var date = Date()
     var isFinder = false
     var direction: String?
@@ -49,7 +50,7 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, name, bytesDone, totalBytes, state, message, date, isFinder, direction, attempt, bookmark, file, directory, account
         case downloadEntry, pinAfterDownload, uploadConfirmation, finalUploadURL, sourceWithdrawn
-        case interruptedUpload, recoveryCount, retryAfter, uploadBatchID
+        case interruptedUpload, recoveryCount, retryAfter, uploadBatchID, notBefore
     }
     fileprivate var attempt: UUID?
     fileprivate var bookmark: Data?
@@ -344,6 +345,15 @@ final class WorkspaceModel: ObservableObject {
 
     let batchAlerts = BatchAlerts()
     var batchAccount: String? { account }
+    var finderReadyToExit: Bool { !cloud.nativeFinderEnabled || (Date().timeIntervalSince(lastFinderContact) < 15 && cloud.connectionHealth == .healthy) }
+    var deliveryAccount: String? { cloud.savedConnectionID }
+    func deliveryReadCredentials(account: String) throws -> DAVAccessCredentials {
+        guard account == cloud.savedConnectionID else { throw DAVFileError.stale }
+        let c = try cloud.accessCredentials()
+        guard c.connectionID == account, c.endpoint == cloud.savedProfile?.endpoint else { throw DAVFileError.stale }
+        return c
+    }
+    var deliveryRoot: URL? { cloud.nativeFinderEnabled ? cloud.mountedPath.map { URL(fileURLWithPath: $0, isDirectory: true) } : nil }
     private let cloud: CloudModel
     private let historyFile: URL
     private let hiddenFinderFile: URL
@@ -354,7 +364,57 @@ final class WorkspaceModel: ObservableObject {
     private var checkHistory: [String: [UUID: UploadCloudCheck]] = [:]
     private var checkSession = UUID()
     private var previousHealth: ConnectionHealth = .idle
-    private var autoChecked = Set<UUID>()
+    private var receiptBackoff = ReceiptBackoff()
+    private var nextRefill = Date.distantPast
+    @Published var stalledTransfers = Set<UUID>()
+    private var lastMotion: [UUID: (bytes: Int64, since: TimeInterval)] = [:]
+    private var manuallyPaused = Set<UUID>()
+    var hasPanelPause: Bool { !manuallyPaused.isEmpty }
+    func togglePanelPause() {
+        if !manuallyPaused.isEmpty {
+            let ids = manuallyPaused
+            manuallyPaused.removeAll()
+            for item in jobs where ids.contains(item.id) && item.canResume { resume(item.id) }
+        } else {
+            let pending = jobs.filter { $0.canPause && !$0.awaitingReceipt }
+            manuallyPaused = Set(pending.map(\.id))
+            for item in pending { pause(item.id) }
+        }
+        objectWillChange.send()
+    }
+    func updateMotion(at now: TimeInterval) {
+        let running = jobs.filter { $0.state == .running }
+        var current: [UUID: (bytes: Int64, since: TimeInterval)] = [:]
+        var stuck = Set<UUID>()
+        for j in running {
+            let old = lastMotion[j.id]
+            let since = old?.bytes == j.bytesDone ? old?.since ?? now : now
+            current[j.id] = (j.bytesDone, since)
+            if now - since >= 180 { stuck.insert(j.id) }
+        }
+        if stalledTransfers != stuck { stalledTransfers = stuck }
+        lastMotion = current
+        if NetworkPolicy.shared.foregroundBusy != !running.isEmpty { NetworkPolicy.shared.foregroundBusy = !running.isEmpty }
+    }
+    var unsettled: [CloudTransferItem] { jobs.filter { $0.state == .running || $0.state == .queued } }
+    var reviewIDs: [UUID] { reviewRows.map(\.0) }
+    var reviewRows: [(UUID, String, UploadStatus)] {
+        var seen = Set<UUID>()
+        var rows: [(UUID, String, UploadStatus)] = []
+        for job in jobs where job.canCheckUpload && seen.insert(job.id).inserted {
+            if let status = uploadStatus(for: job), status.needsAttention {
+                rows.append((job.id, job.name, status))
+            }
+        }
+        for item in recentUploads where seen.insert(item.id).inserted {
+            if let status = uploadStatus(for: item), status.needsAttention {
+                rows.append((item.id, item.name, status))
+            }
+        }
+        return rows
+    }
+    var pendingChecks: Bool { !checkingUploadIDs.isEmpty || !rechecks.isEmpty }
+
     private var rechecks: [UUID] = []
     private var nextAutoCheck = Date.distantPast
     private var archivedIssues: [String: ClearedSyncIssueLog] = [:]
@@ -469,6 +529,7 @@ final class WorkspaceModel: ObservableObject {
             }
             self.startNext()
             self.readFinderActivity()
+            self.updateMotion(at: ProcessInfo.processInfo.systemUptime)
             self.retryRecoveredCheck()
             let finderReporting = self.cloud.nativeFinderEnabled && Date().timeIntervalSince(self.lastFinderContact) < 30
             self.batchAlerts.update(account: self.account, batches: self.uploadBatches,
@@ -492,7 +553,9 @@ final class WorkspaceModel: ObservableObject {
         recentUploads = []; uploadCopyStatus = [:]; uploadCopiesBusy = false; releasingUploadCopies = false; uploadCopySummary = ""
         checkSession = UUID()
         previousHealth = .idle
-        autoChecked.removeAll()
+        receiptBackoff = ReceiptBackoff()
+        manuallyPaused.removeAll()
+        nextRefill = .distantPast
         rechecks = []
         checkingUploadIDs = []; cloudUploadChecks = new.flatMap { checkHistory[$0] } ?? [:]; requestedTransferID = nil
         uploadBatches = []; requestedUploadBatchID = nil
@@ -555,6 +618,11 @@ final class WorkspaceModel: ObservableObject {
                     ? try? await NativeProviderHost.protectedTrash(account: key, .init(action: .rules)) : nil
                 guard !Task.isCancelled, listingID == ticket, cloud.savedConnectionID == key else { return }
                 entries = list.filter { $0.name != rules?.reservedDirectory }.map(CloudRemoteEntry.init(remote:))
+                let hits = entries.compactMap { entry -> IndexHit? in
+                    guard let path = try? BrowserSafety.relative(entry.remote.url, endpoint: c.endpoint) else { return nil }
+                    return IndexHit(parts: path, directory: entry.isDirectory, size: entry.size, modified: entry.modified)
+                }
+                Task { await SearchIndex.shared.merge(hits, account: key) }
                 if lastQuota.map({ Date().timeIntervalSince($0) > 60 }) ?? true { fetchQuota(c) }
             } catch {
                 guard !Task.isCancelled, listingID == ticket else { return }
@@ -682,12 +750,12 @@ final class WorkspaceModel: ObservableObject {
         return verify
     }
 
-    func upload(_ urls: [URL]) {
+    func upload(_ urls: [URL], notBefore: Date? = nil) {
         synchronizeAccount()
         guard !cloud.savedReadOnly, let key = account, let dir = breadcrumbs.last?.url else { return }
         let batch = UUID()
         let new = urls.filter(\.isFileURL).map { file in
-            CloudTransferItem(name: file.lastPathComponent, direction: "upload",
+            CloudTransferItem(name: file.lastPathComponent, notBefore: notBefore, direction: "upload",
                               bookmark: try? file.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
                                                                includingResourceValuesForKeys: nil, relativeTo: nil),
                               file: file, directory: dir, uploadBatchID: batch, account: key)
@@ -829,7 +897,7 @@ final class WorkspaceModel: ObservableObject {
         guard !preparingForQuit, runner == nil, cloud.readyForManagedUpload, !cloud.savedReadOnly,
               let job = managed.last(where: {
                   $0.account == account && $0.isUpload && $0.state == .queued && $0.file != nil && $0.directory != nil
-                      && ($0.retryAfter ?? .distantPast) <= now
+                      && ($0.retryAfter ?? .distantPast) <= now && ($0.notBefore ?? .distantPast) <= now
               }),
               let file = job.file, let dir = job.directory else { return }
         runningID = job.id
@@ -837,6 +905,7 @@ final class WorkspaceModel: ObservableObject {
         let attempt = UUID()
         update(job.id) {
             $0.state = .running
+            $0.notBefore = nil
             $0.attempt = attempt
             if $0.issueKind == "authorization" { $0.issueKind = nil }
             if job.interruptedUpload != nil { $0.message = "正在核对云端文件…" }
@@ -1753,21 +1822,27 @@ extension WorkspaceModel {
     private func scheduleRecoveredChecks() {
         guard cloud.connectionHealth == .healthy else { return }
         // Only lightweight metadata checks. Never retry a known mismatch or silently download bytes.
-        rechecks = Array(jobs.lazy.filter { job in
-            guard job.canCheckUpload, !self.autoChecked.contains(job.id),
-                  let check = self.cloudUploadChecks[job.id], check.result == .unavailable,
-                  check.failure == .transient else { return false }
-            return check.checkedAt > Date().addingTimeInterval(-7 * 86_400)
-        }.prefix(12).map(\.id))
+        rechecks = receiptBackoff.page(ids: jobs.filter(\.canCheckUpload).map(\.id) + recentUploads.map(\.id),
+                                       checks: cloudUploadChecks, at: Date())
+        nextRefill = Date().addingTimeInterval(rechecks.isEmpty ? 20 : 2)
     }
 
     private func retryRecoveredCheck() {
-        guard !preparingForQuit, !rechecks.isEmpty, checkingUploadIDs.isEmpty, Date() >= nextAutoCheck,
-              cloud.connectionHealth == .healthy, cloud.readyForManagedUpload else { return }
+        guard !preparingForQuit, checkingUploadIDs.isEmpty, Date() >= nextAutoCheck,
+              !NetworkPolicy.shared.deferBackground, cloud.connectionHealth == .healthy, cloud.readyForManagedUpload else { return }
+        if rechecks.isEmpty && Date() >= nextRefill { scheduleRecoveredChecks() }
+        guard !rechecks.isEmpty else { return }
         let id = rechecks.removeFirst()
-        guard cloudUploadChecks[id]?.failure == .transient, autoChecked.insert(id).inserted else { return }
+        guard cloudUploadChecks[id]?.failure == .transient else { return }
+        receiptBackoff.sent(id, at: Date())
         nextAutoCheck = Date().addingTimeInterval(2)
         checkCloudUpload(id)
+    }
+
+    func runNow(_ id: UUID) {
+        guard let index = managedIndex(id), managed[index].state == .queued else { return }
+        managed[index].notBefore = nil
+        saveHistory(); publishJobs(); startNext()
     }
 
     func checkCloudUpload(_ id: UUID) {

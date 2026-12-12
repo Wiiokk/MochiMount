@@ -13,7 +13,10 @@ final class FolderToolsWindow: NSObject, NSWindowDelegate {
         window.title = "云端文件夹"
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 440, height: 340)
-        window.contentView = NSHostingView(rootView: FolderToolsView(model: model))
+        let content = NSHostingView(rootView: FolderToolsView(model: model))
+        content.sizingOptions = []
+        window.contentView = content
+        window.setContentSize(.init(width: 590, height: 450))
         window.delegate = self
         window.center()
     }
@@ -33,21 +36,30 @@ private struct FolderToolsView: View {
                 HStack {
                     Text("关注的文件夹").font(.headline)
                     Spacer()
+                    Button("添加子目录…") { model.chooseWatchFolder() }.disabled(model.polling)
                     Button(model.polling ? "检查中…" : "立即检查") { Task { await model.refresh() } }
                         .disabled(model.polling || model.watches.isEmpty)
                 }
-                Text("在访达右键选「关注此文件夹」。MochiMount 运行时每 5 分钟检查一层目录。")
+                Text("每 5 分钟检查一层目录。可分别关注子目录，按变化类型接收汇总提醒。低流量或低电量模式下暂停自动检查。")
                     .font(.callout).foregroundStyle(.secondary)
                 List {
                     ForEach(model.watches) { watch in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(watch.url.lastPathComponent).font(.headline).lineLimit(1).truncationMode(.middle)
+                                Text(watch.url.lastPathComponent).font(.headline).lineLimit(1).truncationMode(.middle).help(watch.url.path)
                                 if let error = watch.error { Text(error).font(Workbench.note).foregroundStyle(Workbench.warning) }
                                 Text(watch.checked.map { "上次成功 " + $0.formatted() } ?? "尚无成功记录")
                                     .font(Workbench.note).foregroundStyle(Workbench.stone)
                             }
                             Spacer()
+                            Menu {
+                                ForEach(CloudFolderWatch.kinds, id: \.self) { kind in
+                                    Toggle(kind, isOn: Binding(get: { watch.notificationKinds?.contains(kind) == true },
+                                        set: { model.configureAlert(kind, enabled: $0, id: watch.id) }))
+                                }
+                            } label: {
+                                Label("通知", systemImage: watch.notificationKinds?.isEmpty == false ? "bell.fill" : "bell.slash")
+                            }.fixedSize()
                             Button("取消关注") { model.removeWatch(watch.id) }
                         }
                     }

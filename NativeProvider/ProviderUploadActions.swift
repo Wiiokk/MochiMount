@@ -88,7 +88,7 @@ extension ProviderService {
     }
 }
 
-private enum ProviderUploadCopies {
+enum ProviderUploadCopies {
     static func process(domain: NSFileProviderDomain, ids: [UUID], release: Bool) async throws -> [UploadCopyResult] {
         guard let manager = NSFileProviderManager(for: domain) else { throw NSFileProviderError(.providerNotFound) }
         let root = try await manager.getUserVisibleURL(for: .rootContainer)
@@ -205,7 +205,7 @@ private enum ProviderUploadCopies {
         current.st_ctimespec.tv_sec == original.st_ctimespec.tv_sec && current.st_ctimespec.tv_nsec == original.st_ctimespec.tv_nsec
     }
 
-    private static func requireSynced(_ manager: NSFileProviderManager, item id: NSFileProviderItemIdentifier,
+    static func requireSynced(_ manager: NSFileProviderManager, item id: NSFileProviderItemIdentifier,
                                       chain: [NSFileProviderItemIdentifier]) async throws {
         let pending = manager.enumeratorForPendingItems()
         defer { pending.invalidate() }

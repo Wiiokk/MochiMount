@@ -40,7 +40,8 @@ enum ProviderDAVWrites {
 
     /// 123 assigns a new creation date, modification date and ETag even to a pure rename.
     /// Keep an independent fingerprint before we move an original into a recovery slot.
-    static func fingerprint(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws -> Data {
+    static func fingerprint(_ entry: DAVEntry, _ c: DAVAccessCredentials,
+                            progress: @escaping @Sendable (Int64, Int64?) -> Void = { _, _ in }) async throws -> Data {
         if entry.isDirectory {
             let children = try await childrenForMutation(entry, c)
             struct Child: Codable {
@@ -57,10 +58,7 @@ enum ProviderDAVWrites {
             encoder.outputFormatting = .sortedKeys
             return Data(SHA256.hash(data: try encoder.encode(rows)))
         }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try await LocalCacheDownload.fetch(entry, credentials: c, to: tmp) { _, _ in }
-        return try hash(file: tmp)
+        return try await DAVFingerprint.read(entry, credentials: c, progress: progress)
     }
 
     static func childrenForMutation(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws -> [DAVEntry] {
@@ -75,17 +73,6 @@ enum ProviderDAVWrites {
             default: throw error
             }
         }
-    }
-
-    private static func hash(file: URL) throws -> Data {
-        let f = try FileHandle(forReadingFrom: file)
-        defer { try? f.close() }
-        var hash = SHA256()
-        while let part = try f.read(upToCount: 1 << 20), !part.isEmpty {
-            try Task.checkCancellation()
-            hash.update(data: part)
-        }
-        return Data(hash.finalize())
     }
 
     /// A deterministic name makes a replay after an extension restart idempotent. Check the bytes
@@ -181,6 +168,7 @@ enum ProviderDAVWrites {
 
     static func replace(_ original: DAVEntry, to destination: URL, contents: URL, _ c: DAVAccessCredentials,
                         reviewedFingerprint: UploadFingerprint? = nil, verifyContents: Bool = false,
+                        archivePrevious: @escaping @Sendable (DAVEntry, Data) async throws -> Bool = { _, _ in false },
                         record: (DAVEntry, UploadFingerprint) throws -> Void = { _, _ in },
                         recovery: @escaping @Sendable (String) -> Void = { _ in },
                         beforeUpload: @escaping @Sendable () async throws -> Void = {},
@@ -211,7 +199,7 @@ enum ProviderDAVWrites {
                 let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: verify, c)
                 do { try await DAVFiles.move(staged, to: destination, credentials: c) }
                 catch { try await restore(parked, original.url, c, failure: error) }
-                let new: DAVEntry
+                var new: DAVEntry
                 do { new = try await require(destination, c) }
                 catch { throw ProviderWriteError.recovery(parked.name, error.localizedDescription) }
                 guard !new.isDirectory, new.size == staged.size else {
@@ -219,14 +207,23 @@ enum ProviderDAVWrites {
                 }
                 if verify {
                     do {
-                        guard try await ManagedUpload.matches(new, proof: uploaded.proof, credentials: c) else {
+                        let digest = try await fingerprint(new, c)
+                        let after = try await require(destination, c)
+                        guard acceptsReadback(new, after: after, digest: digest, proof: uploaded.proof) else {
                             throw ProviderWriteError.versionChanged
                         }
+                        new = after
                     } catch { throw ProviderWriteError.recovery(parked.name, "新版内容未通过核对，已保留备份。") }
                 }
                 // Do not turn a successful edit into an automatic retry if old-version cleanup fails.
-                do { try await removeUnchanged(parked, c); journal.resolved() }
-                catch { await warning(ProviderWriteError.cleanup(parked.name).localizedDescription) }
+                do {
+                    // The callback only claims an older version after the replacement is durable.
+                    // An ambiguous version MOVE must never fall through to permanent cleanup.
+                    if try await !archivePrevious(parked, baseline) { try await removeUnchanged(parked, c) }
+                    journal.resolved()
+                } catch {
+                    await warning("新版已提交，旧版归档未确认。请核对最近删除或原目录的“" + parked.name + "”。" + error.localizedDescription)
+                }
                 return new
             }.value
         } catch {
@@ -235,6 +232,17 @@ enum ProviderDAVWrites {
         }
         try record(committed, uploaded.proof)
         return committed
+    }
+
+    /// An Apache DAV validator may strengthen as its timestamp ages. Accept that one-way
+    /// transition only alongside an exact SHA-256 match and an unchanged non-nil modification date.
+    static func acceptsReadback(_ before: DAVEntry, after: DAVEntry, digest: Data, proof: UploadFingerprint) -> Bool {
+        guard before.url == after.url, !before.isDirectory, !after.isDirectory, digest == proof.sha256,
+              digest.count == 32, before.size == proof.bytes, after.size == proof.bytes,
+              before.modifiedAt == after.modifiedAt else { return false }
+        if before.etag == after.etag { return true }
+        guard let tag = DAVContentRequest.strongTag(after.etag), before.modifiedAt != nil else { return false }
+        return before.etag == "W/" + tag
     }
 
     private static func removeUnchanged(_ entry: DAVEntry, _ c: DAVAccessCredentials,
@@ -271,5 +279,137 @@ enum ProviderDAVWrites {
                 throw ProviderWriteError.recovery(parked.name, DAVFileError.pendingDelete.localizedDescription)
             } catch { try await restore(parked, original.url, c, failure: error) }
         }.value
+    }
+}
+
+/// Hash each response chunk on the session's serial delegate queue. No temporary file, URL cache
+/// or concatenated response body is required, even if the file exceeds local free space.
+private final class DAVFingerprint: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let endpoint: URL
+    private let auth: String
+    private let account: String
+    private let remote: DAVEntry
+    private let progress: @Sendable (Int64, Int64?) -> Void
+    private var resolver: CheckedContinuation<Data, Error>?
+    private var redirects = DAVContentRequest()
+    private var hasher = SHA256()
+    private var received: Int64 = 0
+    private var expected: Int64?
+    private var failure: Error?
+    private var nextReport: TimeInterval = 0
+
+    private init(_ entry: DAVEntry, credentials c: DAVAccessCredentials,
+                 progress: @escaping @Sendable (Int64, Int64?) -> Void) {
+        endpoint = c.endpoint
+        auth = "Basic " + Data("\(c.username):\(c.password)".utf8).base64EncodedString()
+        account = c.connectionID
+        remote = entry
+        self.progress = progress
+    }
+
+    static func read(_ entry: DAVEntry, credentials c: DAVAccessCredentials,
+                     progress: @escaping @Sendable (Int64, Int64?) -> Void) async throws -> Data {
+        try DAVFiles.validateTarget(entry.url, under: c.endpoint)
+        guard !c.username.isEmpty, !c.username.contains(":"), !c.password.isEmpty else { throw DAVProbeError.invalidCredentials }
+        let delegate = DAVFingerprint(entry, credentials: c, progress: progress)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = 90
+        configuration.timeoutIntervalForResource = 7 * 24 * 3600
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let request = DAVContentRequest.get(entry.url, authorization: delegate.auth, etag: entry.etag)
+        let dataTask = session.dataTask(with: request)
+        let hash = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                delegate.start(dataTask, continuation: continuation)
+            }
+        } onCancel: { delegate.cancel() }
+        try Task.checkCancellation()
+        return hash
+    }
+
+    // A cancellation before resume() must not race a delegate completing without its continuation.
+    private let lock = NSLock()
+    private var stopped = false
+    private var active: URLSessionDataTask?
+    private func start(_ task: URLSessionDataTask, continuation: CheckedContinuation<Data, Error>) {
+        lock.withLock {
+            guard !stopped else { continuation.resume(throwing: CancellationError()); return }
+            active = task
+            resolver = continuation
+            task.resume()
+        }
+    }
+
+    private func cancel() {
+        let task = lock.withLock { stopped = true; return active }
+        task?.cancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest proposed: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let url = proposed.url, let authenticated = redirects.follow(url, under: endpoint) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(DAVContentRequest.get(url, authorization: authenticated ? auth : nil, etag: remote.etag))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            failure = DAVFileError.malformed
+            completionHandler(.cancel)
+            return
+        }
+        switch http.statusCode {
+        case 200:
+            let length = response.expectedContentLength
+            if let size = remote.size, length >= 0, length != size { failure = FileCacheError.wrongLength }
+            expected = remote.size ?? (length >= 0 ? length : nil)
+        case 300..<400: failure = DAVProbeError.redirect
+        case 412: failure = FileCacheError.remoteChanged
+        default: failure = DAVProbeError.http(http.statusCode)
+        }
+        completionHandler(failure == nil ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let (sum, overflow) = received.addingReportingOverflow(Int64(data.count))
+        guard !overflow, sum <= (expected ?? Int64.max) else {
+            failure = FileCacheError.wrongLength
+            dataTask.cancel()
+            return
+        }
+        hasher.update(data: data)
+        received = sum
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextReport {
+            progress(received, expected)
+            nextReport = now + 0.5
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let continuation = lock.withLock {
+            defer { active = nil; resolver = nil }
+            return resolver
+        }
+        guard let continuation else { return }
+        TrafficMeter.record(received, kind: .verification, account: account)
+        if let failure { continuation.resume(throwing: failure) }
+        else if let error {
+            if (error as? URLError)?.code == .cancelled { continuation.resume(throwing: CancellationError()) }
+            else { continuation.resume(throwing: DAVProbeError.network((error as NSError).code)) }
+        } else if (task.response as? HTTPURLResponse)?.statusCode != 200 || received != (expected ?? received) {
+            continuation.resume(throwing: FileCacheError.wrongLength)
+        } else {
+            progress(received, received)
+            continuation.resume(returning: Data(hasher.finalize()))
+        }
     }
 }

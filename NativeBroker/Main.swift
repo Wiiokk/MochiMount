@@ -34,6 +34,16 @@ struct CloudFailure: LocalizedError {
         let account = request.account
         guard !account.isEmpty else { throw CloudFailure("缺少访达账号标识。") }
         switch request.operation {
+        case .offlineLocal:
+            response.offlineReadiness = try await DomainManager.providerResponse(account: account) { proxy, reply in
+                proxy.offlineLocal(refresh: request.refreshReadiness == true, reply: reply)
+            }
+        case .cacheTool:
+            guard let input = request.cacheTool else { throw CloudFailure("缺少缓存操作参数。") }
+            let payload = try JSONEncoder().encode(input)
+            response.cacheResult = try await DomainManager.providerResponse(account: account, timeout: input.readsContents ? 7 * 24 * 3600 : 23) { proxy, reply in
+                proxy.cacheTool(request: payload, reply: reply)
+            }
         case .offlineReadiness:
             response.offlineReadiness = try await DomainManager.offlineReadiness(account: account, refresh: request.refreshReadiness == true)
         case .revealOfflineItem, .retryOfflineItem:
@@ -53,9 +63,13 @@ struct CloudFailure: LocalizedError {
         case .protectedTrash:
             guard let input = request.trashRequest else { throw CloudFailure("缺少删除保护请求。") }
             let bytes = try JSONEncoder().encode(input)
-            let timeout: TimeInterval = input.action == .restore ? 7 * 24 * 3600 : 165
+            let timeout: TimeInterval = input.readsContents ? 7 * 24 * 3600 : 165
             response.trashSnapshot = try await DomainManager.providerResponse(account: account, timeout: timeout) { proxy, reply in
                 proxy.protectedTrash(request: bytes, reply: reply)
+            }
+        case .librarySnapshot:
+            response.librarySnapshot = try await DomainManager.providerResponse(account: account) { proxy, reply in
+                proxy.librarySnapshot(includeIndex: request.refreshReadiness == true, reply: reply)
             }
         case .runtimeBuild: response.runtimeBuild = try await DomainManager.runtimeBuild(account: account)
         case .state:

@@ -122,6 +122,7 @@ enum ResumableDownload {
 private final class RangeReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     typealias Proof = DownloadCheckpoint.Proof
     private let remote: DAVEntry
+    private let pacer = TransferPacer(upload: false)
     private let credentials: DAVAccessCredentials
     private let tag: String
     private let size: Int64
@@ -263,6 +264,7 @@ private final class RangeReceiver: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        pacer.observe(dataTask, bytes: dataTask.countOfBytesReceived)
         guard failure == nil, let output else { return }
         do {
             guard Int64(data.count) <= size - bytes else { throw RangeFailure.requireFullCopy }
@@ -276,6 +278,7 @@ private final class RangeReceiver: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        TrafficMeter.record(task.countOfBytesReceived, kind: .download, account: credentials.connectionID)
         do {
             try output?.close()
             if let failure { throw failure }

@@ -1,9 +1,14 @@
 import SwiftUI
 
+private final class SegmentHover: ObservableObject {
+    @Published var text: String?
+}
+
 struct CacheStorageBar: View {
     let usage: CacheDiskUsage
     var height: CGFloat = 16
     @Environment(\.colorSchemeContrast) private var contrast
+    @StateObject private var hover = SegmentHover()
 
     var body: some View {
         Canvas { context, size in
@@ -51,7 +56,38 @@ struct CacheStorageBar: View {
         .overlay {
             Capsule().strokeBorder(contrast == .increased ? Color.primary : Workbench.ink.opacity(0.24), lineWidth: 1)
         }
-        .accessibilityHidden(true)
+        .overlay {
+            if height >= 10 && usage.totalBytes > 0 {
+                GeometryReader { bounds in
+                    Color.clear.contentShape(Capsule())
+                        .onContinuousHover { phase in
+                            guard case let .active(point) = phase else { hover.text = nil; return }
+                            let ratio = Double(point.x / max(1, bounds.size.width))
+                            var offset: Int64 = 0
+                            for (name, bytes) in [("长期保留", usage.heldBytes), ("可尝试释放", usage.reclaimableBytes),
+                                                  ("受保护", usage.protectedBytes)] {
+                                offset += bytes
+                                if bytes > 0, ratio <= Double(offset) / Double(usage.totalBytes) {
+                                    let share = (Double(bytes) / Double(usage.totalBytes)).formatted(.percent.precision(.fractionLength(1)))
+                                    hover.text = name + " · " + WorkspaceFormat.bytes(bytes) + " · " + share
+                                    return
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if let hovered = hover.text {
+                Text(hovered).font(Workbench.meta).monospacedDigit().padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(.regularMaterial, in: Capsule()).overlay { Capsule().strokeBorder(Workbench.border) }
+                    .fixedSize().offset(y: -26).allowsHitTesting(false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("本机缓存分布")
+        .accessibilityValue("长期保留 " + WorkspaceFormat.bytes(usage.heldBytes) + "，可尝试释放 " +
+                            WorkspaceFormat.bytes(usage.reclaimableBytes) + "，受保护 " + WorkspaceFormat.bytes(usage.protectedBytes))
     }
 }
 
@@ -92,7 +128,12 @@ struct CacheStorageBar: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         overview
-                        if let account, finderEnabled { FinderOfflineCard(account: account).id(account) }
+                        if let account, finderEnabled {
+                            FinderOfflineCard(account: account).id(account)
+                            if let usage = workspace.finderDiskUsage, usage.catalog != nil {
+                                CacheCatalogPane(account: account, usage: usage, workspace: workspace).id(account)
+                            }
+                        }
                         recent
                     }
                     .frame(maxWidth: 930, alignment: .leading)

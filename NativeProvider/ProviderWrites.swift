@@ -278,6 +278,11 @@ extension NativeProvider {
                     guard let newContents else { throw ProviderWriteError.missingContents }
                     result = try await ProviderDAVWrites.replace(current, to: target, contents: checkedContents(newContents), c,
                                                                  verifyContents: verify,
+                                                                 archivePrevious: { parked, proof in
+                                                                     try await ProtectedTrash(providerCredentials: c).archiveVersion(
+                                                                         original: current.url, parked: parked.url, proof: proof,
+                                                                         lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) })
+                                                                 },
                                                                  record: { _, proof in
                                                                      job.recordProof(proof)
                                                                      do { try self.index.recordUpload(proof, for: id) }
@@ -377,7 +382,7 @@ extension NativeProvider {
                 let checkpointName = name, checkpointContext = context
                 do {
                     let recursive = options.contains(.recursive)
-                    try await ProtectedTrash(providerCredentials: c).routeDelete(remote, key: stableID.rawValue, recursive: recursive,
+                    try await ProtectedTrash(providerCredentials: c, deletionProgress: progress).routeDelete(remote, key: stableID.rawValue, recursive: recursive,
                         lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
                         try await ProviderDAVWrites.delete(remote, recursive: recursive, c, recovery: {
                             activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
@@ -396,7 +401,7 @@ extension NativeProvider {
                 try ProviderLocalMetadata.remove(domain: domain, identifier: stableID)
                 signal([old.parentItemIdentifier])
                 activity.record(domain: domain, id: note, name: name, state: "succeeded", recoveryOnly: true)
-                progress.completedUnitCount = 1
+                progress.completedUnitCount = progress.totalUnitCount
                 completionHandler(nil)
             } catch {
                 ProviderActivity.shared.record(domain: domain, id: note, name: name, state: error is CancellationError ? "cancelled" : "failed",

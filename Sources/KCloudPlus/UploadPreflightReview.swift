@@ -7,13 +7,14 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
 
     private static var active: [ObjectIdentifier: DropPreflightPresenter] = [:]
     private static var terminating = false
-    static var hasActiveDelivery: Bool { active.values.contains { $0.phase == .delivering } }
+    static var hasActiveDelivery: Bool { DeliveryDesk.hasActiveDelivery || active.values.contains { $0.phase == .delivering } }
 
     static func stopForQuit() async {
         terminating = true
         let sessions = Array(active.values)
         let pending = sessions.compactMap(\.task)
         sessions.forEach { $0.stop() }
+        await DeliveryDesk.stopForQuit()
         for task in pending { await task.value }
     }
 
@@ -29,6 +30,8 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
     @Published private(set) var updatedFolders: [URL] = []
     @Published private(set) var updatedCount = 0
     @Published private(set) var createdDirectoryCount = 0
+    @Published var keepProofs = false
+    @Published private(set) var reportID: UUID?
     let destination: URL
     let domainRoot: URL
     let account: String
@@ -56,11 +59,12 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
 
     private func open() {
         let controller = NSHostingController(rootView: UploadPreflightReview(session: self))
+        controller.sizingOptions = []
         let window = NSWindow(contentViewController: controller)
         window.title = "投递前检查"
         window.backgroundColor = NSColor(Workbench.background)
-        window.setContentSize(.init(width: 620, height: 486))
-        window.minSize = .init(width: 460, height: 335)
+        window.setContentSize(.init(width: 638, height: 525))
+        window.minSize = .init(width: 520, height: 405)
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -193,12 +197,20 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         phase = .delivering
         task = Task {
             let batch = UUID()
+            var manifest: DeliveryManifest?
+            var submitted = Set<UUID>()
             do {
                 try await workspace.validateDropDomain(account: account, root: domainRoot)
+                detail = keepProofs ? "正在计算本机内容指纹…" : "正在记录文件与空目录…"
+                let record = try await DeliveryManifest.prepare(plan, account: account, batch: batch, hashContents: keepProofs)
+                try await DeliveryArchive.shared.save(record)
+                manifest = record
+                reportID = record.id
                 for (index, row) in selected.enumerated() {
                     try Task.checkCancellation()
                     detail = "正在准备 \(index + 1)/\(selected.count) · \(row.outputName)"
                     do {
+                        let priorFailures = errors.count
                         if let update = row.update {
                             let c = try workspace.dropCredentials(account: account)
                             try plan.validateDestination(forUpdate: row)
@@ -234,6 +246,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                             }
                             delivered.append(url)
                         }
+                        if priorFailures == errors.count { submitted.insert(row.id) }
                     } catch is CancellationError { throw CancellationError() }
                     catch { errors.append("\(row.outputName) · \(error.localizedDescription)") }
                 }
@@ -243,6 +256,13 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                 if !errors.isEmpty { detail += "，\(errors.count) 条提示" }
             } catch {
                 detail = error is CancellationError ? "已停止。"+deliverySummary : error.localizedDescription
+            }
+            if var record = manifest {
+                record.markSubmitted(submitted)
+                do {
+                    try await DeliveryArchive.shared.save(record)
+                    DeliveryDesk.submitted(record, workspace: workspace)
+                } catch { errors.append("无法更新整包核对清单。\(error.localizedDescription)") }
             }
             if updatedCount + createdDirectoryCount > 0 {
                 workspace.refresh()
@@ -363,6 +383,14 @@ private struct UploadPreflightReview: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         case .review:
             if let plan = session.plan {
+                HStack(spacing: 12) {
+                    Toggle("保存本机 SHA-256", isOn: $session.keepProofs).toggleStyle(.checkbox)
+                        .help("读取本机源文件并保存指纹。投递后可在整包核对中手动下载云端文件并比对。")
+                    Spacer()
+                    Button("修正名称") { session.plan?.repairNames() }.mochiSecondaryControl()
+                        .help("修正非法字符和重名，只调整投递副本。")
+                }.font(Workbench.note).padding(.horizontal, 16).padding(.vertical, 9)
+                Divider()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(plan.items) { row in
@@ -379,10 +407,13 @@ private struct UploadPreflightReview: View {
         case .done:
             VStack(alignment: .leading, spacing: 11) {
                 let success = (!session.delivered.isEmpty || session.updatedCount + session.createdDirectoryCount > 0) && session.errors.isEmpty
-                Label(session.detail, systemImage: success ? "checkmark.seal.fill" : "info.circle")
+                Label(session.detail, systemImage: success ? "tray.and.arrow.up" : "info.circle")
                     .font(.headline).foregroundStyle(success ? Workbench.verified : Workbench.ink).textSelection(.enabled)
                 if !session.delivered.isEmpty || session.updatedCount > 0 {
-                    Text("文件的云端确认结果可在传输队列查看。").foregroundStyle(.secondary)
+                    Text("投递后会分批核对云端目录。请在整包核对完成前保留原件。").foregroundStyle(.secondary)
+                }
+                if let report = session.reportID {
+                    Button("查看整包核对…") { DeliveryDesk.show(workspace: session.workspace, report: report) }.mochiSecondaryControl()
                 }
                 if !session.delivered.isEmpty || !session.updatedFolders.isEmpty {
                     Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(session.delivered + session.updatedFolders) }
@@ -481,6 +512,13 @@ private struct UploadPreflightReview: View {
                     if let message = plan.nameProblem(for: row) ?? row.notice {
                         Label(message, systemImage: "info.circle").font(.caption)
                             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !row.renames.isEmpty {
+                        DisclosureGroup("查看 \(row.renames.count) 处子项名称调整") {
+                            ForEach(row.renames.keys.sorted(), id: \.self) { path in
+                                Text(path + " → " + row.mapped(path)).textSelection(.enabled)
+                            }
+                        }.font(Workbench.note)
                     }
                 }
                 if let first = row.issues.first {

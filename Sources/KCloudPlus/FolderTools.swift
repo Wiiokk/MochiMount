@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UserNotifications
 
 struct CloudFolderScan {
     var fileCount = 0
@@ -108,9 +109,13 @@ struct CloudFolderWatch: Codable, Identifiable {
     var checked: Date?
     var error: String?
     var changes: [Change] = []
+    var notificationKinds: Set<String>?
+    static let kinds = ["新增", "修改", "移出"]
 
-    mutating func accept(_ entries: [DAVEntry], at now: Date) {
+    @discardableResult
+    mutating func accept(_ entries: [DAVEntry], at now: Date) -> [String: Int] {
         var next: [URL: Stamp] = [:]
+        var notifications: [String: Int] = [:]
         for entry in entries {
             next[entry.url] = Stamp(folder: entry.isDirectory, size: entry.size, modified: entry.modifiedAt, etag: entry.etag)
         }
@@ -123,10 +128,14 @@ struct CloudFolderWatch: Codable, Identifiable {
                 additions.append(.init(id: UUID(), url: url, kind: "移出", date: now))
             }
             changes = Array((additions.sorted { $0.url.path < $1.url.path } + changes).prefix(100))
+            for addition in additions where notificationKinds?.contains(addition.kind) == true {
+                notifications[addition.kind, default: 0] += 1
+            }
         }
         snapshot = next
         checked = now
         error = nil
+        return notifications
     }
 }
 
@@ -170,7 +179,7 @@ final class FolderTools: ObservableObject {
         guard timer == nil else { return }
         timer = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                if !NetworkPolicy.shared.deferBackground { await self?.refresh(background: true) }
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
@@ -191,6 +200,55 @@ final class FolderTools: ObservableObject {
         }
         await refresh()
     }
+    func chooseWatchFolder() {
+        guard cloud.nativeFinderEnabled, let path = cloud.mountedPath, let account = cloud.savedConnectionID else {
+            watchMessage = "请先启用访达位置。"
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "关注云端子目录"
+        panel.prompt = "关注"
+        panel.message = "单独关注这个目录中的直接子项，不会递归扫描其他目录。"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        panel.directoryURL = root
+        guard panel.runModal() == .OK, let url = panel.url, account == cloud.savedConnectionID else { return }
+        Task {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let state = try await NativeProviderHost.state(account: account)
+                guard account == cloud.savedConnectionID, state.enabled,
+                      state.root?.standardizedFileURL.path == path else { throw DAVFileError.stale }
+                let parts = try DropDestinations.components(of: url, in: root)
+                guard !parts.isEmpty, !BrowserSafety.possibleVault(parts) else {
+                    throw CloudFailure("请选择云盘内的普通子目录。")
+                }
+                let endpoint = try cloud.accessCredentials().endpoint
+                let remote = try parts.reduce(endpoint) { try DAVFiles.safeChildURL(endpoint: endpoint, directory: $0, name: $1) }
+                try await addWatch(remote)
+            } catch { showError(error) }
+        }
+    }
+
+    func configureAlert(_ kind: String, enabled: Bool, id: UUID) {
+        guard let account = cloud.savedConnectionID, let i = watches.firstIndex(where: { $0.id == id }),
+              CloudFolderWatch.kinds.contains(kind) else { return }
+        var kinds = watches[i].notificationKinds ?? []
+        if enabled { kinds.insert(kind) } else { kinds.remove(kind) }
+        records[account]?[i].notificationKinds = kinds
+        save()
+        guard enabled, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let allowed = try? await center.requestAuthorization(options: [.alert])
+            if account == cloud.savedConnectionID, allowed != true {
+                watchMessage = "请在系统设置中允许 MochiMount 发送通知。"
+            }
+        }
+    }
     func removeWatch(_ id: UUID) {
         guard let account = cloud.savedConnectionID else { return }
         records[account]?.removeAll { $0.id == id }
@@ -202,15 +260,17 @@ final class FolderTools: ObservableObject {
             try JSONEncoder().encode(records).write(to: store, options: .atomic)
         } catch { watchMessage = error.localizedDescription }
     }
-    func refresh() async {
+    func refresh(background: Bool = false) async {
         guard !polling, !watches.isEmpty else { return }
         watchMessage = ""
         polling = true
         defer { polling = false }
         do {
             let c = try cloud.accessCredentials()
+            var counts: [String: Int] = [:]
             for watch in watches {
                 guard !Task.isCancelled, c.connectionID == cloud.savedConnectionID else { return }
+                if background && NetworkPolicy.shared.deferBackground { break }
                 let result: [DAVEntry]
                 do {
                     result = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password,
@@ -221,9 +281,20 @@ final class FolderTools: ObservableObject {
                     continue
                 }
                 guard !Task.isCancelled, c.connectionID == cloud.savedConnectionID else { return }
-                if let i = watches.firstIndex(where: { $0.id == watch.id }) { records[c.connectionID]?[i].accept(result, at: Date()) }
+                if let i = watches.firstIndex(where: { $0.id == watch.id }),
+                   let changes = records[c.connectionID]?[i].accept(result, at: Date()) {
+                    counts.merge(changes, uniquingKeysWith: +)
+                }
             }
             save()
+            if !counts.isEmpty && Bundle.main.bundleURL.pathExtension == "app" {
+                let note = UNMutableNotificationContent()
+                note.title = "关注的云端目录有变化"
+                note.body = CloudFolderWatch.kinds.compactMap { kind in counts[kind].map { "\(kind) \($0) 项" } }.joined(separator: " · ")
+                // No folder names or paths on the lock screen.
+                let request = UNNotificationRequest(identifier: "MochiMount.folder.changes", content: note, trigger: nil)
+                try await UNUserNotificationCenter.current().add(request)
+            }
         } catch { watchMessage = error.localizedDescription }
     }
     func count(_ url: URL, retryOnly: Bool = false) {

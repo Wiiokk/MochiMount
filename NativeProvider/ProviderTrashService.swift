@@ -1,9 +1,35 @@
 import FileProvider
+import Network
+
+private final class ExpiryNetworkCheck: @unchecked Sendable {
+    private let path = NWPathMonitor()
+    private let lock = NSLock()
+    private var pending: CheckedContinuation<Bool, Never>?
+
+    func affordable() async -> Bool {
+        await withCheckedContinuation { continuation in
+            lock.withLock { pending = continuation }
+            path.pathUpdateHandler = { [weak self] value in
+                self?.finish(value.status == .satisfied && !value.isConstrained && !value.isExpensive)
+            }
+            path.start(queue: .global(qos: .utility))
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { self.finish(false) }
+        }
+    }
+
+    private func finish(_ result: Bool) {
+        let callback = lock.withLock {
+            defer { pending = nil }
+            return pending
+        }
+        if let callback { path.cancel(); callback.resume(returning: result) }
+    }
+}
 import Foundation
 
 extension ProtectedTrash {
-    init(providerCredentials c: DAVAccessCredentials) {
-        self.init(c) {
+    init(providerCredentials c: DAVAccessCredentials, deletionProgress: Progress? = nil) {
+        self.init(c, deletionProgress: deletionProgress) {
             let login = try NativeProviderVault.read(domain: c.connectionID)
             guard login.endpoint == c.endpoint, login.username == c.username, login.password == c.password else {
                 throw DAVProbeError.invalidCredentials
@@ -31,7 +57,9 @@ extension ProviderService {
 
     func expireTrash() async throws {
         let (credentials, readOnly) = try trashLogin()
-        if !readOnly { try await ProtectedTrash(providerCredentials: credentials).prune() }
+        if !readOnly, await ExpiryNetworkCheck().affordable() {
+            try await ProtectedTrash(providerCredentials: credentials).prune()
+        }
     }
 
     func protectedTrash(request: Data, reply: @escaping (Data?, String?) -> Void) {
@@ -41,12 +69,47 @@ extension ProviderService {
                 let (c, readOnly) = try trashLogin()
                 let trash = ProtectedTrash(providerCredentials: c)
                 let index = NativeProviderIndex(account: c.connectionID)
-                if input.action != .list && input.action != .rules {
+                var response = FinderTrashSnapshot(folders: [], items: [])
+                var destination: [String]?
+                switch input.action {
+                case .progress:
+                    response.progress = trash.recentProgress()
+                    reply(try JSONEncoder().encode(response), nil)
+                    return
+                case .preview:
+                    guard let id = input.id else { throw ProtectedTrash.Failure.noEntry }
+                    let (url, digest) = try await trash.preview(id)
+                    response.previewURL = url
+                    response.previewDigest = digest
+                    reply(try JSONEncoder().encode(response), nil)
+                    return
+                case .exportJournal:
+                    response.journal = try await trash.exportJournal()
+                    reply(try JSONEncoder().encode(response), nil)
+                    return
+                case .summary, .rules, .list: break
+                case .importJournal:
+                    guard !readOnly, let data = input.journal else { throw ProviderWriteError.readOnly }
+                    try await trash.importJournal(data)
+                case .importRules:
+                    guard !readOnly, let folders = input.importedFolders else { throw ProviderWriteError.readOnly }
+                    try await trash.importRules(folders)
+                case .archiveVersion:
+                    guard !readOnly, let original = input.original, let parked = input.parked, let digest = input.proof else {
+                        throw ProviderWriteError.readOnly
+                    }
+                    response.archivedVersion = try await trash.archiveVersion(original: original, parked: parked, proof: digest) {
+                        try index.protectedFolderURL($0, endpoint: c.endpoint)
+                    }
+                    reply(try JSONEncoder().encode(response), nil)
+                    return
+                default:
                     guard !readOnly else { throw ProviderWriteError.readOnly }
                     guard let id = input.id else { throw ProtectedTrash.Failure.noEntry }
                     switch input.action {
                     case .restore:
-                        let path = try await trash.restore(id)
+                        let path = try await trash.restore(id, parent: input.parent, rename: input.rename == true)
+                        destination = path
                         if let manager = NSFileProviderManager(for: domain) {
                             let parentPath = Array(path.dropLast())
                             let known = try? index.known(endpoint: c.endpoint)
@@ -58,12 +121,15 @@ extension ProviderService {
                     case .unprotect: try await trash.unprotect(id)
                     case .enableVerification, .disableVerification:
                         try await trash.setVerification(id, enabled: input.action == .enableVerification)
-                    case .list, .rules: break
+                    case .configureHistory: try await trash.setHistory(id, policy: input.history)
+                    case .extend: try await trash.extend(id)
+                    default: throw ProtectedTrash.Failure.noEntry
                     }
                 }
-                let state = try await trash.snapshot(rulesOnly: input.action == .rules) {
+                var state = try await trash.snapshot(rulesOnly: input.action == .rules, summary: input.action != .list) {
                     try index.protectedFolderURL($0, endpoint: c.endpoint)
                 }
+                state.restoredPath = destination
                 reply(try JSONEncoder().encode(state), nil)
             } catch { reply(nil, error.localizedDescription) }
         }

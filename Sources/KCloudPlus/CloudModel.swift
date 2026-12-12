@@ -292,7 +292,11 @@ final class CloudModel: ObservableObject {
         monitor.pathUpdateHandler = { [weak self] path in
             let available = path.status == .satisfied
             let route = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name).sorted()
-            Task { @MainActor [weak self] in self?.updateNetwork(available, route: route) }
+            let expensive = path.isExpensive || path.isConstrained
+            Task { @MainActor [weak self] in
+                NetworkPolicy.shared.update(expensive: expensive, online: available)
+                self?.updateNetwork(available, route: route)
+            }
         }
         monitor.start(queue: DispatchQueue(label: "KCloudPlus.network-path"))
         resumeWatch(soon: true)
@@ -395,7 +399,7 @@ final class CloudModel: ObservableObject {
         let now = Date()
         let schedule = ConnectionRecoveryPolicy.CheckSchedule(soon: soon, retryAt: nextRecoveryAt, mounted: isMounted)
         stopWatch()
-        let delay = schedule.delay(from: now, healthIntervalSeconds: configuration.mount.healthIntervalSeconds)
+        let delay = schedule.delay(from: now, healthIntervalSeconds: NetworkPolicy.shared.deferBackground ? max(600, configuration.mount.healthIntervalSeconds) : configuration.mount.healthIntervalSeconds)
         scheduledCheck = schedule
         if intent == .recovering || finderNeedsRepair || connectionHealth == .recovering {
             connectionHealth = .recovering
