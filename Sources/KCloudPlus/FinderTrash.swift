@@ -2,6 +2,7 @@ import Foundation
 
 struct FinderTrashRequest: Codable, Sendable {
     enum Action: String, Codable {
+        case pauseWrites, resumeWrites, checkOverwrite, lockVersion, unlockVersion
         case list, rules, unprotect, restore, enableVerification, disableVerification
         case configureHistory, archiveVersion, extend, exportJournal, importJournal, importRules, progress, summary, preview
     }
@@ -16,6 +17,26 @@ struct FinderTrashRequest: Codable, Sendable {
     var proof: Data?
     var importedFolders: [FinderTrashFolder]?
     var journal: Data?
+    var zeroReplacement: Bool?
+    var allowOnce: Bool?
+}
+
+struct FinderSafetyHold: Codable, Identifiable, Sendable {
+    enum Event: String, Codable, Sendable {
+        case pause = "手动暂停访达写入"
+        case remove = "短时间内大量删除"
+        case overwrite = "短时间内大量覆盖"
+        case suffix = "短时间内集中变更扩展名"
+        case empty = "将用空文件替换非空文件"
+        case tree = "删除包含大量项目的目录"
+    }
+    let id: UUID
+    let date: Date
+    let event: Event
+    let path: [String]
+    let count: Int
+    var reason: String { event.rawValue }
+    var singleException: Bool { event == .empty || event == .tree }
 }
 
 struct FinderVersionPolicy: Codable, Sendable, Equatable {
@@ -38,7 +59,7 @@ struct FinderTrashFolder: Codable, Identifiable, Sendable {
     var item: String
     var path: [String]
     var anchorSuffix: [String]?
-    // Absent on pre-0.8 journals. Reading back entire files is always opt-in.
+    // New uploads opt into readback. Replacement commits always verify the final file.
     var enhancedVerification: Bool?
     var history: FinderVersionPolicy?
 }
@@ -54,6 +75,9 @@ struct FinderTrashItem: Codable, Identifiable, Sendable {
     var bytes: Int64?
     var isVersion: Bool?
     var canExtend: Bool?
+    var lockedVersion: Bool?
+    var managedElsewhere: Bool?
+    var digest: Data?
 }
 
 struct FinderTrashSnapshot: Codable, Sendable {
@@ -67,6 +91,7 @@ struct FinderTrashSnapshot: Codable, Sendable {
     var restoredPath: [String]?
     var journal: Data?
     var progress: FinderTrashProgress?
+    var safetyHold: FinderSafetyHold?
     var latest: FinderTrashItem? { items.first { $0.isVersion != true && $0.ready && $0.expires > Date() } }
 
     func versionRule(for path: [String]) -> FinderTrashFolder? {

@@ -39,6 +39,18 @@ struct DeliveryManifestTests {
         return [entry("Report/空目录", directory: true), entry("Report/notes.txt", size: 3)]
     }
 
+    @Test func auditRegressionMismatchThenMissing() async throws {
+        let f = try Files()
+        defer { try? FileManager.default.removeItem(at: f.base) }
+        let initial = try await prepare(f)
+        let wrong = try await initial.audit(deep: true, now: now, list: { listing($0) }, verify: {_,_ in false})
+        let next = try await wrong.audit(deep: false, now: now.addingTimeInterval(150), list: {listing($0).filter{$0.name != "notes.txt"}},verify: {_,_ in false})
+        let clean = try await initial.audit(deep: false, now: now.addingTimeInterval(150), list: {listing($0).filter{$0.name != "notes.txt"}},verify: {_,_ in false})
+        #expect(wrong.grouped[.wrongContent] == 1)
+        #expect(clean.grouped[.missing] == 1)
+        #expect(next.grouped[.missing] == 1)
+    }
+
     @Test func preservesSkippedAndEmptyDirectoriesAndSeparatesContentEvidence() async throws {
         let f = try Files()
         defer { try? FileManager.default.removeItem(at: f.base) }
@@ -57,6 +69,12 @@ struct DeliveryManifestTests {
         #expect(good.grouped[.verified] == 1 && good.pending == 0)
         let archive = DeliveryArchive(base: f.base.appendingPathComponent("reports"))
         try await archive.save(good)
+        let directories = try FileManager.default.contentsOfDirectory(at: f.base.appendingPathComponent("reports"), includingPropertiesForKeys: nil)
+        let invalid = try #require(directories.first).appendingPathComponent(UUID().uuidString + ".json")
+        try Data("{broken".utf8).write(to: invalid)
+        let history = try await archive.history(good.account)
+        #expect(history.reports.map(\.id) == [good.id] && history.damaged == 1)
+        #expect(try Data(contentsOf: invalid) == Data("{broken".utf8))
         let reloaded = try await archive.get(account: good.account, id: good.id)
         #expect(reloaded.grouped == good.grouped)
         #expect(try await archive.load("different").isEmpty)
@@ -150,5 +168,52 @@ struct DeliveryManifestTests {
         let next = watch.accept([entry("new", size: 2), entry("other", size: 2)], at: now)
         #expect(next == ["修改": 1, "新增": 1])
         #expect(watch.changes.count == 3)
+    }
+}
+
+extension DeliveryManifestTests {
+    @Test func historicalMismatchSurvivesMissingAndRequiresNewContentEvidence() async throws {
+        let f = try Files()
+        defer { try? FileManager.default.removeItem(at: f.base) }
+        let initial = try await prepare(f)
+        let wrong = try await initial.audit(deep: true, now: now, list: { listing($0) }, verify: { _, _ in false })
+        let missing = try await wrong.audit(deep: false, now: now, list: { listing($0).filter(\.isDirectory) }, verify: { _, _ in false })
+        let leaf = try #require(missing.items.first(where: { $0.original == "notes.txt" }))
+        #expect(leaf.result == .missing && leaf.mismatch == true && leaf.contentChecked == now)
+        let stale = try await missing.audit(deep: false, now: now, list: { listing($0) }, verify: { _, _ in true })
+        #expect(stale.grouped[.wrongContent] == 1)
+        let verified = try await stale.audit(deep: true, now: now, list: { listing($0) }, verify: { _, _ in true })
+        let metadata = try await verified.audit(deep: false, now: now.addingTimeInterval(60), list: { listing($0) }, verify: { _, _ in true })
+        let recent = try #require(metadata.items.first(where: { $0.original == "notes.txt" }))
+        #expect(recent.contentChecked == now && recent.result == .size && recent.mismatch == false)
+    }
+
+    @Test func listOnlyChecksCanResumePartialFolderWithoutCertifyingUnsubmittedBytes() async throws {
+        let f = try Files()
+        defer { try? FileManager.default.removeItem(at: f.base) }
+        var report = try await prepare(f)
+        let parent = try #require(report.items.first?.parent)
+        for i in report.items.indices where report.items[i].result == .waiting { report.items[i].result = .stopped }
+        report.acknowledge(.directory("空目录"), parent: parent, verified: false)
+        #expect(report.grouped[.waiting] == 2 && report.grouped[.stopped] == 1)
+        let checked = try await report.audit(deep: false, now: now, list: { listing($0) }, verify: { _, _ in false })
+        #expect(checked.grouped[.present] == 2 && checked.grouped[.stopped] == 1)
+        #expect(checked.shouldRecheck)
+    }
+
+    @Test func excludingTemporaryCopiesNeverChangesSourceOrManifestScope() async throws {
+        let f = try Files()
+        defer { try? FileManager.default.removeItem(at: f.base) }
+        let temporary = f.source.appendingPathComponent("~$Document.docx")
+        try Data("123".utf8).write(to: temporary)
+        var plan = try await UploadPreflight.inspect(sources: [f.source], destination: f.finder, root: f.finder, endpoint: endpoint)
+        #expect(plan.plannedBytes == 6)
+        plan.items[0].omitTemporary = true
+        #expect(plan.plannedBytes == 3)
+        let manifest = try await DeliveryManifest.prepare(plan, account: "demo", hashContents: true)
+        #expect(manifest.grouped[.skipped] == 1)
+        let url = try await plan.deliver(plan.items[0]) {}
+        #expect(try Data(contentsOf: temporary) == Data("123".utf8))
+        #expect(!FileManager.default.fileExists(atPath: url.appendingPathComponent(temporary.lastPathComponent).path))
     }
 }

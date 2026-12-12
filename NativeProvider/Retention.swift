@@ -58,7 +58,7 @@ enum NativeRetention {
         guard let rows = try? await SystemSetPage.all(from: pending), !pending.isMaximumSizeReached,
               let blocked = try? CacheUploadGuard.protectedIDs(ProviderActivity.shared.snapshot(domain)) else { return }
         let pendingIDs = Set(rows.map(\.itemIdentifier))
-        await store.prune(before: FinderCacheRetention.cutoff(at: now, maxAgeHours: maxAgeHours),
+        await store.prune(before: FinderCacheRetention.cutoff(at: now, maxAgeHours: maxAgeHours), maxAgeHours: FinderCacheRetention.validated(maxAgeHours),
                           ancestors: index.ancestors(of:), visibleURL: manager.getUserVisibleURL(for:), evict: { id in
             let chain = try index.ancestors(of: id)
             guard !chain.contains(where: pendingIDs.contains), store.allowsRelease(chain),
@@ -161,7 +161,7 @@ extension NativeProvider: NSFileProviderCustomAction {
                 let prefix = "app.kcloudplus."
                 guard actionIdentifier.rawValue.hasPrefix(prefix) else { throw CocoaError(.featureUnsupported) }
                 let action = String(actionIdentifier.rawValue.dropFirst(prefix.count))
-                if ["verifyCloudFile", "watchFolder", "scanFolder", "copyPath"].contains(action) {
+                if ["verifyCloudFile", "watchFolder", "scanFolder", "copyPath", "fileInfo"].contains(action) {
                     guard itemIdentifiers.count == 1, let id = itemIdentifiers.first else { throw CocoaError(.featureUnsupported) }
                     let purpose = action == "verifyCloudFile" ? "verify" : action.lowercased()
                     let ticket = try index.issueVerification(for: id, purpose: purpose)
@@ -219,7 +219,11 @@ extension ProviderService {
         let worker = Task {
             do {
                 let input = try JSONDecoder().decode(CacheToolRequest.self, from: request)
-                let response = try await CacheOperations.run(input, in: domain)
+                let response: CacheToolResult
+                do { response = try await CacheOperations.run(input, in: domain) }
+                catch CacheReadFailure.permission where input.action == .release && input.row?.inspectorIdentity != nil {
+                    response = .init(needsReadPermission: true)
+                }
                 if !Task.isCancelled { reply(try JSONEncoder().encode(response), nil) }
             } catch { if !Task.isCancelled { reply(nil, error.localizedDescription) } }
         }
@@ -234,6 +238,11 @@ private enum CacheOperations {
         let store = NativeRetentionStore(account: account)
         guard let manager = NSFileProviderManager(for: domain) else { throw NSFileProviderError(.providerNotFound) }
         switch input.action {
+        case .smart:
+            guard input.smart?.valid != false else { throw CocoaError(.featureUnsupported) }
+            return try .init(policy: store.updateStoragePolicy { $0.smart = input.smart })
+        case .inspect, .retain, .unpin:
+            return try await inspect(input, index: index, store: store, domain: domain, manager: manager)
         case .limit:
             guard let limit = input.limit, FinderCachePolicy.limits.contains(limit) else { throw CocoaError(.featureUnsupported) }
             return try .init(policy: store.updateStoragePolicy { $0.limitGiB = limit })
@@ -254,25 +263,35 @@ private enum CacheOperations {
         }
         guard let row = input.row, UUID(uuidString: row.id) != nil else { throw NSFileProviderError(.noSuchItem) }
         let item = NSFileProviderItemIdentifier(row.id)
-        let root = try await manager.getUserVisibleURL(for: .rootContainer).standardizedFileURL.pathComponents
+        let domainRoot = try await manager.getUserVisibleURL(for: .rootContainer)
+        let rootAccess = domainRoot.startAccessingSecurityScopedResource()
+        defer { if rootAccess { domainRoot.stopAccessingSecurityScopedResource() } }
+        let root = domainRoot.standardizedFileURL.pathComponents
         let url = try await manager.getUserVisibleURL(for: item)
+        let authorized = try CacheReadProof.authorization(input.readBookmark, for: url)
+        let authorizedScope = authorized?.startAccessingSecurityScopedResource() == true
+        defer { if authorizedScope { authorized?.stopAccessingSecurityScopedResource() } }
         let granted = url.startAccessingSecurityScopedResource()
         defer { if granted { url.stopAccessingSecurityScopedResource() } }
         let chain = try index.ancestors(of: item)
-        func validate() throws {
+        var checkedRow = row
+        func validate(refreshBeforeRead: Bool = false) throws {
             try Task.checkCancellation()
             guard url.standardizedFileURL.pathComponents == root + row.path,
                   Array(chain.dropFirst().dropLast().reversed().map(\.rawValue)) == row.parents,
-                  try index.ancestors(of: item) == chain,
-                  !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)),
-                  input.action == .digest || (row.selectable && store.allowsRelease(chain)) else { throw UploadReleaseError.pending }
-            var info = stat()
-            guard lstat(url.path, &info) == 0, row.matches(info) else { throw UploadReleaseError.localMismatch }
+                  try index.ancestors(of: item) == chain else { throw CacheReadFailure.changed }
+            guard !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)) else {
+                throw ProviderUploadCopies.blocked("这个文件或上级目录正在写入。")
+            }
+            guard input.action == .digest || (row.selectable && store.allowsRelease(chain)) else {
+                throw ProviderUploadCopies.blocked("文件或上级目录仍受保留策略保护。")
+            }
+            checkedRow = try CacheReadProof.checked(checkedRow, at: url, refreshBeforeRead: refreshBeforeRead)
         }
-        try validate()
-        if input.action == .release { try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain) }
-        try validate()
-        let proof = try fingerprint(row, at: url)
+        try validate(refreshBeforeRead: true)
+        if input.action == .release { try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain, phase: .preflight) }
+        try validate(refreshBeforeRead: true)
+        let proof = try CacheReadProof.read(&checkedRow, at: url)
         try validate()
         if input.action == .digest { return .init(digest: proof.hex) }
 
@@ -285,8 +304,18 @@ private enum CacheOperations {
         let receipt = UploadConfirmation(name: entry.name, bytes: proof.bytes, confirmedAt: Date(), etag: entry.etag, modifiedAt: entry.modifiedAt)
         let check = try UploadReleaseVerification(remote: remote, credentials: credentials, receipt: receipt, fingerprint: proof)
         try await check.verifyCloud()
-        try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain)
+        try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain, phase: .readBack(proof, try index.uploadBaseline(for: item)?.fingerprint))
         _ = try await check.currentVersion()
+        do { try validate() }
+        catch CacheReadFailure.metadataChanged {
+            // Finder may finish applying its new content policy while DAV is
+            // responding. Re-read every byte before accepting a new ctime.
+            try validate(refreshBeforeRead: true)
+            guard try CacheReadProof.read(&checkedRow, at: url) == proof else { throw CacheReadFailure.changed }
+            try await ProviderUploadCopies.requireSynced(manager, item: item, chain: chain, phase: .readBack(proof, try index.uploadBaseline(for: item)?.fingerprint))
+            _ = try await check.currentVersion()
+            try validate()
+        }
         let active = try NativeProviderVault.read(domain: account)
         guard active.username == login.username, active.endpoint == login.endpoint,
               try index.url(for: item, endpoint: login.endpoint) == remote,
@@ -295,7 +324,7 @@ private enum CacheOperations {
         }
         try validate()
         let blocked = try CacheUploadGuard.protectedIDs(ProviderActivity.shared.snapshot(domain))
-        guard blocked.isDisjoint(with: chain.map(\.rawValue)) else { throw UploadReleaseError.pending }
+        guard blocked.isDisjoint(with: chain.map(\.rawValue)) else { throw ProviderUploadCopies.blocked("此文件或上级目录有未解决的上传记录。") }
         try await store.release(item, ancestors: index.ancestors(of:), evict: manager.evictItem(identifier:),
                                 download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
         var after = stat()
@@ -303,15 +332,139 @@ private enum CacheOperations {
         return .init(released: released)
     }
 
-    static func fingerprint(_ row: CacheResident, at url: URL) throws -> UploadFingerprint {
+}
+
+enum CacheReadFailure: LocalizedError, Equatable {
+    case permission, missing, changed, metadataChanged, unavailable
+    static func posix(_ code: Int32) -> Self {
+        switch code {
+        case EACCES, EPERM: return .permission
+        case ENOENT, ESTALE: return .missing
+        case ELOOP: return .changed
+        default: return .unavailable
+        }
+    }
+    var errorDescription: String? {
+        switch self {
+        case .permission: return "访达扩展没有读取本机文件的权限，已保留副本。"
+        case .missing: return "访达中的文件已移走或不可用，请刷新文件信息。"
+        case .changed: return "文件已变更或不再是原来的下载副本，请刷新后再试。"
+        case .metadataChanged: return "文件属性仍在变化。请等访达同步完成再试，已保留副本。"
+        case .unavailable: return "无法读取下载副本，已保留文件。请检查本机磁盘与访达状态。"
+        }
+    }
+}
+
+enum CacheReadProof {
+    static func authorization(_ bookmark: Data?, for expected: URL) throws -> URL? {
+        guard let bookmark else { return nil }
+        var stale = false
+        guard let selected = try? URL(resolvingBookmarkData: bookmark,
+            options: [.withoutUI, .withoutMounting, .withoutImplicitStartAccessing], relativeTo: nil,
+            bookmarkDataIsStale: &stale), !stale, selected.isFileURL,
+            selected.standardizedFileURL.pathComponents == expected.standardizedFileURL.pathComponents else {
+            throw CacheReadFailure.permission
+        }
+        return selected
+    }
+
+    static func checked(_ row: CacheResident, at url: URL, refreshBeforeRead: Bool = false) throws -> CacheResident {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw CacheReadFailure.posix(errno) }
+        return try checked(row, info: info, refreshBeforeRead: refreshBeforeRead)
+    }
+
+    static func checked(_ row: CacheResident, info: stat, refreshBeforeRead: Bool) throws -> CacheResident {
+        if row.matches(info), row.inspectorIdentity == nil || row.sameInspectorFile(info) { return row }
+        guard row.sameInspectorFile(info) else { throw CacheReadFailure.changed }
+        guard refreshBeforeRead else { throw CacheReadFailure.metadataChanged }
+        return .init(id: row.id, path: row.path, parents: row.parents, bytes: row.bytes,
+                     logical: row.logical, accessed: row.accessed, state: row.state, reason: row.reason,
+                     token: CacheResident.stamp(info), inspectorIdentity: row.inspectorIdentity)
+    }
+
+    static func read(_ row: inout CacheResident, at url: URL) throws -> UploadFingerprint {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw UploadReleaseError.localMismatch }
+        guard fd >= 0 else { throw CacheReadFailure.posix(errno) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(fd, &info) == 0, row.matches(info) else { throw UploadReleaseError.localMismatch }
-        let proof = try ManagedUpload.fingerprint(handle)
-        guard proof.bytes == row.logical, fstat(fd, &info) == 0, row.matches(info) else { throw UploadReleaseError.localMismatch }
-        return proof
+        for attempt in 0...1 {
+            guard fstat(fd, &info) == 0 else { throw CacheReadFailure.posix(errno) }
+            row = try checked(row, info: info, refreshBeforeRead: true)
+            do {
+                _ = try checked(row, at: url)
+                if attempt > 0 { try handle.seek(toOffset: 0) }
+                let proof = try ManagedUpload.fingerprint(handle)
+                guard proof.bytes == row.logical else { throw CacheReadFailure.changed }
+                guard fstat(fd, &info) == 0 else { throw CacheReadFailure.posix(errno) }
+                _ = try checked(row, info: info, refreshBeforeRead: false)
+                _ = try checked(row, at: url)
+                return proof
+            } catch CacheReadFailure.metadataChanged where attempt == 0 { continue }
+            catch let error as CocoaError where error.code == .fileReadNoPermission { throw CacheReadFailure.permission }
+        }
+        throw CacheReadFailure.metadataChanged
+    }
+}
+
+private extension CacheOperations {
+    static func inspect(_ request: CacheToolRequest, index: NativeProviderIndex, store: NativeRetentionStore,
+                        domain: NSFileProviderDomain, manager: NSFileProviderManager) async throws -> CacheToolResult {
+        guard let key = request.folder, UUID(uuidString: key) != nil, let expected = request.expectedPath, !expected.isEmpty
+        else { throw NSFileProviderError(.noSuchItem) }
+        let item = NSFileProviderItemIdentifier(key)
+        let account = domain.identifier.rawValue
+        let root = try await manager.getUserVisibleURL(for: .rootContainer).standardizedFileURL.pathComponents
+        let url = try await manager.getUserVisibleURL(for: item)
+        let scope = url.startAccessingSecurityScopedResource()
+        defer { if scope { url.stopAccessingSecurityScopedResource() } }
+        let endpoint = try NativeProviderVault.read(domain: account).endpoint
+        func validate() throws {
+            try Task.checkCancellation()
+            let remote = try index.url(for: item, endpoint: endpoint)
+            guard url.standardizedFileURL.pathComponents == root + expected,
+                  remote.pathComponents == endpoint.pathComponents + expected else { throw NSFileProviderError(.noSuchItem) }
+        }
+        try validate()
+        guard let entry = try index.cachedEntry(for: item)?.entry else { throw NSFileProviderError(.noSuchItem) }
+        if request.action != .inspect {
+            try await NativeRetention.apply(request.action == .retain ? "keep" : "unkeep", id: item, domain: domain)
+            try validate()
+        }
+        let chain = try index.ancestors(of: item)
+        let pins = try store.readinessPins(includeFiles: true)
+        let policy = try store.storagePolicy()
+        let excluded = policy.excludes(chain.map(\.rawValue))
+        let own = pins.first { $0.identifier == key }
+        let parents = chain.dropFirst().map(\.rawValue)
+        let inherited = pins.contains { parents.contains($0.identifier) }
+        let usage = try store.recentUsage(item)
+        var local: Bool?
+        var bytes: Int64?
+        var row: CacheResident?
+        var access = usage.last
+        var info = stat()
+        if !entry.isDirectory, lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG {
+            let downloaded = (info.st_flags & UInt32(SF_DATALESS)) == 0
+            local = downloaded
+            if downloaded {
+                let allocated = max(0, Int64(info.st_blocks)) * 512
+                bytes = allocated
+                let last = store.pressureFile(item, info: info).accessed
+                access = last
+                if own == nil, !inherited, !excluded, info.st_nlink == 1, info.st_size == entry.size,
+                   !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)),
+                   let blocked = try? CacheUploadGuard.protectedIDs(ProviderActivity.shared.snapshot(domain)),
+                   blocked.isDisjoint(with: chain.map(\.rawValue)) {
+                    row = CacheResident(id: key, path: expected, parents: Array(parents.dropLast().reversed()),
+                        bytes: allocated, logical: info.st_size, accessed: last, state: .candidate, reason: nil, token: CacheResident.stamp(info),
+                        inspectorIdentity: CacheResident.identity(info))
+                }
+            }
+        }
+        return .init(inspector: .init(path: expected, directory: entry.isDirectory, size: entry.size, modified: entry.modifiedAt,
+            local: local, allocated: bytes, accessed: access, permanent: own?.pinned == true, until: own?.keepUntil,
+            inherited: inherited, excluded: excluded, recentUses: usage.count, cachedRow: row, smart: policy.smart))
     }
 }

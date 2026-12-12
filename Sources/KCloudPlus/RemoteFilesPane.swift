@@ -61,6 +61,7 @@ struct RemoteFilesPane: View {
     @ObservedObject var cache: CacheShelf
     let configure: () -> Void
     let showTransfers: () -> Void
+    @ViewState private var sourceMode = UploadSourceMode.current
     @ViewState private var scheduling = false
     @ViewState private var scheduledAt = Date().addingTimeInterval(3600)
     @StateObject private var browser = FileBrowserState()
@@ -94,7 +95,10 @@ struct RemoteFilesPane: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("定时上传").font(Workbench.title)
                 DatePicker("最早开始时间", selection: $scheduledAt, in: Date()..., displayedComponents: [.date,.hourAndMinute])
-                Text("使用届时的源文件。请保留原件并保持应用运行，休眠或断网时顺延到下次可用。").font(Workbench.note).foregroundStyle(Workbench.stone)
+                Picker("文件版本", selection: $sourceMode) {
+                    ForEach(UploadSourceMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+                Text(sourceMode == .current ? "保留独立快照直到上传成功或移除任务。需要额外空间，保持应用运行。" : "使用届时的源文件。请保留原件并保持应用运行，休眠或断网时顺延到下次可用。").font(Workbench.note).foregroundStyle(Workbench.stone)
                 HStack {
                     Button("取消") { scheduling = false }.keyboardShortcut(.cancelAction)
                     Spacer()
@@ -432,7 +436,8 @@ struct RemoteFilesPane: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK, canWrite, model.savedConnectionID == account, workspace.breadcrumbs.last?.url == directory {
-            workspace.upload(panel.urls, notBefore: date)
+            if let date, sourceMode == .current { workspace.freezeUploads(panel.urls, at: date) }
+            else { workspace.upload(panel.urls, notBefore: date) }
             if date != nil { showTransfers() }
         }
     }

@@ -22,7 +22,7 @@ struct KCloudApp: App {
         Window("MochiMount", id: Self.workspaceWindowID) {
             CloudWindowRoot(runtime: runtime)
         }
-        .defaultSize(width: 990, height: 700)
+        .defaultSize(width: 1040, height: 738)
         .launchFromRuntime()
         .onChange(of: Self.workspaceWindowID, initial: true) { _, id in
             // The scene exists at login even when its content has never appeared.

@@ -4,6 +4,14 @@
 <array>
     <dict>
         <key>NSExtensionFileProviderActionIdentifier</key>
+        <string>app.kcloudplus.fileInfo</string>
+        <key>NSExtensionFileProviderActionName</key>
+        <string>MochiMount 文件信息</string>
+        <key>NSExtensionFileProviderActionActivationRule</key>
+        <string>fileproviderItems.@count == 1 AND SUBQUERY(fileproviderItems, $file, $file.isTrashed != YES).@count == 1</string>
+    </dict>
+    <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key>
         <string>app.kcloudplus.protectDeletes</string>
         <key>NSExtensionFileProviderActionName</key>
         <string>开启删除保护（7 天）</string>

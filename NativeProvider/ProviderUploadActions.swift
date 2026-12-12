@@ -174,7 +174,7 @@ enum ProviderUploadCopies {
             var current = stat()
             guard lstat(url.path, &current) == 0, isSameFile(current, original) else { throw UploadReleaseError.localMismatch }
         }
-        try await requireSynced(manager, item: target.item, chain: index.ancestors(of: target.item))
+        try await requireSynced(manager, item: target.item, chain: index.ancestors(of: target.item), phase: .preflight)
         try checkLocalState()
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw UploadReleaseError.localMismatch }
@@ -188,7 +188,7 @@ enum ProviderUploadCopies {
         guard local == proof.fingerprint else { throw UploadReleaseError.localMismatch }
         try checkLocalState()
         try await proof.verifyCloud()
-        try await requireSynced(manager, item: target.item, chain: index.ancestors(of: target.item))
+        try await requireSynced(manager, item: target.item, chain: index.ancestors(of: target.item), phase: .readBack(local, proof.fingerprint))
         _ = try await proof.currentVersion()
         let active = try NativeProviderVault.read(domain: account)
         guard active.endpoint == login.endpoint, active.username == login.username else { throw UploadReleaseError.versionChanged }
@@ -205,22 +205,59 @@ enum ProviderUploadCopies {
         current.st_ctimespec.tv_sec == original.st_ctimespec.tv_sec && current.st_ctimespec.tv_nsec == original.st_ctimespec.tv_nsec
     }
 
+    // A materialized row may keep reporting isUploaded=false even after the
+    // upload completed. A manual request may only use an independent confirmation
+    // after matching the original upload, full local bytes and a fresh DAV GET.
+    // Neither path skips pending changes, active writes, upload errors or pins.
+    enum ReleasePhase {
+        case preflight
+        case readBack(UploadFingerprint, UploadFingerprint?)
+        func allowsStatus(_ uploaded: Bool?) -> Bool {
+            if uploaded != false { return true }
+            switch self {
+            case .preflight: return true  // permission to read, never to evict
+            case .readBack(let local, let original):
+                return local.sha256.count == 32 && local.bytes >= 0 && local == original
+            }
+        }
+    }
+
     static func requireSynced(_ manager: NSFileProviderManager, item id: NSFileProviderItemIdentifier,
-                                      chain: [NSFileProviderItemIdentifier]) async throws {
-        let pending = manager.enumeratorForPendingItems()
-        defer { pending.invalidate() }
-        let writes = try await SystemSetPage.all(from: pending)
-        guard !pending.isMaximumSizeReached, !writes.contains(where: { chain.contains($0.itemIdentifier) }) else {
-            throw UploadReleaseError.pending
+                                      chain: [NSFileProviderItemIdentifier], phase: ReleasePhase) async throws {
+        // Content-policy and last-use updates propagate asynchronously. Only retry
+        // metadata checks here. Never retry an eviction or a DAV mutation.
+        for attempt in 0...2 {
+            try Task.checkCancellation()
+            let pending = manager.enumeratorForPendingItems()
+            defer { pending.invalidate() }
+            let writes = try await SystemSetPage.all(from: pending)
+            guard !pending.isMaximumSizeReached else { throw blocked("访达返回的待同步清单不完整。") }
+            if let write = writes.first(where: { chain.contains($0.itemIdentifier) }) {
+                if attempt < 2 { try await Task.sleep(for: .milliseconds(650)); continue }
+                throw blocked(write.itemIdentifier == id ? "文件仍在访达待同步队列中。" : "上级目录仍有待同步操作。")
+            }
+            let materialized = manager.enumeratorForMaterializedItems()
+            defer { materialized.invalidate() }
+            let rows = try await SystemSetPage.all(from: materialized)
+            if let item = rows.first(where: { $0.itemIdentifier == id }) {
+                guard (item.uploadingError ?? nil) == nil else { throw blocked("访达报告文件上传失败。") }
+                guard item.isUploading != true else { throw blocked("访达仍在上传这个文件。") }
+                if rows.contains(where: { chain.contains($0.itemIdentifier) && $0.contentPolicy == .downloadEagerlyAndKeepDownloaded }) {
+                    if attempt < 2 { try await Task.sleep(for: .milliseconds(650)); continue }
+                    throw blocked("访达尚未取消此文件或上级目录的保留策略。")
+                }
+                guard phase.allowsStatus(item.isUploaded) else { throw blocked("访达未确认完成，且缺少相符的原始上传指纹。") }
+                return
+            }
+            if attempt == 2 { throw blocked("访达的本机下载清单尚未包含此文件。") }
+            try await Task.sleep(for: .milliseconds(650))
         }
-        let materialized = manager.enumeratorForMaterializedItems()
-        defer { materialized.invalidate() }
-        let rows = try await SystemSetPage.all(from: materialized)
-        guard let item = rows.first(where: { $0.itemIdentifier == id }),
-              item.isUploading != true, item.isUploaded != false, (item.uploadingError ?? nil) == nil,
-              !rows.contains(where: { chain.contains($0.itemIdentifier) && $0.contentPolicy == .downloadEagerlyAndKeepDownloaded }) else {
-            throw UploadReleaseError.pending
-        }
+        throw UploadReleaseError.pending
+    }
+
+    static func blocked(_ reason: String) -> NSError {
+        NSError(domain: "MochiMount.ProtectedCopy", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: reason + "已保留本机副本，请稍后刷新。"])
     }
 
 }

@@ -5,6 +5,7 @@ import SwiftUI
     @ObservedObject var cloud: CloudModel
     @ObservedObject var workspace: WorkspaceModel
     let navigate: (String) -> Void
+    @ObservedObject private var backups = BackupCenter.shared
     @ViewState private var build = "尚未检查"
     @ViewState private var buildIssue = false
     @ViewState private var recovery = "尚未检查"
@@ -16,6 +17,12 @@ import SwiftUI
     var body: some View {
         VStack(spacing: 0) {
             row("puzzlepiece.extension", "访达扩展", build, buildIssue, "自检") { BuildInfoPanel.show(model: cloud) }
+            let backup = backups.overview(for: cloud.savedConnectionID)
+            let protection = workspace.safetyReason != nil ? "已暂停写入" :
+                (!cloud.nativeFinderEnabled ? "访达未启用" : (workspace.safetyChecked ? "未触发暂停" : "暂无法核实"))
+            row("lock.shield", "异常写入保护", protection,
+                workspace.safetyReason != nil || (cloud.nativeFinderEnabled && !workspace.safetyChecked), "复核") { navigate("trash") }
+            row("externaldrive.badge.timemachine", "文件夹备份", backup.message, backup.warning, "管理") { navigate("backup") }
             row("checklist", "上传回执", "\(workspace.reviewIDs.count) 项待核对", !workspace.reviewIDs.isEmpty, "核对") { reviewing = true }
             row("timer", "三分钟无进度", "\(workspace.stalledTransfers.count) 项", !workspace.stalledTransfers.isEmpty, "查看") {
                 workspace.requestedTransferID = workspace.stalledTransfers.first
@@ -58,6 +65,8 @@ import SwiftUI
         build = "未启用"; buildIssue = false; recovery = "暂不可用"; offline = "尚无本机检查记录"; note = ""
         guard let account = cloud.savedConnectionID else { return }
         workspace.refreshFinderActivity()
+        await workspace.checkSafety()
+        guard account == cloud.savedConnectionID, !Task.isCancelled else { return }
         do {
             let credentials = try cloud.accessCredentials()
             let app = try ProviderRecovery.recordCount(credentials)
@@ -80,7 +89,11 @@ import SwiftUI
                 offline = "\(read.folders.filter(\.isReady).count) / \(read.folders.count) 个保留项目就绪"
             }
             if refresh { note = "已向访达请求重新枚举目录。" }
-        } catch { if !Task.isCancelled { note = error.localizedDescription } }
+        } catch {
+            guard account == cloud.savedConnectionID, !Task.isCancelled else { return }
+            if cloud.nativeFinderEnabled && build == "未启用" { build = "暂无法核实"; buildIssue = true }
+            note = error.localizedDescription
+        }
     }
 }
 

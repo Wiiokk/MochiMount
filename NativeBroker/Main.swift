@@ -68,7 +68,7 @@ struct CloudFailure: LocalizedError {
                 proxy.protectedTrash(request: bytes, reply: reply)
             }
         case .librarySnapshot:
-            response.librarySnapshot = try await DomainManager.providerResponse(account: account) { proxy, reply in
+            response.librarySnapshot = try await DomainManager.providerResponse(account: account, timeout: request.refreshReadiness == true ? 165 : 23) { proxy, reply in
                 proxy.librarySnapshot(includeIndex: request.refreshReadiness == true, reply: reply)
             }
         case .runtimeBuild: response.runtimeBuild = try await DomainManager.runtimeBuild(account: account)

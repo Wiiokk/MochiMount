@@ -23,6 +23,16 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
                     str(repo / "NativeProvider/ProviderLocalMetadata.swift"), str(repo / "Tests/NativeProvider/IssueChecks.swift"),
                     "-o", str(issues)], check=True)
     subprocess.run([issues], check=True)
+    # Compile the actual file-information release path, including the bookmark
+    # and readback helpers in Retention.swift, with a local fixture as main.
+    inspector = root / "inspector"
+    shared = list(dict.fromkeys(sources + broker_sources + ["NativeRetentionStore"]))
+    subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
+                    *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in shared),
+                    *map(str, sorted((repo / "NativeProvider").glob("*.swift"))),
+                    str(repo / "Tests/NativeProvider/InspectorReleaseChecks.swift"),
+                    "-o", str(inspector)], check=True)
+    subprocess.run([inspector], check=True)
     check = root / "checks"
     subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in sources),

@@ -32,6 +32,8 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     var state: CloudTransferState = .queued
     var message = ""
     var notBefore: Date? = nil
+    var frozen: Bool? = nil
+    var priority: Int? = nil
     var date = Date()
     var isFinder = false
     var direction: String?
@@ -50,7 +52,7 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, name, bytesDone, totalBytes, state, message, date, isFinder, direction, attempt, bookmark, file, directory, account
         case downloadEntry, pinAfterDownload, uploadConfirmation, finalUploadURL, sourceWithdrawn
-        case interruptedUpload, recoveryCount, retryAfter, uploadBatchID, notBefore
+        case interruptedUpload, recoveryCount, retryAfter, uploadBatchID, notBefore, frozen, priority
     }
     fileprivate var attempt: UUID?
     fileprivate var bookmark: Data?
@@ -328,6 +330,7 @@ final class WorkspaceModel: ObservableObject {
         for key in pendingDownloads where downloads[key] != nil {
             await withCheckedContinuation { downloads[key]?.waiters.append($0) }
         }
+        saveHistory()
     }
 
     var uploadRateHistory: [Double?] { rateHistory.values(upload: true, at: ProcessInfo.processInfo.systemUptime) }
@@ -354,7 +357,40 @@ final class WorkspaceModel: ObservableObject {
         return c
     }
     var deliveryRoot: URL? { cloud.nativeFinderEnabled ? cloud.mountedPath.map { URL(fileURLWithPath: $0, isDirectory: true) } : nil }
+    @Published private(set) var safetyReason: String?
+    @Published private(set) var safetyChecked = false
+    @Published private(set) var trafficToday = TrafficDay(date: Date())
+    @Published private(set) var preparingSnapshot = false
+    @Published private(set) var schedulingNote = ""
+    func checkSafety() async {
+        guard let key = account else { return }
+        var traffic = TrafficMeter.read(key).last ?? TrafficDay(date: Date())
+        if cloud.nativeFinderEnabled {
+            let rules = try? await NativeProviderHost.protectedTrash(account: key, .init(action: .rules))
+            guard key == account else { return }
+            safetyChecked = rules != nil
+            if let rules { safetyReason = rules.safetyHold?.reason }
+            if let info = try? await NativeProviderHost.library(account: key, includeIndex: false),
+               let day = info.traffic.last, Calendar.current.isDateInToday(day.date) { traffic.add(day) }
+        }
+        if key == account {
+            if !cloud.nativeFinderEnabled { safetyChecked = false; safetyReason = nil }
+            trafficToday = traffic
+        }
+    }
+    var pendingEstimate: String? {
+        let list = unsettled
+        guard !list.isEmpty, list.allSatisfy({ $0.totalBytes != nil && ($0.notBefore ?? .distantPast) <= Date() }) else { return nil }
+        let remaining = list.reduce(Int64(0)) {
+            let bytesLeft = max(0, $1.totalBytes ?? 0) - max(0, $1.bytesDone)
+            return min(.max / 2, $0 + min(.max / 2, max(0, bytesLeft)))
+        }
+        return QueuePlanning.estimate(remaining, speed: list.compactMap(\.speedBytesPerSecond).reduce(0,+))
+    }
     private let cloud: CloudModel
+    @Published private(set) var recoveryNotice = ""
+    @Published private(set) var persistenceProblem = ""
+    private var ledgerLocked = false
     private let historyFile: URL
     private let hiddenFinderFile: URL
     private let archivedIssueFile: URL
@@ -487,9 +523,12 @@ final class WorkspaceModel: ObservableObject {
         }
         if let bytes = try? Data(contentsOf: recentUploadFile),
            let recent = try? JSONDecoder().decode([String: [RecentUpload]].self, from: bytes) { managedRecentUploads = recent }
-        if let data = try? Data(contentsOf: self.historyFile),
-           let stored = try? JSONDecoder().decode([CloudTransferItem].self, from: data) {
-            managed = stored.filter { !$0.isFinder }.map {
+        do {
+            let result = TransferLedger.load(self.historyFile)
+            ledgerLocked = result.blocked
+            recoveryNotice = result.notice
+            if result.blocked { persistenceProblem = result.notice }
+            managed = result.items.filter { !$0.isFinder }.map {
                 var item = $0
                 let resumable = item.file != nil && item.directory != nil &&
                     (item.state == .queued || item.uploadBatchID != nil || item.interruptedUpload != nil)
@@ -543,6 +582,7 @@ final class WorkspaceModel: ObservableObject {
         guard new != account else { return }
         let prior = account
         account = new
+        safetyChecked = false; safetyReason = nil; trafficToday = TrafficDay(date: Date()); schedulingNote = ""
         issueAction?.cancel()
         issueAction = nil
         cacheUsageTask?.cancel()
@@ -622,7 +662,7 @@ final class WorkspaceModel: ObservableObject {
                     guard let path = try? BrowserSafety.relative(entry.remote.url, endpoint: c.endpoint) else { return nil }
                     return IndexHit(parts: path, directory: entry.isDirectory, size: entry.size, modified: entry.modified)
                 }
-                Task { await SearchIndex.shared.merge(hits, account: key) }
+                Task { await SearchIndex.shared.merge(hits, account: key, listing: Array(path.pathComponents.dropFirst(c.endpoint.pathComponents.count))) }
                 if lastQuota.map({ Date().timeIntervalSince($0) > 60 }) ?? true { fetchQuota(c) }
             } catch {
                 guard !Task.isCancelled, listingID == ticket else { return }
@@ -631,6 +671,11 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    func refreshQuotaIfNeeded() {
+        guard lastQuota.map({ Date().timeIntervalSince($0) > 120 }) ?? true,
+              cloud.connectionHealth == .healthy, let c = try? cloud.accessCredentials() else { return }
+        fetchQuota(c)
+    }
     private func fetchQuota(_ c: DAVAccessCredentials) {
         quotaTask?.cancel()
         lastQuota = Date()
@@ -743,6 +788,10 @@ final class WorkspaceModel: ObservableObject {
     private func checkWriteRules(_ target: URL, credentials c: DAVAccessCredentials) async throws -> Bool {
         let path = try BrowserSafety.relative(target, endpoint: c.endpoint)
         guard !BrowserSafety.possibleVault(path) else { throw CloudFailure("请勿将文件写入云端恢复区。") }
+        if cloud.nativeFinderEnabled {
+            let rules = try await NativeProviderHost.protectedTrash(account: c.connectionID, .init(action: .rules))
+            if let hold = rules.safetyHold { throw CloudFailure("已暂停写入，请在最近删除中复核。" + hold.reason) }
+        }
         let verify = cloud.nativeFinderEnabled
             ? try await NativeProviderHost.enhancedVerification(account: c.connectionID, endpoint: c.endpoint, remote: target)
             : true
@@ -750,12 +799,36 @@ final class WorkspaceModel: ObservableObject {
         return verify
     }
 
+    func freezeUploads(_ urls: [URL], at date: Date) {
+        guard !preparingSnapshot, let key = account, let directory = breadcrumbs.last?.url, !cloud.savedReadOnly else { return }
+        let batch = UUID()
+        preparingSnapshot = true
+        Task {
+            defer { preparingSnapshot = false }
+            var rows = [CloudTransferItem]()
+            do {
+                for file in urls {
+                    let id = UUID()
+                    let copy = try await QueueSnapshot.freeze(file, id: id)
+                    rows.append(CloudTransferItem(id: id, name: file.lastPathComponent, totalBytes: copy.1,
+                        notBefore: date, frozen: true, direction: "upload", file: copy.0,
+                        directory: directory, uploadBatchID: batch, account: key))
+                }
+                guard !cloud.savedReadOnly, !preparingForQuit, account == key else { throw DAVFileError.stale }
+                managed.insert(contentsOf: rows.reversed(), at: 0)
+                saveHistory(); publishJobs(); startNext()
+            } catch {
+                rows.forEach { QueueSnapshot.release($0.id) }
+                recoveryNotice = "没有加入定时队列。无法锁定原件，请检查内容是否变化和可用空间。" + error.localizedDescription
+            }
+        }
+    }
     func upload(_ urls: [URL], notBefore: Date? = nil) {
         synchronizeAccount()
         guard !cloud.savedReadOnly, let key = account, let dir = breadcrumbs.last?.url else { return }
         let batch = UUID()
         let new = urls.filter(\.isFileURL).map { file in
-            CloudTransferItem(name: file.lastPathComponent, notBefore: notBefore, direction: "upload",
+            CloudTransferItem(name: file.lastPathComponent, totalBytes: (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init), notBefore: notBefore, direction: "upload",
                               bookmark: try? file.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
                                                                includingResourceValuesForKeys: nil, relativeTo: nil),
                               file: file, directory: dir, uploadBatchID: batch, account: key)
@@ -868,8 +941,11 @@ final class WorkspaceModel: ObservableObject {
         } else {
             rememberAppUploads([item])
             discardPartial(for: item)
+            let original = managed
             managed.removeAll { $0.id == id && $0.account == item.account }
             saveHistory()
+            if !persistenceProblem.isEmpty { managed = original; publishJobs(); return }
+            if item.frozen == true { QueueSnapshot.release(id) }
         }
         // A hidden transfer can still have a recent-upload copy. Keep its latest proof.
         publishJobs()
@@ -881,9 +957,12 @@ final class WorkspaceModel: ObservableObject {
         let local = Set(completed.filter { !$0.isFinder }.map(\.id))
         let native = completed.filter(\.isFinder).map(\.id)
         if !local.isEmpty {
+            let original = managed
             rememberAppUploads(completed.filter { !$0.isFinder })
             managed.removeAll { $0.account == account && local.contains($0.id) }
             saveHistory()
+            if !persistenceProblem.isEmpty { managed = original; publishJobs(); return }
+            completed.filter { !$0.isFinder && $0.frozen == true }.forEach { QueueSnapshot.release($0.id) }
         }
         if !native.isEmpty {
             hiddenFinder[account, default: []].formUnion(native)
@@ -892,14 +971,44 @@ final class WorkspaceModel: ObservableObject {
         publishJobs()
     }
 
+    private func ranked(_ jobs: [CloudTransferItem]) -> [CloudTransferItem] {
+        let small = UserDefaults.standard.bool(forKey: "mm.queue.small")
+        return jobs.sorted {
+            if $0.priority != $1.priority { return ($0.priority ?? .max) < ($1.priority ?? .max) }
+            if small && $0.totalBytes != $1.totalBytes { return ($0.totalBytes ?? .max) < ($1.totalBytes ?? .max) }
+            return $0.date < $1.date
+        }
+    }
+    func prioritize(_ id: UUID, before target: UUID? = nil) {
+        var ids = ranked(managed.filter { $0.state == .queued && $0.account == account && $0.isUpload }).map(\.id)
+        guard let i = ids.firstIndex(of: id), target != id else { return }
+        ids.remove(at: i)
+        if let target, !ids.contains(target) { return }
+        ids.insert(id, at: target.flatMap { ids.firstIndex(of: $0) } ?? 0)
+        let rank = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1,$0) })
+        for i in managed.indices where managed[i].account == account { managed[i].priority = rank[managed[i].id] }
+        saveHistory(); publishJobs(); startNext()
+    }
     private func startNext() {
         let now = Date()
-        guard !preparingForQuit, runner == nil, cloud.readyForManagedUpload, !cloud.savedReadOnly,
-              let job = managed.last(where: {
-                  $0.account == account && $0.isUpload && $0.state == .queued && $0.file != nil && $0.directory != nil
-                      && ($0.retryAfter ?? .distantPast) <= now && ($0.notBefore ?? .distantPast) <= now
-              }),
-              let file = job.file, let dir = job.directory else { return }
+        guard persistenceProblem.isEmpty, !preparingForQuit, runner == nil, cloud.readyForManagedUpload, !cloud.savedReadOnly else { return }
+        let waiting = ranked(managed.filter {
+            $0.account == account && $0.isUpload && $0.state == .queued && $0.file != nil && $0.directory != nil
+                && ($0.retryAfter ?? .distantPast) <= now && ($0.notBefore ?? .distantPast) <= now
+        })
+        let prefs = UserDefaults.standard
+        let cap = prefs.integer(forKey: "mm.queue.cap")
+        let night = prefs.bool(forKey: "mm.queue.night")
+        var note = ""
+        let next = waiting.first { job in
+            if let reason = QueuePlanning.ready(bytes: job.totalBytes, used: trafficToday.total, cap: cap, night: night, now: now) {
+                note = reason
+                return false
+            }
+            return true
+        }
+        if schedulingNote != note { schedulingNote = note }
+        guard let job = next, let file = job.file, let dir = job.directory else { return }
         runningID = job.id
         uploadStop = nil
         let attempt = UUID()
@@ -946,7 +1055,14 @@ final class WorkspaceModel: ObservableObject {
                     item.message = ""
                     item.retryAfter = nil
                 }
-                if let completed = managed.first(where: { $0.id == job.id }) { rememberAppUploads([completed]) }
+                if let completed = managed.first(where: { $0.id == job.id }) {
+                    rememberAppUploads([completed])
+                    if completed.frozen == true {
+                        saveHistory()
+                        if persistenceProblem.isEmpty { QueueSnapshot.release(completed.id) }
+                    }
+                }
+                if UserDefaults.standard.integer(forKey: "mm.queue.cap") > 0 { await checkSafety() }
                 if dir == breadcrumbs.last?.url && !isMutating && cloud.savedConnectionID == c.connectionID { lastQuota = nil; refresh() }
             } catch {
                 let blocked = ReconnectReason.recognizes(ManagedUpload.cause(error))
@@ -1050,7 +1166,7 @@ final class WorkspaceModel: ObservableObject {
             throw CancellationError()
         }
         managed[index].interruptedUpload = journal
-        try write(managed, to: historyFile)
+        try persistLedger()
     }
 
     private func update(_ id: UUID, _ action: (inout CloudTransferItem) -> Void) {
@@ -1143,13 +1259,29 @@ final class WorkspaceModel: ObservableObject {
     private func saveHistory() {
         let cleared = archivedIssues.mapValues(\.keys)
         managed = Self.retainedTransfers(managed, cleared: cleared)
-        save(managed, to: historyFile)
+        do { try persistLedger() } catch { listingMessage = persistenceProblem }
+    }
+    private func persistLedger() throws {
+        guard !ledgerLocked else { throw CloudFailure(persistenceProblem) }
+        do { try TransferLedger.write(managed, to: historyFile); persistenceProblem = "" }
+        catch {
+            persistenceProblem = "未能保存传输队列，已暂停启动后续任务。请检查磁盘空间和写入权限。"
+            throw error
+        }
+    }
+    func attemptSave() { saveHistory(); publishJobs() }
+    func acknowledgeQueueRepair() { recoveryNotice = "" }
+    func cancelQuit() {
+        preparingForQuit = false
+        uploadStop = nil
+        publishJobs()
     }
 
     static func retainedTransfers(_ items: [CloudTransferItem], cleared: [String: Set<String>]) -> [CloudTransferItem] {
         var retained = 0
         return items.filter { item in
             if !item.state.isTerminal { return true }
+            if item.frozen == true && item.state != .succeeded { return true }
             if item.state == .failed && cleared[item.account]?.contains(item.issueEventKey) != true { return true }
             retained += 1
             return retained <= 100
@@ -1197,7 +1329,10 @@ final class WorkspaceModel: ObservableObject {
             return item
         }.sorted { $0.date > $1.date }
         meters = active
-        if jobs != next { jobs = next }
+        let order = next.filter { $0.state == .running }
+            + ranked(next.filter { $0.state == .queued })
+            + next.filter { $0.state != .running && $0.state != .queued }
+        if jobs != order { jobs = order }
         updateRecentUploads()
         rebuildIssues(silent: silentIssues)
         observeUploadBatches(finderSnapshot: finderSnapshot)

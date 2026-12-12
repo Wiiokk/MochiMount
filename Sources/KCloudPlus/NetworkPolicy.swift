@@ -69,7 +69,7 @@ extension CloudTransferItem {
     var awaitingReceipt: Bool { state == .running && isUpload && totalBytes != nil && bytesDone >= (totalBytes ?? 0) }
     var stage: String {
         if state == .queued, let notBefore, notBefore > Date() {
-            return "定时 · " + notBefore.formatted(date: .abbreviated, time: .shortened)
+            return (frozen == true ? "已锁定 · " : "定时 · ") + notBefore.formatted(date: .abbreviated, time: .shortened)
         }
         if awaitingReceipt {
             return message.contains("回读") || message.contains("校验") ? "回读校验中" : "等待云端确认"

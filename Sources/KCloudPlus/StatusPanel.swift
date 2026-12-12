@@ -5,6 +5,7 @@ import SwiftUI
     @ObservedObject var cloud: CloudModel
     @ObservedObject var workspace: WorkspaceModel
     @ObservedObject var policy = NetworkPolicy.shared
+    @ObservedObject private var backups = BackupCenter.shared
     let open: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduce
     private var active: [CloudTransferItem] { workspace.unsettled }
@@ -13,9 +14,9 @@ import SwiftUI
     private var queued: Int { active.filter { $0.state == .queued }.count }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
-                Image(systemName: "externaldrive.fill.badge.icloud").font(.title2).foregroundStyle(Workbench.accent)
+                CloudBrandMark(side: 34)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("123云盘").font(Workbench.section)
                     Text(cloud.connectionHealth.title + " · " + (cloud.nativeFinderEnabled ? "访达已启用" : "访达未启用"))
@@ -25,6 +26,19 @@ import SwiftUI
                 symbol(policy.privateMenu ? "eye.slash" : "eye", policy.privateMenu ? "显示菜单栏中的文件名" : "隐藏菜单栏中的文件名", enabled: policy.privateMenu) { policy.privateMenu.toggle() }
                 symbol("magnifyingglass", "搜索已浏览的文件") { open("search") }
                 symbol("ellipsis.circle", "更多操作") { open("menu") }
+            }
+            let backup = backups.overview(for: cloud.savedConnectionID)
+            if backup.active || backup.warning {
+                Button { open("backup") } label: {
+                    HStack(spacing: 8) {
+                        if backup.active { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "exclamationmark.triangle").foregroundStyle(Workbench.warning) }
+                        Text("文件夹备份").font(Workbench.label)
+                        Text(backup.message).font(Workbench.note).foregroundStyle(Workbench.stone)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(Workbench.meta)
+                    }.padding(12).mochiPaper()
+                }.buttonStyle(.plain)
             }
             if !active.isEmpty {
                 TransferInstrument(jobs: workspace.jobs, uploads: workspace.uploadRateHistory, downloads: workspace.downloadRateHistory,
@@ -37,7 +51,7 @@ import SwiftUI
                         Button("另外 \(active.count - 3) 项 · 在队列中查看") { open("transfers") }.font(Workbench.meta)
                     }
                 }.transition(.opacity)
-            } else {
+            } else if !backup.active || waiting + issues > 0 {
                 HStack(spacing: 10) {
                     Image(systemName: waiting + issues > 0 ? "exclamationmark.icloud" : "tray")
                         .font(.system(size: 22, weight: .light)).foregroundStyle(waiting + issues > 0 ? Workbench.warning : Workbench.accent)
@@ -49,11 +63,45 @@ import SwiftUI
                     Button("查看") { open(issues > 0 ? "issues" : "transfers") }.mochiSecondaryControl()
                 }.padding(12).mochiPaper()
             }
+            if let reason = workspace.safetyReason {
+                Button { open("trash") } label: {
+                    Label(policy.privateMenu ? "暂停写入 · 前往复核" : "暂停写入 · " + reason, systemImage:"lock.shield.fill")
+                        .lineLimit(2).font(Workbench.note).foregroundStyle(Workbench.warning)
+                }.buttonStyle(.plain)
+            }
+            if let eta = workspace.pendingEstimate, !active.isEmpty {
+                Text("按当前速度估算，约剩 " + eta).font(Workbench.meta).foregroundStyle(Workbench.stone)
+            }
             HStack(spacing: 6) {
                 tile("tray.and.arrow.up", "整包核对", "delivery")
                 tile("externaldrive", "本机存储", "storage")
                 tile("clock.arrow.circlepath", "最近删除", "trash")
                 tile("stethoscope", "健康检查", "diagnostics")
+            }
+            if active.isEmpty {
+                HStack(spacing: 12) {
+                    Text("今日").foregroundStyle(Workbench.stone)
+                    Label(WorkspaceFormat.bytes(workspace.trafficToday.upload),systemImage:"arrow.up.right").foregroundStyle(Workbench.accent)
+                    Label(WorkspaceFormat.bytes(workspace.trafficToday.download),systemImage:"arrow.down.left").foregroundStyle(Workbench.verified)
+                    Spacer(minLength: 2)
+                    if let ms = cloud.latencyMS, cloud.connectionHealth == .healthy {
+                        Text("\(ms) ms").foregroundStyle(Workbench.stone)
+                    }
+                }.font(Workbench.note.monospacedDigit()).lineLimit(1)
+                if !policy.privateMenu, let key = cloud.savedConnectionID, let root = cloud.finderRoot {
+                    let folders = DropDestinations().favorites(for: key)
+                    if !folders.isEmpty {
+                        HStack(spacing:8) {
+                            ForEach(Array(folders.prefix(3)),id:\.self) { parts in
+                                Button {
+                                    guard let selected = try? DropDestinations.folder(parts,in:root) else { return }
+                                    NSWorkspace.shared.open(selected)
+                                } label: { Label(parts.last ?? "",systemImage:"folder").lineLimit(1).truncationMode(.middle) }
+                                .buttonStyle(.plain).help(parts.joined(separator:"/"))
+                            }
+                        }.font(Workbench.note)
+                    }
+                }
             }
             Divider()
             HStack(spacing: 9) {
@@ -66,7 +114,7 @@ import SwiftUI
                 }
                 Spacer()
                 if policy.finishing {
-                    Button("取消自动退出") { policy.finishing = false }.mochiSecondaryControl().controlSize(.small)
+                    Button("取消完成动作") { policy.finishing = false }.mochiSecondaryControl().controlSize(.small)
                 } else {
                     Menu {
                         ForEach(NetworkMode.allCases, id: \.self) { mode in
@@ -74,7 +122,7 @@ import SwiftUI
                         }
                         Divider()
                         Button("网络偏好设置…") { open("advanced") }
-                    } label: { Text(policy.effective.rawValue).font(Workbench.meta) }
+                    } label: { Text(policy.effective == .standard ? "策略 · 标准" : policy.effective.rawValue).font(Workbench.meta) }
                         .menuStyle(.borderlessButton).fixedSize().help("应用传输策略")
                 }
                 Button(cloud.nativeFinderEnabled ? "打开访达" : "我的云盘") {

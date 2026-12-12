@@ -22,7 +22,7 @@ import Foundation
             let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
             // Preserving locally modified documents during removal can take longer than a status query.
             let timeoutSeconds: TimeInterval = [.applyDeadline, .protectedTrash, .disable, .diskUsage, .prune, .inspectUploadCopies, .releaseUploadCopies]
-                .contains(request.operation) ? 180 : 30
+                .contains(request.operation) || (request.operation == .librarySnapshot && request.refreshReadiness == true) ? 180 : 30
             let readsContents = request.cacheTool?.readsContents == true || request.operation == .releaseUploadCopies ||
                 (request.operation == .protectedTrash && request.trashRequest?.readsContents == true)
             let limit = readsContents ? 7 * 24 * 3600 + 15 : timeoutSeconds

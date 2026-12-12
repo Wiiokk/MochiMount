@@ -108,7 +108,7 @@ struct FolderUpdate {
     func deliver(source: DropReviewItem, credentials c: DAVAccessCredentials, rules: FinderTrashSnapshot? = nil,
                  validate: @escaping @Sendable () async throws -> Void,
                  announce: @MainActor (String) -> Void,
-                 completed: @MainActor (Completion) -> Void,
+                 completed: @MainActor (Completion) async -> Void,
                  report: @escaping @MainActor @Sendable (String) -> Void) async throws {
         let authorize: @Sendable () async throws -> Void = {
             try Task.checkCancellation()
@@ -150,16 +150,7 @@ struct FolderUpdate {
 
                 // Upload an immutable local copy so a writer changing the source during PUT
                 // cannot mix file revisions. Check the original again immediately before commit.
-                let temp = try ConflictSnapshot(name: name)
-                try source.readFile(entry.path) { reader in
-                    if fclonefileat(reader.fileDescriptor, AT_FDCWD, temp.file.path, 0) == 0 { return }
-                    let output = open(temp.file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-                    guard output >= 0 else { throw DropDirectory.systemError() }
-                    defer { close(output) }
-                    guard fcopyfile(reader.fileDescriptor, output, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else {
-                        throw DropDirectory.systemError()
-                    }
-                }
+                let temp = try source.frozenCopy(entry.path)
                 let guardCommit: @Sendable () async throws -> Void = {
                     try await authorize()
                     _ = try source.checkedURL(entry.path)
@@ -174,6 +165,12 @@ struct FolderUpdate {
                     proof = try await ManagedUpload.fingerprint(temp.file)
                     guard let original = entry.remote, let approved = entry.remoteProof, entry.localProof == proof,
                           original.url.pathComponents == target.pathComponents else { throw DAVFileError.stale }
+                    if rules != nil {
+                        let protection = try await NativeProviderHost.protectedTrash(account: c.connectionID,
+                            .init(action: .checkOverwrite, original: original.url, zeroReplacement: (original.size ?? 1) > 0 && proof.bytes == 0))
+                        guard protection.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                        try await guardCommit()
+                    }
                     final = try await ProviderDAVWrites.replace(original, to: target, contents: temp.file, c,
                         reviewedFingerprint: approved, archivePrevious: { parked, digest in
                             guard let rules, rules.versionRule(for: try BrowserSafety.relative(original.url, endpoint: c.endpoint)) != nil else { return false }
@@ -196,6 +193,21 @@ struct FolderUpdate {
 }
 
 extension DropReviewItem {
+    func frozenCopy(_ path: String) throws -> ConflictSnapshot {
+        let name = path.isEmpty ? source.lastPathComponent : (path as NSString).lastPathComponent
+        let temp = try ConflictSnapshot(name: name)
+        try readFile(path) { reader in
+            if fclonefileat(reader.fileDescriptor, AT_FDCWD, temp.file.path, 0) == 0 { return }
+            let output = open(temp.file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard output >= 0 else { throw DropDirectory.systemError() }
+            defer { close(output) }
+            guard fcopyfile(reader.fileDescriptor, output, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else {
+                throw DropDirectory.systemError()
+            }
+        }
+        return temp
+    }
+
     /// Pin the reviewed vnode for the entire read, including when an ancestor is renamed.
     func readFile<T>(_ path: String, _ read: (FileHandle) throws -> T) throws -> T {
         let file = try checkedURL(path)

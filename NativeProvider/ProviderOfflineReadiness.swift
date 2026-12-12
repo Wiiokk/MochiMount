@@ -202,9 +202,10 @@ enum OfflineTree {
         result.manifestDate = snapshot.checkedAt == .distantPast ? nil : snapshot.checkedAt
         guard snapshot.items.first?.directory == root.isDirectory else { throw DAVFileError.stale }
         let base = try await manager.getUserVisibleURL(for: rootID).standardizedFileURL
+        let late = try index.offlineIDs(root: rootID, relative: snapshot.items.filter { $0.id == nil }.map(\.relative))
         for item in snapshot.items {
             try Task.checkCancellation()
-            let child = item.id.map { NSFileProviderItemIdentifier($0) }
+            let child = item.id.map { NSFileProviderItemIdentifier($0) } ?? late[item.relative]
             let path = item.relative.isEmpty ? folder.name : item.relative
             let entry = DAVEntry(url: root.url, name: path, isDirectory: item.directory,
                                  size: item.size, createdAt: nil, modifiedAt: nil, etag: nil)
@@ -219,7 +220,7 @@ enum OfflineTree {
                 else if transfers[child.rawValue]?.state == "running" { pending = ("正在下载", false, false) }
                 else { pending = ("本机缺少副本或大小与清单不一致", true, false) }
             } catch is CancellationError { throw CancellationError() }
-            catch { pending = ("项目位置有变化，请联网重新检查。", false, true) }
+            catch { pending = child == nil ? ("等待访达识别，打开父目录后再检查。", false, false) : ("项目位置有变化，请联网重新检查。", false, true) }
             if item.directory { if pending != nil { result.waitingDirectories += 1 } }
             else { result.file(bytes: item.size, available: pending == nil) }
             if let pending {

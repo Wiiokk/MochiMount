@@ -56,6 +56,16 @@ import Foundation
         precondition(known.isEmpty)
         let all = try index.known(endpoint: endpoint)
         precondition(all.count == 1)
+        let file = DAVEntry(url: root.entry.url.appendingPathComponent("晚到 #1"), name: "晚到 #1",
+                            isDirectory: false, size: 12, createdAt: nil, modifiedAt: nil, etag: nil)
+        let before = try index.offlineIDs(root: ids[0].0, relative: [file.name])
+        precondition(before.isEmpty)
+        let child = try index.remember([file], endpoint: endpoint)
+        let late = try index.offlineIDs(root: ids[0].0, relative: [file.name, "../晚到 #1", "missing"])
+        precondition(late.count == 1 && late[file.name] == child.first?.0)
+        _ = try index.remember([], endpoint: endpoint, completeDirectory: root.entry.url)
+        let vanished = try index.offlineIDs(root: ids[0].0, relative: [file.name])
+        precondition(vanished.isEmpty)
         print("Finder 离线状态：嵌套枚举、不可读目录、未知大小、下载失败、云端变化及检查不写入工作集通过")
     }
 }

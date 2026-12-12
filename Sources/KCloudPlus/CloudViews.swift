@@ -22,10 +22,12 @@ struct CloudEvent: Identifiable, Equatable, Sendable {
 }
 
 private enum CloudPage: String, Identifiable {
-    case trash, files, offline, transfers, issues, storage, overview, connection, advanced, diagnostics
+    case trash, files, offline, transfers, issues, storage, overview, connection, advanced, diagnostics, backup, organize
     var id: Self { self }
     var name: String {
         switch self {
+        case .backup: "自动备份"
+        case .organize: "整理与历史"
         case .files: "应用文件浏览器"
         case .offline: "应用离线库"
         case .transfers: "传输队列"
@@ -40,6 +42,8 @@ private enum CloudPage: String, Identifiable {
     }
     var symbol: String {
         switch self {
+        case .backup: "arrow.triangle.2.circlepath"
+        case .organize: "square.stack.3d.up"
         case .files: "folder"
         case .offline: "internaldrive"
         case .transfers: "arrow.up.arrow.down"
@@ -62,6 +66,8 @@ private enum CloudPage: String, Identifiable {
     @Published var confirmReadOnly = false
     @Published var justCopied = false
     @Published var settingsFilter = ""
+    @Published var settingsScope = 0
+    @Published var openVersions = false
 }
 
 @MainActor struct CloudRootView: View {
@@ -83,7 +89,7 @@ private enum CloudPage: String, Identifiable {
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 168, ideal: 181, max: 220)
+                .navigationSplitViewColumnWidth(min: 176, ideal: 190, max: 236)
         } detail: {
             detail
                 .id(navigation.page)
@@ -95,6 +101,12 @@ private enum CloudPage: String, Identifiable {
                 .toolbarBackground(Workbench.background, for: .windowToolbar)
                 .toolbarBackground(.visible, for: .windowToolbar)
                 .toolbar {
+                    if model.isConfigured {
+                        ToolbarItem(placement: .automatic) {
+                            Button { SearchWindow.show(model) } label: { Image(systemName:"magnifyingglass") }
+                                .buttonStyle(.automatic).help("搜索云盘 ⇧⌘F").accessibilityLabel("搜索云盘")
+                        }
+                    }
                     if model.isBusy { ToolbarItem(placement: .automatic) { ProgressView().controlSize(.small) } }
                     if model.isConfigured && navigation.page != .overview && (navigation.page != .connection || model.isMounted) {
                         ToolbarItem(placement: .primaryAction) {
@@ -149,6 +161,10 @@ private enum CloudPage: String, Identifiable {
 
     @ViewBuilder private var detail: some View {
         switch navigation.page {
+        case .backup:
+            BackupPane(workspace: workspace).id(model.savedConnectionID)
+        case .organize:
+            TidyPane(cloud: model, workspace: workspace).id(model.savedConnectionID)
         case .files:
             RemoteFilesPane(model: model, workspace: workspace, cache: cache,
                             configure: { navigation.page = .connection },
@@ -159,7 +175,7 @@ private enum CloudPage: String, Identifiable {
         case .transfers:
             TransfersPane(workspace: workspace, readOnly: model.savedReadOnly, showFiles: { navigation.page = .files })
         case .trash:
-            FinderTrashPane(model: model).id(String(model.nativeFinderEnabled) + (model.savedConnectionID ?? ""))
+            FinderTrashPane(model: model, openVersions: navigation.openVersions).onDisappear { navigation.openVersions = false }.id(String(model.nativeFinderEnabled) + (model.savedConnectionID ?? ""))
         case .issues:
             SyncIssuesPane(workspace: workspace, isConfigured: model.isConfigured, openConnection: { navigation.page = .connection })
         case .storage:
@@ -185,7 +201,7 @@ private enum CloudPage: String, Identifiable {
                     default: EmptyView()
                     }
                 }
-                .frame(maxWidth: 684, alignment: .leading)
+                .frame(maxWidth: 740, alignment: .leading)
                 .padding(.horizontal, 24).padding(.vertical, 20)
                 .frame(maxWidth: .infinity)
             }.mochiScrollEdge()
@@ -195,6 +211,7 @@ private enum CloudPage: String, Identifiable {
     private func handleNavigation(_ raw: String?) {
         guard let raw else { return }
         if raw == "home" { navigation.page = .overview }
+        else if raw == "versions" { navigation.openVersions = true; navigation.page = .trash }
         else if raw == "cache" { navigation.page = .offline }
         else if let page = CloudPage(rawValue: raw) { navigation.page = page }
         model.pendingPage = nil
@@ -224,8 +241,8 @@ private enum CloudPage: String, Identifiable {
 
     private func sidebarContents(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                CloudBrandMark(side: 29)
+            HStack(spacing: 9) {
+                CloudBrandMark(side: 34)
                 Text(verbatim: "MochiMount")
                     .font(.system(size: 16, weight: .semibold, design: .rounded))
                     .tracking(-0.65)
@@ -233,8 +250,7 @@ private enum CloudPage: String, Identifiable {
             .foregroundStyle(Workbench.ink)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .mochiPaper(cornerRadius: 9)
-            .padding(.horizontal, 10).padding(.top, compact ? 2 : 5).padding(.bottom, compact ? 3 : 10)
+            .padding(.horizontal, 9).padding(.top, compact ? 2 : 5).padding(.bottom, compact ? 3 : 10)
             List(selection: Binding<CloudPage?>(get: { navigation.page }, set: { if let p = $0 { navigation.page = p } })) {
                 Section {
                     sidebarItem(.overview)
@@ -242,6 +258,8 @@ private enum CloudPage: String, Identifiable {
                     sidebarItem(.issues)
                     sidebarItem(.storage)
                     sidebarItem(.trash)
+                    sidebarItem(.backup)
+                    sidebarItem(.organize)
                 } header: { sidebarHeading("工作区") }
                 if !compact {
                     Section { managementEntries } header: { sidebarHeading("管理") }
@@ -253,7 +271,7 @@ private enum CloudPage: String, Identifiable {
                 } header: { sidebarHeading(compact ? "管理与工具" : "辅助工具") }
             }
             .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, 28)
+            .environment(\.defaultMinListRowHeight, compact ? 26 : 30)
             .scrollContentBackground(.hidden)
             .tint(Workbench.accent)
             Divider().mochiTrayEdge().padding(.horizontal, 13)
@@ -443,15 +461,41 @@ private enum CloudPage: String, Identifiable {
     private var settingsGroups: Set<Int> {
         let catalog = ["启动与通知 mac 登录 启动 隐藏主窗口 打开 访达位置 开机 自动挂载 同步失败 冲突 通知",
                        "访问与恢复 只读模式 允许写入 网络 自动恢复 中断 断网 检查间隔",
-                       "下载与磁盘 临时下载保留时间 缓存 磁盘可用空间阈值",
-                       "网络与传输 上传 下载 策略 流量 低电量 限速 热点 自动识别 优先",
+                       "下载与磁盘 临时下载保留时间 缓存 磁盘可用空间阈值 智能 文档 视频 压缩包 高频 常用",
+                       "网络与传输 上传 下载 策略 流量 低电量 限速 热点 自动识别 优先 排队 小文件 大文件 夜间 每日 阈值",
                        "快捷键与隐私 菜单栏 文件名 隐藏 投屏 快速搜索 组合键",
                        "迁移与索引 导入 导出 设置 备份 保护规则 常用目录 清除 搜索索引"]
         let words = navigation.settingsFilter.split(separator: " ")
+        if words.isEmpty {
+            switch navigation.settingsScope {
+            case 1: return [0, 1]
+            case 2: return [2, 3]
+            case 3: return [4, 5]
+            default: break
+            }
+        }
         return Set(catalog.indices.filter { i in words.allSatisfy { catalog[i].localizedStandardContains(String($0)) } })
     }
 
     @ViewBuilder private var advanced: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) { scopePicker; settingsSearch.frame(minWidth: 178) }
+            VStack(spacing: 12) { settingsSearch; scopePicker }
+        }
+        settingsContent
+    }
+
+    private var scopePicker: some View {
+        Picker("设置分组", selection: $navigation.settingsScope) {
+            Text("全部").tag(0)
+            Text("通用").tag(1)
+            Text("存储与传输").tag(2)
+            Text("隐私与迁移").tag(3)
+        }.labelsHidden().pickerStyle(.segmented).frame(width: 330)
+            .disabled(!navigation.settingsFilter.isEmpty)
+    }
+
+    private var settingsSearch: some View {
         HStack {
             Image(systemName: "magnifyingglass").foregroundStyle(Workbench.stone)
             TextField("搜索偏好设置", text: $navigation.settingsFilter).textFieldStyle(.plain)
@@ -460,6 +504,9 @@ private enum CloudPage: String, Identifiable {
                     .buttonStyle(.plain).foregroundStyle(Workbench.stone).accessibilityLabel("清空搜索")
             }
         }.padding(.horizontal, 12).frame(height: 34).mochiPaper(cornerRadius: 10)
+    }
+
+    @ViewBuilder private var settingsContent: some View {
         if settingsGroups.isEmpty {
             Text("没有匹配的设置。请尝试“恢复”“限速”或“缓存”。").foregroundStyle(Workbench.stone).padding(.vertical, 18)
         }
@@ -548,6 +595,8 @@ private enum CloudPage: String, Identifiable {
             limitPicker("上传限速", $policy.upload)
             settingRule
             limitPicker("下载限速", $policy.download)
+            settingRule
+            QueuePolicyControls()
         }
     }
     private func limitPicker(_ title: LocalizedStringKey, _ value: Binding<Int>) -> some View {
@@ -620,6 +669,7 @@ private enum CloudPage: String, Identifiable {
             }
         }
         settingsSection("健康检查", symbol: "stethoscope") {
+            QueueMessage(workspace: workspace)
             HealthPanel(cloud: model, workspace: workspace, navigate: { raw in
                 if let page = CloudPage(rawValue: raw) { navigation.page = page }
             })
@@ -714,7 +764,7 @@ private enum CloudPage: String, Identifiable {
                 Image(systemName: symbol)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Workbench.accent)
-                    .frame(width: 23, height: 20)
+                    .frame(width: 25, height: 24)
                     .background(Workbench.sand, in: RoundedRectangle(cornerRadius: 5))
                     .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Workbench.border, lineWidth: 0.7) }
                     .accessibilityHidden(true)
@@ -724,12 +774,12 @@ private enum CloudPage: String, Identifiable {
                 settingRule
                 accessory()
             }
-            .padding(.top, 14).padding(.bottom, 2)
+            .padding(.top, 16).padding(.bottom, 4)
             content()
         }
-        .padding(.horizontal, 20).padding(.bottom, 5)
+        .padding(.horizontal, 18).padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .mochiPaper()
+        .mochiPaper(cornerRadius: 16)
     }
 
     private var settingRule: some View {

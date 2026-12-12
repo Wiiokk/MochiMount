@@ -88,6 +88,9 @@ struct CacheResident: Codable, Identifiable, Equatable, Sendable {
     let state: State
     let reason: String?
     let token: Data
+    /// Present only for new inspector selections. Ordinary catalog entries and
+    /// legacy rows still need an exact match of the original full token.
+    var inspectorIdentity: Data?
     var name: String { path.last ?? "未命名" }
     var folder: String { path.dropLast().joined(separator: "/") }
     var selectable: Bool { state == .candidate && bytes > 0 }
@@ -97,6 +100,19 @@ struct CacheResident: Codable, Identifiable, Equatable, Sendable {
                       String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
                       String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
         return Data(SHA256.hash(data: Data(fields.joined(separator: "|").utf8)))
+    }
+
+    static func identity(_ info: stat) -> Data {
+        let fields = [String(info.st_dev), String(info.st_ino), String(info.st_size),
+                      String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
+                      String(info.st_birthtimespec.tv_sec), String(info.st_birthtimespec.tv_nsec),
+                      String(info.st_mode), String(info.st_uid), String(info.st_gid), String(info.st_flags)]
+        return Data(SHA256.hash(data: Data(fields.joined(separator: "|").utf8)))
+    }
+
+    func sameInspectorFile(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFREG && info.st_flags & UInt32(SF_DATALESS) == 0 &&
+        info.st_nlink == 1 && info.st_size == logical && inspectorIdentity == Self.identity(info)
     }
 
     func matches(_ info: stat) -> Bool {
@@ -130,6 +146,7 @@ struct CacheResident: Codable, Identifiable, Equatable, Sendable {
 /// Exclusions use persistent domain-specific folder IDs. Display paths are only hints.
 struct FinderCachePolicy: Codable, Equatable, Sendable {
     static let limits = [0, 10, 20, 50, 100, 200, 500]
+    var smart: SmartCacheRules?
     var limitGiB = 0
     var exclusions: [String: String] = [:]
     var budget: Int64? {
@@ -138,19 +155,23 @@ struct FinderCachePolicy: Codable, Equatable, Sendable {
     }
     func excludes(_ chain: [String]) -> Bool { chain.contains { exclusions[$0] != nil } }
     var valid: Bool {
-        Self.limits.contains(limitGiB) && exclusions.count <= 256 &&
+        smart?.valid != false && Self.limits.contains(limitGiB) && exclusions.count <= 256 &&
         exclusions.allSatisfy { UUID(uuidString: $0.key) != nil && !$0.value.isEmpty && $0.value.utf8.count <= 4096 }
     }
 }
 
 struct CacheToolRequest: Codable, Sendable {
-    enum Action: String, Codable, Sendable { case limit, exclude, include, release, digest, fill }
+    enum Action: String, Codable, Sendable { case limit, exclude, include, release, digest, fill, inspect, retain, unpin, smart }
     let action: Action
     var limit: Int?
     var folder: String?
     var row: CacheResident?
     var targets: [String]?
-    var readsContents: Bool { action == .release || action == .digest || action == .fill }
+    var smart: SmartCacheRules?
+    var expectedPath: [String]?
+    /// Single-request IPC bookmark; never logged or saved on disk.
+    var readBookmark: Data?
+    var readsContents: Bool { action == .release || action == .digest || action == .fill || action == .retain }
 }
 
 struct CacheToolResult: Codable, Sendable {
@@ -159,6 +180,8 @@ struct CacheToolResult: Codable, Sendable {
     var accepted: Int?
     var skipped: Int?
     var released: Bool?
+    var needsReadPermission: Bool?
+    var inspector: CacheInspectorSnapshot?
 }
 
 /// A file can leave the pending set after a failed upload or a conflict. Keep both
@@ -183,4 +206,44 @@ enum CacheUploadGuard {
         }
         return result
     }
+}
+
+/// Overrides are opt-in. Zero means inherit the global lifetime, never "evict now".
+struct SmartCacheRules: Codable, Equatable, Sendable {
+    static let intervals = [0, 6, 12, 24, 72, 168, 720]
+    var movies = 6
+    var archives = 12
+    var documents = 168
+    var extendFrequent = true
+    var valid: Bool { [movies, archives, documents].allSatisfy(Self.intervals.contains) }
+
+    func hours(name: String, fallback: Int, frequent: Bool) -> Int {
+        let ext = (name as NSString).pathExtension.lowercased()
+        let configured: Int
+        switch ext {
+        case "mov","mp4","mkv","avi","m4v","wmv","mpg","mpeg","webm","ts","flv": configured = movies
+        case "zip","7z","rar","gz","tar","bz2","xz","tgz","dmg","iso": configured = archives
+        case "ppt","pptx","doc","docx","xlsx","xls","pdf","key","numbers","pages","md","txt","rtf": configured = documents
+        default: configured = 0
+        }
+        let regular = configured == 0 ? fallback : configured
+        return extendFrequent && frequent ? max(regular, fallback, 168) : regular
+    }
+}
+
+struct CacheInspectorSnapshot: Codable, Sendable {
+    let path: [String]
+    let directory: Bool
+    let size: Int64?
+    let modified: Date?
+    let local: Bool?
+    let allocated: Int64?
+    let accessed: Date?
+    let permanent: Bool
+    let until: Date?
+    let inherited: Bool
+    let excluded: Bool
+    let recentUses: Int
+    let cachedRow: CacheResident?
+    var smart: SmartCacheRules?
 }

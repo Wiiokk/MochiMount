@@ -7,7 +7,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 
 enum Workbench {
     // Desktop type ramp shared by the workbench, inspectors and preferences.
-    static let title = Font.system(size: 17, weight: .semibold)
+    static let title = Font.system(size: 20, weight: .semibold)
     static let section = Font.system(size: 14, weight: .semibold)
     static let label = Font.system(size: 13, weight: .medium)
     static let note = Font.system(size: 12)
@@ -20,10 +20,10 @@ enum Workbench {
         })
     }
 
-    static let accent = tone((0.425, 0.310, 0.195), (0.849, 0.741, 0.588))
-    static let background = tone((0.977, 0.970, 0.951), (0.122, 0.117, 0.107))
+    static let accent = tone((0.449, 0.294, 0.236), (0.849, 0.741, 0.588))
+    static let background = tone((0.979, 0.971, 0.952), (0.112, 0.110, 0.102))
     static let inset = tone((0.999, 0.995, 0.982), (0.157, 0.148, 0.136))
-    static let binder = tone((0.944, 0.930, 0.905), (0.143, 0.137, 0.126))
+    static let binder = tone((0.947, 0.927, 0.896), (0.143, 0.137, 0.126))
     static let sand = tone((0.930, 0.897, 0.819), (0.255, 0.231, 0.190))
     static let stone = tone((0.392, 0.373, 0.349), (0.811, 0.792, 0.752))
     static let warning = tone((0.576, 0.275, 0.0), (1, 0.741, 0.444))
@@ -185,28 +185,35 @@ private struct MochiButtonFace: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var hovered = false
     var pressed = false
     var paper = false
 
     func body(content: Content) -> some View {
         let large = size == .large || size == .extraLarge
         let small = size == .small || size == .mini
-        let radius: CGFloat = large ? 9 : 6
+        let radius: CGFloat = large ? 12 : (small ? 7 : 9)
         let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let lightRim = Color.white.opacity(contrast == .increased ? 0.9 : (scheme == .dark ? 0.58 : 0.18))
         let border = paper ? (contrast == .increased ? Workbench.stone : Workbench.border) : lightRim
+        let raised = hovered && enabled && !pressed
         let face = paper ? (pressed ? Workbench.sand : Workbench.inset) : Color.black
         let lettering = paper ? Workbench.ink : Color.white.opacity(pressed ? 0.75 : 1)
         return content
             .foregroundStyle(enabled ? lettering : Workbench.stone)
             .padding(.horizontal, large ? 14 : (small ? 7 : 10))
-            .frame(minWidth: 28, minHeight: large ? 34 : (small ? 24 : 28))
+            .frame(minWidth: 28, minHeight: large ? 36 : (small ? 24 : 28))
             .background {
                 outline.fill(enabled ? face : Workbench.background)
                     .overlay { outline.strokeBorder(enabled ? border : Workbench.border, lineWidth: 1) }
                     .shadow(color: enabled && !pressed ? .black.opacity(scheme == .dark ? 0.28 : 0.14) : .clear,
-                            radius: 1, y: 1)
+                            radius: raised ? 3 : 1, y: raised ? 2 : 1)
             }
+            .overlay { if raised { outline.strokeBorder(paper ? Workbench.accent.opacity(0.55) : Color.white.opacity(0.5), lineWidth: 1) } }
+            .offset(y: raised && !reduceMotion ? -0.75 : 0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: raised)
+            .onHover { hovered = $0 }
             .frame(minHeight: 28)
             .contentShape(Rectangle())
     }

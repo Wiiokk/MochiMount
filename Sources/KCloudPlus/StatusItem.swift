@@ -26,6 +26,11 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 }
                 continue
             }
+            if let token = FinderVerificationTarget.ticket(from: url, purpose: "fileinfo") {
+                launchedFromFolderAction = true
+                FinderInspector.show(cloud: cloud, workspace: workspace, ticket: token)
+                continue
+            }
             if let token = FinderVerificationTarget.ticket(from: url, purpose: "copypath") {
                 launchedFromFolderAction = true
                 Task {
@@ -67,6 +72,8 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     private var openMainWindow: (() -> Void)?
     private var awaitingMainWindow = false
     private var cancellingForQuit = false
+    private var periodic: Task<Void,Never>?
+    private var finishRequest: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // AppKit only exposes the initial Apple event during this callback.
@@ -93,6 +100,20 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         folderTools.start()
         status.install()
         cloud.start()
+        finishRequest = NotificationCenter.default.publisher(for: .init("MochiMountFinishBatch")).sink { [weak self] item in
+            guard let self, !self.workspace.unsettled.isEmpty else { return }
+            self.waitToFinish(sleep: item.object as? String == "sleep")
+        }
+        DeliveryDesk.resumePending(workspace)
+        periodic = Task { [weak self] in
+            while !Task.isCancelled {
+                if let self, !self.cancellingForQuit {
+                    BackupCenter.shared.tick(self.workspace)
+                    await self.workspace.checkSafety()
+                }
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
         // AppKit can deliver the Finder URL before didFinishLaunching. Keep its result window in front.
         if !quietLogin && !launchedFromFolderAction && verificationWindows.isEmpty && pinWindows.isEmpty {
             presentMainWindow()
@@ -118,14 +139,15 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
 
     private var exitWait: Task<Void, Never>?
     private var exitApproved = false
-    private func waitToFinish() {
+    private func waitToFinish(sleep: Bool = false) {
         NetworkPolicy.shared.finishing = true
         let key = cloud.savedConnectionID
         let original = Set(workspace.unsettled.map(\.id))
         exitWait?.cancel()
         exitWait = Task {
             let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "等待已知传输完成后退出 MochiMount")
-            defer { ProcessInfo.processInfo.endActivity(awake); NetworkPolicy.shared.finishing = false }
+            var ended = false
+            defer { if !ended { ProcessInfo.processInfo.endActivity(awake) }; NetworkPolicy.shared.finishing = false }
             var quiet = 0
             var expected = original
             for _ in 0..<3600 {
@@ -133,7 +155,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 guard !Task.isCancelled, NetworkPolicy.shared.finishing, cloud.savedConnectionID == key else { return }
                 let active = workspace.unsettled
                 expected.formUnion(active.map(\.id))
-                if !active.isEmpty || DropPreflightPresenter.hasActiveDelivery || !workspace.checkingUploadIDs.isEmpty {
+                if workspace.preparingSnapshot || BackupCenter.shared.busy || !active.isEmpty || DropPreflightPresenter.hasActiveDelivery || !workspace.checkingUploadIDs.isEmpty {
                     quiet = 0
                     continue
                 }
@@ -142,9 +164,17 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 guard quiet >= 6 else { continue }
                 // A disappeared row, failed transfer or disconnected provider isn't a success.
                 let finished = Set(workspace.jobs.filter { $0.state == .succeeded && !$0.needsFileReview }.map(\.id))
-                guard !expected.isEmpty, expected.isSubset(of: finished),
+                guard workspace.persistenceProblem.isEmpty, workspace.safetyReason == nil,
+                      !BackupCenter.shared.overview(for: key).warning,
+                      !expected.isEmpty, expected.isSubset(of: finished),
                       expected.isDisjoint(with: workspace.reviewIDs), workspace.finderReadyToExit else {
                     show("transfers")
+                    return
+                }
+                if sleep {
+                    ProcessInfo.processInfo.endActivity(awake)
+                    ended = true
+                    AfterTransfer.sleep()
                     return
                 }
                 exitApproved = true
@@ -157,7 +187,23 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if cancellingForQuit { return .terminateLater }
-        if exitApproved || (!workspace.hasManagedWork && workspace.unsettled.isEmpty && !DropPreflightPresenter.hasActiveDelivery && workspace.checkingUploadIDs.isEmpty) { return .terminateNow }
+        if !workspace.persistenceProblem.isEmpty {
+            workspace.attemptSave()
+            if !workspace.persistenceProblem.isEmpty {
+                let a = NSAlert()
+                a.messageText = "传输队列尚未保存"
+                a.informativeText = workspace.persistenceProblem + " 若立即退出，未保存的任务可能丢失。"
+                a.addButton(withTitle: "返回检查")
+                a.addButton(withTitle: "仍然退出").hasDestructiveAction = true
+                if a.runModal() != .alertSecondButtonReturn { show("transfers"); return .terminateCancel }
+                return .terminateNow
+            }
+        }
+        if workspace.preparingSnapshot {
+            show("transfers")
+            return .terminateCancel
+        }
+        if exitApproved || (!BackupCenter.shared.busy && !workspace.hasManagedWork && workspace.unsettled.isEmpty && !DropPreflightPresenter.hasActiveDelivery && workspace.checkingUploadIDs.isEmpty) { return .terminateNow }
         NetworkPolicy.shared.finishing = false
         let alert = NSAlert()
         let active = workspace.unsettled
@@ -167,6 +213,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         alert.informativeText = "已知传输 \(active.count) 项，等待确认 \(waiting) 项，核对中 \(workspace.checkingUploadIDs.count) 项。" +
             (remaining.map { "当前最长预计剩余 " + $0 + "。" } ?? "") +
             "访达只统计已上报项目。等待退出时保持唤醒，最多一小时。保留退出后，应用上传可在下次启动时恢复，下载可手动继续。"
+        if BackupCenter.shared.busy { alert.informativeText += " 备份正在运行，退出会中止本轮未完成的备份。" }
         if DropPreflightPresenter.hasActiveDelivery {
             alert.informativeText += " 直接退出会停止后续投递，并完成已开始的提交。"
         }
@@ -183,15 +230,23 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         guard name == "保留任务并退出" || name == "取消应用传输并退出" else { return .terminateCancel }
         cancellingForQuit = true
         Task {
+            await BackupCenter.shared.stopForQuit()
             async let dropFinished: Void = DropPreflightPresenter.stopForQuit()
             await workspace.prepareManagedForQuit(keepingUploads: name == "保留任务并退出")
             await dropFinished
-            sender.reply(toApplicationShouldTerminate: true)
+            let safe = workspace.persistenceProblem.isEmpty
+            if !safe {
+                cancellingForQuit = false
+                workspace.cancelQuit()
+                BackupCenter.shared.cancelQuit()
+                show("transfers")
+            }
+            sender.reply(toApplicationShouldTerminate: safe)
         }
         return .terminateLater
     }
 
-    func applicationWillTerminate(_ notification: Notification) { shortcut.stop(); exitWait?.cancel(); maintenance?.cancel(); folderTools.stop(); workspace.batchAlerts.stop(); status.remove() }
+    func applicationWillTerminate(_ notification: Notification) { periodic?.cancel(); shortcut.stop(); exitWait?.cancel(); maintenance?.cancel(); folderTools.stop(); workspace.batchAlerts.stop(); status.remove() }
 
     func setWindowOpener(_ open: @escaping () -> Void) {
         openMainWindow = open
@@ -304,6 +359,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             popover.performClose(nil)
         } else {
             workspace.refreshFinderActivity()
+            Task { await workspace.checkSafety() }
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         }
     }

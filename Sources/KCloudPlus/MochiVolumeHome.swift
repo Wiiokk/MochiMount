@@ -14,7 +14,7 @@ import SwiftUI
     let openSettings: () -> Void
     let requestDisable: () -> Void
 
-    private static let folder = Bundle.main.url(forResource: "VolumeFolder", withExtension: "png").flatMap(NSImage.init(contentsOf:))
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var waitingForFinder: Bool { model.nativeFinderRegistered && !model.nativeFinderEnabled }
     private var repairNeeded: Bool { model.authorizationFailureDate != nil || model.finderNeedsRepair || model.connectionHealth == .needsAttention }
     private var primaryTitle: String {
@@ -80,9 +80,18 @@ import SwiftUI
         GeometryReader { geometry in
             let narrow = geometry.size.width < 655
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 18) {
+                    QueueMessage(workspace: workspace)
+                    if let protection = workspace.safetyReason {
+                        Button { model.pendingPage = "trash" } label: {
+                            Label("已暂停写入 · " + protection, systemImage: "lock.shield.fill")
+                            Spacer()
+                            Text("复核保护").bold()
+                        }.buttonStyle(.plain).foregroundStyle(Workbench.warning).padding(14).mochiPaper()
+                    }
                     archiveCover(narrow: narrow)
                     overview(narrow: narrow)
+                    shortcuts
                     if narrow {
                         VStack(alignment: .leading, spacing: 17) {
                             recentActivity
@@ -104,6 +113,8 @@ import SwiftUI
             if model.isConfigured {
                 if workspace.combinedCacheUsage == nil { workspace.refreshCacheUsage() }
                 workspace.refreshFinderActivity()
+                workspace.refreshQuotaIfNeeded()
+                await workspace.checkSafety()
             }
         }
         .onChange(of: model.nativeFinderEnabled) { _, _ in
@@ -113,75 +124,54 @@ import SwiftUI
     }
 
     private func archiveCover(narrow: Bool) -> some View {
-        let margin: CGFloat = narrow ? 16 : 20
-        let outline = RoundedRectangle(cornerRadius: 13, style: .continuous)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Circle().fill(stateColor).frame(width: 7, height: 7)
-                    .overlay(Circle().strokeBorder(.primary.opacity(0.18), lineWidth: 0.7))
-                    .accessibilityHidden(true)
-                Text(stateTitle).font(Workbench.meta.weight(.semibold))
-                    .foregroundStyle(Workbench.ink).contentTransition(.opacity).mochiFeedback(stateTitle)
-            }
-            .padding(.leading, 14).padding(.trailing, 25).frame(height: 27)
-            .background {
-                FolderIndexTab().fill(Workbench.sand)
-                    .overlay { FolderIndexTab().stroke(Workbench.border, lineWidth: 0.9) }
-                    .accessibilityHidden(true)
-            }
-            .padding(.leading, 13)
-
-            VStack(spacing: 0) {
-                cover(narrow: narrow)
-                    .padding(.horizontal, margin).padding(.vertical, narrow ? 14 : 16)
-                    .background(alignment: .trailing) { illustrationGrid }
-                if model.isConfigured {
-                    Divider().mochiTrayEdge()
-                    Group {
-                        if let job = currentTransfer { activeTransfer(job) }
-                        else if needsAttention { attentionRow }
-                        else { uploadReceipt }
-                    }
+        let edge = RoundedRectangle(cornerRadius: 21, style: .continuous)
+        return VStack(spacing: 0) {
+            cover(narrow: narrow)
+                .padding(.leading, narrow ? 18 : 24).padding(.trailing, narrow ? 10 : 20).padding(.vertical, narrow ? 16 : 18)
+                .background(DeskBackdrop())
+            if model.isConfigured && (needsAttention || currentTransfer != nil || lastConfirmation != nil) {
+                Divider().mochiTrayEdge()
+                Group {
+                    if let job = currentTransfer { activeTransfer(job) }
+                    else if needsAttention { attentionRow }
+                    else { uploadReceipt }
+                }.padding(.horizontal, narrow ? 17 : 22).padding(.vertical, 11)
                     .sheet(isPresented: $review) { ReviewQueue(workspace: workspace) }
-                    .padding(.horizontal, margin).padding(.vertical, 12)
-                    .background(Workbench.inset)
-                }
             }
-            .background(LinearGradient(colors: [Workbench.inset, Workbench.sand.opacity(0.58)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing))
-            .clipShape(outline)
-            .overlay { outline.strokeBorder(Workbench.border, lineWidth: contrast == .increased ? 1.4 : 1) }
-            .background {
-                outline.fill(Workbench.sand)
-                    .overlay { outline.strokeBorder(Workbench.border) }
-                    .padding(.horizontal, 3).offset(y: 3)
-                    .shadow(color: .black.opacity(scheme == .dark ? 0.26 : 0.09), radius: 5, y: 3)
-                    .accessibilityHidden(true)
-            }
-        }
-        .padding(.bottom, 3)
+        }.clipShape(edge).mochiPaper(cornerRadius: 21)
+        .shadow(color: Color.brown.opacity(0.065), radius: 12, y: 5)
     }
 
-    private var illustrationGrid: some View {
-        Canvas { context, size in
-            var dots = Path()
-            for x in stride(from: 4.0, to: size.width, by: 9) {
-                for y in stride(from: 4.0, to: size.height, by: 9) {
-                    dots.addEllipse(in: CGRect(x: x, y: y, width: 1.25, height: 1.25))
-                }
-            }
-            context.fill(dots, with: .color(Workbench.accent.opacity(scheme == .dark ? 0.28 : 0.19)))
+    private var shortcuts: some View {
+        HStack(spacing: 10) {
+            shortcut("magnifyingglass", "搜索云盘") { SearchWindow.show(model) }
+            shortcut("checklist", "整包核对") { DeliveryDesk.show(workspace: workspace) }
+            shortcut("arrow.triangle.2.circlepath", "自动备份") { model.pendingPage = "backup" }
+            shortcut("clock.arrow.circlepath", "历史版本") { model.pendingPage = "versions" }
         }
-        .frame(maxWidth: 290)
-        .mask(LinearGradient(colors: [.clear, .black, .black], startPoint: .leading, endPoint: .trailing))
-        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+    private func shortcut(_ icon: String, _ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: icon).font(.system(size: 13,weight:.medium)).foregroundStyle(Workbench.accent)
+                Text(title).font(Workbench.note.weight(.medium)).lineLimit(1)
+            }.frame(maxWidth:.infinity,minHeight:36).contentShape(Rectangle())
+        }.buttonStyle(.plain).mochiPaper(cornerRadius:11)
     }
 
     private func cover(narrow: Bool) -> some View {
         HStack(alignment: .center, spacing: narrow ? 8 : 18) {
             VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Circle().fill(stateColor).frame(width:7,height:7)
+                        .shadow(color:stateColor.opacity(0.38),radius:3)
+                    Text(stateTitle).font(Workbench.note.weight(.semibold))
+                    if let ms = model.latencyMS, model.connectionHealth == .healthy {
+                        Text("·  \(ms) ms").monospacedDigit().font(Workbench.note)
+                    }
+                }.foregroundStyle(stateColor).padding(.bottom, 6)
                 Text("123云盘")
-                    .font(.custom("Songti SC", fixedSize: narrow ? 32 : 36).weight(.bold))
+                    .font(.system(size:narrow ? 30 : 36,weight:.semibold,design:.rounded)).tracking(-1.0)
                     .foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
                 Text(hint).font(Workbench.note).foregroundStyle(Workbench.stone)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 3)
@@ -213,15 +203,9 @@ import SwiftUI
                     }
                 }.padding(.top, 15)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Group {
-                if let image = Self.folder {
-                    Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-                } else {
-                    Image(systemName: "folder.fill").resizable().scaledToFit().foregroundStyle(Workbench.sand).padding(25)
-                }
-            }
-            .frame(width: narrow ? 128 : 170)
-            .accessibilityHidden(true)
+            MochiScene(online: model.nativeFinderEnabled && !repairNeeded && model.connectionHealth != .offline,
+                       busy: workspace.activeTransferCount > 0)
+                .frame(width:narrow ? 177 : 254, height:narrow ? 114 : 146)
         }
     }
 
@@ -314,8 +298,7 @@ import SwiftUI
             metric("同步问题", divided: true, value: workspace.syncIssues.isEmpty ? "无待处理" : "\(workspace.syncIssues.count) 项",
                    symbol: "exclamationmark.bubble", tint: workspace.syncIssues.isEmpty ? Workbench.stone : Workbench.warning,
                    hint: "查看问题与处理记录", action: openIssues)
-        }.padding(.horizontal, narrow ? 0 : 4)
-            .overlay(alignment: .bottom) { Divider().mochiTrayEdge() }
+        }.padding(.horizontal, 6).padding(.vertical, 12).mochiPaper(cornerRadius: 16)
     }
 
     private func metric(_ name: String, divided: Bool, value: String, symbol: String, tint: Color, hint: String,
@@ -332,7 +315,7 @@ import SwiftUI
                     .foregroundStyle(Workbench.ink).lineLimit(1).minimumScaleFactor(0.70)
                 Text(hint).font(Workbench.meta).foregroundStyle(Workbench.stone).lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 11).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 1).frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) {
                 if divided {
                     Rectangle().fill(Workbench.border).frame(width: 1).padding(.vertical, 9)
@@ -413,13 +396,20 @@ import SwiftUI
     private var volumeStatus: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("连接与存储").font(Workbench.section).accessibilityAddTraits(.isHeader)
+                Text("今日概览").font(Workbench.section).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action: openSettings) { Image(systemName: "slider.horizontal.3") }
                     .mochiSecondaryControl().controlSize(.small).accessibilityLabel("调整缓存与连接设置").help("偏好设置")
             }
             VStack(alignment: .leading, spacing: 8) {
-                detail("云端连接", model.connectionHealth.title)
+                HStack(spacing: 16) {
+                    daily("上传", "arrow.up.right", workspace.trafficToday.upload, Workbench.accent)
+                    daily("下载", "arrow.down.left", workspace.trafficToday.download, Workbench.verified)
+                }
+                Divider()
+                if let free = workspace.availableBytes {
+                    detail("云盘可用", WorkspaceFormat.bytes(free))
+                } else { detail("云端连接", model.connectionHealth.title) }
                 detail("访达位置", model.finderNeedsRepair ? "需要修复" : (model.nativeFinderEnabled ? "已启用" : "未启用"))
                 detail("最近检查", model.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "尚未检查")
                 detail("闲置下载", model.savedFinderCacheHours == 24 ? "保留 24 小时" : "保留 \(model.savedFinderCacheHours / 24) 天")
@@ -429,10 +419,17 @@ import SwiftUI
                     detail("保留与保护", WorkspaceFormat.bytes(usage.heldBytes + usage.protectedBytes))
                 }
             }
-            .padding(11).background(Workbench.inset, in: RoundedRectangle(cornerRadius: 12))
+            .padding(14).mochiPaper(cornerRadius: 15)
         }
     }
 
+    private func daily(_ label: String, _ icon: String, _ bytes: Int64, _ tint: Color) -> some View {
+        VStack(alignment:.leading, spacing:4) {
+            Label(label, systemImage:icon).font(Workbench.meta).foregroundStyle(tint)
+            Text(WorkspaceFormat.bytes(bytes)).monospacedDigit().font(.system(size:17,weight:.medium,design:.rounded))
+                .lineLimit(1).minimumScaleFactor(0.75)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
     private func detail(_ label: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             Text(label).foregroundStyle(Workbench.stone).layoutPriority(1)
@@ -440,22 +437,5 @@ import SwiftUI
             Text(value).monospacedDigit().foregroundStyle(Workbench.ink).lineLimit(1)
         }
         .font(Workbench.note)
-    }
-}
-
-/// Outlines the small index tab behind the paper cover. Its width follows the live status text.
-private struct FolderIndexTab: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width, h = rect.height
-        var path = Path()
-        path.move(to: CGPoint(x: 0, y: h))
-        path.addLine(to: CGPoint(x: 0, y: 8))
-        path.addQuadCurve(to: CGPoint(x: 8, y: 0), control: .zero)
-        path.addLine(to: CGPoint(x: w - 22, y: 0))
-        path.addQuadCurve(to: CGPoint(x: w - 14, y: 6), control: CGPoint(x: w - 17, y: 0))
-        path.addLine(to: CGPoint(x: w - 5, y: h - 4))
-        path.addQuadCurve(to: CGPoint(x: w, y: h), control: CGPoint(x: w - 3, y: h))
-        path.closeSubpath()
-        return path
     }
 }

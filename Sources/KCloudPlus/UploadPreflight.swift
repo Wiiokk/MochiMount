@@ -89,6 +89,24 @@ struct DropReviewItem: Identifiable {
     var additionalIssueCount = 0
     var fileCount = 0
     var bytes: Int64 = 0
+    var ignoredCount = 0
+    var emptyFileCount = 0
+    var tempFiles = Set<String>()
+    var omitTemporary = false
+    var deepPaths = 0
+    var suspectedDuplicates = 0
+    var excludedFiles: Set<String> {
+        guard omitTemporary else { return [] }
+        return tempFiles
+    }
+    var warnings: [String] {
+        var lines = [String]()
+        if emptyFileCount > 0 { lines.append("空文件 \(emptyFileCount)") }
+        if deepPaths > 0 { lines.append("长路径 \(deepPaths)") }
+        if suspectedDuplicates > 0 { lines.append("同名同大小 \(suspectedDuplicates)") }
+        if !tempFiles.isEmpty { lines.append((omitTemporary ? "跳过临时文件 " : "疑似临时文件 ") + String(tempFiles.count)) }
+        return lines
+    }
     var selected = true
     var existingFolderName: String?
     var existingFolderIdentity: DropDirectory.Identity?
@@ -115,6 +133,26 @@ struct UploadPreflight {
     fileprivate let directoryIdentity: DropDirectory.Identity
     let existingNames: Set<String>
     var items: [DropReviewItem]
+
+    var plannedBytes: Int64 {
+        var count: Int64 = 0
+        for item in items where item.selected && item.canSelect {
+            let omit = item.excludedFiles
+            let paths = item.update?.selected.map(\.path) ?? item.stamps.keys.filter { !omit.contains($0) }
+            for path in paths {
+                guard let stamp = item.stamps[path], stamp.isFile else { continue }
+                let sum = count.addingReportingOverflow(stamp.bytes)
+                count = sum.overflow ? Int64.max : sum.partialValue
+            }
+        }
+        return count
+    }
+
+    static func temporary(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == ".ds_store" || lower.hasPrefix("~$") || lower.hasPrefix(".~lock.") ||
+            lower.hasPrefix("._") || [".tmp", ".crdownload", ".download", ".part"].contains { lower.hasSuffix($0) }
+    }
 
     static func nameKey(_ name: String) -> String {
         name.precomposedStringWithCanonicalMapping.lowercased()
@@ -234,17 +272,31 @@ struct UploadPreflight {
                     directoryIdentity: directory.identity, existingNames: existing, items: rows)
     }
 
-    private static func snapshot(_ source: URL, endpoint: URL, into row: inout DropReviewItem) throws {
+    static func snapshot(_ source: URL, endpoint: URL, into row: inout DropReviewItem,
+                         excluding: ((String) -> Bool)? = nil) throws {
+        var candidates = Set<String>()
         var pending: [(url: URL, relative: String)] = [(source, "")]
         while let (file, relative) = pending.popLast() {
             try Task.checkCancellation()
             do {
+                if !relative.isEmpty, excluding?(relative) == true {
+                    row.ignoredCount += 1
+                    continue
+                }
                 let stamp = try DropSourceStamp(file)
                 row.stamps[relative] = stamp
                 guard stamp.isFile || stamp.isDirectory else {
                     throw CloudFailure("符号链接或特殊文件，请先在访达打包。")
                 }
-                if stamp.isFile { row.fileCount += 1; row.bytes += stamp.bytes }
+                if stamp.isFile {
+                    row.fileCount += 1
+                    let sum = row.bytes.addingReportingOverflow(stamp.bytes)
+                    row.bytes = sum.overflow ? Int64.max : sum.partialValue
+                    if stamp.bytes == 0 { row.emptyFileCount += 1 }
+                    if temporary(file.lastPathComponent) { row.tempFiles.insert(relative) }
+                    if !candidates.insert(nameKey(file.lastPathComponent) + "/" + String(stamp.bytes)).inserted { row.suspectedDuplicates += 1 }
+                }
+                if relative.utf8.count > 800 { row.deepPaths += 1 }
                 if !relative.isEmpty, let problem = nameError(file.lastPathComponent, endpoint: endpoint) {
                     if row.issues.count < 100 { row.issues.append(.init(file: file, reason: problem, nameOnly: true)) }
                     else { row.additionalIssueCount += 1 }
@@ -292,7 +344,7 @@ struct UploadPreflight {
         try Task.checkCancellation()
         guard item.update == nil, item.canSelect, let approved = items.first(where: { $0.id == item.id }), approved.selected,
               approved.name == item.name, approved.source == item.source, approved.stamps == item.stamps,
-              approved.renames == item.renames, nameProblem(for: approved) == nil else { throw CloudFailure("请重新检查投递项目和目标名称。") }
+              approved.renames == item.renames, approved.excludedFiles == item.excludedFiles, nameProblem(for: approved) == nil else { throw CloudFailure("请重新检查投递项目和目标名称。") }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("MochiMount-Drop-" + UUID().uuidString, isDirectory: true)
         guard !temp.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with:
                 item.source.resolvingSymlinksInPath().standardizedFileURL.pathComponents) else {
@@ -334,6 +386,12 @@ struct UploadPreflight {
             guard let actual = copied.stamps[item.mapped(path)] else { return false }
             return actual.isDirectory == expected.isDirectory && (expected.isDirectory || actual.bytes == expected.bytes)
         }) else { throw changed }
+        for path in item.excludedFiles {
+            guard !path.isEmpty, item.stamps[path]?.isFile == true, Self.temporary((path as NSString).lastPathComponent) else { throw changed }
+            let target = staged.appendingPathComponent(item.mapped(path))
+            let parent = try DropDirectory(root: staged, destination: target.deletingLastPathComponent())
+            guard unlinkat(parent.descriptor, target.lastPathComponent, 0) == 0 else { throw DropDirectory.systemError() }
+        }
         try await validate()
         try Task.checkCancellation()
         current = DropReviewItem(source: item.source, name: item.name)

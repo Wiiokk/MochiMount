@@ -171,7 +171,7 @@ enum ProtectedJournalPackage {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label(importing ? "导入恢复记录" : "导出加密记录", systemImage: "lock.doc").font(Workbench.title)
-            Text(importing ? "仅向相同账号和授权目录补充缺失的保护规则和未到期记录。导入会回读云端副本，建议连接 Wi-Fi。"
+            Text(importing ? "仅合并相同账号和授权目录的规则及有效记录。导入会回读副本。到期和清理仍由原 Mac 管理，期限为导出时快照。"
                  : "包含保护规则及可恢复项目的索引，不含文件内容或账号密码。请单独保管口令，遗失后无法解密。")
                 .font(Workbench.note).foregroundStyle(Workbench.stone).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
             SecureField("恢复口令（至少 10 个字符）", text: $password)
@@ -188,5 +188,137 @@ enum ProtectedJournalPackage {
                 .disabled(password.count < 10 || (!importing && confirm != password))
             }
         }.padding(22).frame(width: 400).background(Workbench.background)
+    }
+}
+
+// A SwiftUI drawing keeps the dial sharp on non-Retina monitors and in high contrast.
+private struct VaultDial: View {
+    let held: Bool
+    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.colorSchemeContrast) private var contrast
+    private var accent: Color { held ? Workbench.warning : Workbench.verified }
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(LinearGradient(colors: [Workbench.binder, Workbench.sand],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay(RoundedRectangle(cornerRadius: 13).stroke(Workbench.border))
+            Circle().fill(Workbench.inset).padding(6)
+                .shadow(color: .black.opacity(0.16), radius: 1, y: 1)
+            ZStack {
+                ForEach(0..<24, id: \.self) { tick in
+                    Capsule().fill(tick % 6 == 0 ? accent : Workbench.stone.opacity(contrast == .increased ? 1 : 0.56))
+                        .frame(width: tick % 6 == 0 ? 2 : 1, height: tick % 6 == 0 ? 4 : 2)
+                        .offset(y: -16).rotationEffect(.degrees(Double(tick) * 15))
+                }
+            }.rotationEffect(.degrees(held ? 0 : 36)).animation(still ? nil : .smooth(duration: 0.4), value: held)
+            Circle().fill(accent.opacity(0.10)).padding(14)
+            Image(systemName: held ? "lock.fill" : "checkmark.shield.fill")
+                .font(.system(size: 15, weight: .medium)).foregroundStyle(accent)
+                .contentTransition(still ? .identity : .symbolEffect(.replace))
+        }.frame(width: 52, height: 52).accessibilityHidden(true)
+    }
+}
+
+struct VaultSafetyPanel: View {
+    let state: FinderTrashSnapshot
+    let readOnly: Bool
+    let action: (FinderTrashRequest) -> Void
+    @ViewState private var review: FinderSafetyHold?
+    @ViewState private var more = false
+
+    var body: some View {
+        let hold = state.safetyHold
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                VaultDial(held: hold != nil || readOnly)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(hold == nil ? (readOnly ? "只读连接" : "访达写入保护") : "访达写入已暂停")
+                        .font(Workbench.title).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
+                    Text(hold?.reason ?? "覆盖时暂存旧版，回读新版后核对 SHA-256。")
+                        .font(Workbench.note).foregroundStyle(hold == nil ? Workbench.stone : Workbench.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if let hold {
+                    Button("复核并恢复…") { review = hold }.buttonStyle(MochiButtonStyle()).disabled(readOnly)
+                } else if !readOnly {
+                    Button { action(.init(action: .pauseWrites)) } label: {
+                        Label("暂停访达写入", systemImage: "lock")
+                    }.mochiSecondaryControl().fixedSize()
+                }
+            }
+            if let hold {
+                if !hold.path.isEmpty {
+                    Text("123云盘 / " + hold.path.joined(separator: " / ")).font(Workbench.label)
+                        .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                }
+                Text(hold.date.formatted() + (hold.count > 1 ? " · \(hold.count) 项" : "") +
+                     " · 新的访达写入已暂停，进行中的操作仍可能完成。")
+                    .font(Workbench.note).foregroundStyle(Workbench.warning).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            DisclosureGroup(isExpanded: $more) {
+                Text("60 秒内删除或覆盖达到 30 个不同路径、变更 8 个扩展名、删除一层内含 30 项以上的目录，或以空文件替换非空文件时，暂停后续访达写入。已经完成的操作不会自动撤回。仅限这台 Mac，无法拦截网页或其他设备。")
+                    .font(Workbench.note).foregroundStyle(Workbench.stone).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 5)
+            } label: {
+                Text("哪些操作会被拦下？").font(Workbench.label)
+            }
+            if state.items.contains(where: { $0.managedElsewhere == true }) {
+                Label("导入记录由原 Mac 管理到期和清理，期限为导出时快照。请及时另存重要副本。", systemImage: "macbook")
+                    .font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).mochiPaper(cornerRadius: 16)
+        .alert("恢复这台 Mac 的访达写入？", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } }),
+               presenting: review) { hold in
+            Button("保持暂停", role: .cancel) {}
+            Button("仅恢复写入") { action(.init(action: .resumeWrites, id: hold.id)) }
+            if hold.singleException {
+                Button("恢复并允许本次操作", role: .destructive) {
+                    action(.init(action: .resumeWrites, id: hold.id, allowOnce: true))
+                }
+            }
+        } message: { hold in
+            let subject = hold.path.isEmpty ? "" : "“" + hold.path.joined(separator: "/") + "”\n"
+            let reason = hold.singleException
+                ? "仅恢复写入会继续拦截此操作。允许本次操作后，可在 60 秒内对同一路径重试一次。"
+                : "恢复后，访达可能继续提交原队列中的任务。请先核对本机与云端的改动。"
+            Text(subject + hold.reason + "。\n" + reason)
+        }
+    }
+}
+
+struct ArchiveVersionComparison: View {
+    let first: FinderTrashItem
+    let second: FinderTrashItem
+
+    static func difference(_ older: FinderTrashItem, _ newer: FinderTrashItem) -> String {
+        guard let a = older.bytes, let b = newer.bytes, a >= 0, b >= 0 else { return "大小未知" }
+        guard a != b else { return "大小相同" }
+        return (b > a ? "增加 " : "减少 ") + WorkspaceFormat.bytes(max(a,b) - min(a,b))
+    }
+
+    var body: some View {
+        let same = first.digest != nil && first.digest == second.digest
+        let complete = first.digest != nil && second.digest != nil
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(complete ? (same ? "内容相同" : "内容不同") : "缺少指纹", systemImage: "arrow.left.arrow.right")
+                    .font(Workbench.label).foregroundStyle(same ? Workbench.verified : Workbench.ink)
+                Spacer()
+                Text(Self.difference(second, first)).font(Workbench.note.monospacedDigit()).foregroundStyle(Workbench.stone)
+            }
+            Divider()
+            ForEach([first,second]) { row in
+                let digest = row.digest?.map { String(format: "%02x", $0) }.joined() ?? "—"
+                HStack {
+                    Text(row.deleted.formatted()).font(Workbench.note.monospacedDigit())
+                    Spacer()
+                    Text(String(digest.prefix(16))).font(Workbench.note.monospaced()).textSelection(.enabled).help(digest)
+                }
+            }
+            Text("按归档时的 SHA-256 比对。快速查看或另存时会完整回读并复核。")
+                .font(Workbench.meta).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
+        }.padding(14).frame(maxWidth: .infinity, alignment: .leading).mochiPaper()
     }
 }

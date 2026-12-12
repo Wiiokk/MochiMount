@@ -140,12 +140,18 @@ struct IndexHit: Codable, Identifiable, Equatable, Sendable {
     let directory: Bool
     let size: Int64?
     let modified: Date?
+    var finderID: String?
+    var downloaded: Bool?
+    var held: Bool?
+    var pending: Bool?
+    var fromListing: Bool?
+    var etag: String?
     var id: String { parts.joined(separator: "/") }
     var name: String { parts.last ?? "" }
     var visible: Bool {
         !parts.isEmpty && !parts.contains { part in
             part.isEmpty || part == "." || part == ".." || part.contains("/") || part.contains("\0") ||
-            part.hasPrefix("MochiMount-回收区-") || part.hasPrefix(".kcloud-")
+            part.hasPrefix("MochiMount-回收区-") || part.hasPrefix("MochiMount-Recovery-") || part.hasPrefix(".kcloud-")
         }
     }
 }

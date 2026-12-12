@@ -150,6 +150,8 @@ enum ProviderCacheDisk {
                 }
                 if maintain, group == .reclaimable, bytes > 0, allocations[item.itemIdentifier] == nil,
                    pressure || candidate.accessed < Date().addingTimeInterval(-3600) {
+                    if !pressure, let smart = policy.smart, smart.extendFrequent,
+                       try store.recentUsage(item.itemIdentifier).count >= 3 { continue }
                     candidates.append(candidate)
                     allocations[item.itemIdentifier] = bytes
                 }

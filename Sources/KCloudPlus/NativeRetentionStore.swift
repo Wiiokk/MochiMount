@@ -13,6 +13,11 @@ struct NativeRetentionStore {
         var name: String?
         var isDirectory: Bool?
         var keepUntil: Date?
+        var recent: [Date]?
+
+        func accesses(at now: Date) -> [Date] {
+            (recent ?? []).filter { now.timeIntervalSince($0) >= 0 && now.timeIntervalSince($0) < 7 * 86400 }
+        }
 
         func isHeld(at now: Date) -> Bool { pinned || (keepUntil.map { $0 > now } ?? false) }
     }
@@ -156,11 +161,22 @@ struct NativeRetentionStore {
         return id == .rootContainer ? .downloadLazily : .inherited
     }
     func recordAccess(_ id: NSFileProviderItemIdentifier) { try? set(id, pinned: nil) }
+    func recentUsage(_ id: NSFileProviderItemIdentifier) throws -> (last: Date?, count: Int) {
+        try Self.lock.withLock {
+            let saved = try readRecord(id)
+            return (saved?.accessed, saved?.accesses(at: clock()).count ?? 0)
+        }
+    }
     func set(_ id: NSFileProviderItemIdentifier, pinned: Bool?, name: String? = nil, isDirectory: Bool? = nil) throws {
         try Self.lock.withLock {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             var item = try readRecord(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
             item.accessed = clock()
+            if pinned == nil {
+                var times = item.accesses(at: item.accessed)
+                if times.last.map({ item.accessed.timeIntervalSince($0) >= 1800 }) ?? true { times.append(item.accessed) }
+                item.recent = Array(times.suffix(24))
+            }
             if let pinned { item.pinned = pinned; if pinned { item.keepUntil = nil } }
             if let name { item.name = name }
             if let isDirectory { item.isDirectory = isDirectory }
@@ -225,12 +241,16 @@ struct NativeRetentionStore {
         if let previous { removeIfUnchanged(previous) }
     }
 
-    func prune(before cutoff: Date, ancestors: (NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier],
+    func prune(before cutoff: Date, maxAgeHours: Int? = nil, ancestors: (NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier],
                visibleURL: (NSFileProviderItemIdentifier) async throws -> URL,
                evict: (NSFileProviderItemIdentifier) async throws -> Void,
                download: (NSFileProviderItemIdentifier) async throws -> Void) async {
         guard !Task.isCancelled else { return }
-        for old in expired(before: cutoff) {
+        guard let initial = try? storagePolicy() else { return }
+        let smart = initial.smart
+        let now = clock()
+        let scanCutoff = smart == nil || maxAgeHours == nil ? cutoff : max(cutoff, now.addingTimeInterval(-21600))
+        for old in expired(before: scanCutoff) {
             guard !Task.isCancelled else { return }
             let id = NSFileProviderItemIdentifier(old.identifier)
             do {
@@ -247,7 +267,13 @@ struct NativeRetentionStore {
                 if (state.st_flags & UInt32(SF_DATALESS)) != 0 { removeIfUnchanged(old); continue }
                 let access = state.st_atimespec
                 let read = Date(timeIntervalSince1970: Double(access.tv_sec) + Double(access.tv_nsec) / 1_000_000_000)
-                guard read < cutoff, stillEvictable(old, ancestors: try ancestors(id)) else { continue }
+                var effective = cutoff
+                if let smart, let maxAgeHours {
+                    let hours = smart.hours(name: url.lastPathComponent, fallback: maxAgeHours, frequent: old.accesses(at: now).count >= 3)
+                    effective = now.addingTimeInterval(-Double(hours) * 3600)
+                }
+                guard max(read, old.accessed) < effective, try storagePolicy() == initial,
+                      stillEvictable(old, ancestors: try ancestors(id)) else { continue }
                 try Task.checkCancellation()
                 try await evict(id)
                 if try ancestors(id).contains(where: isPinned) {

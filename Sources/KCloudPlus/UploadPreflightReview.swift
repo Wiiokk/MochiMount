@@ -31,6 +31,8 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
     @Published private(set) var updatedCount = 0
     @Published private(set) var createdDirectoryCount = 0
     @Published var keepProofs = false
+    @Published var estimatedMB = 10
+    @Published var freeBytes: Int64?
     @Published private(set) var reportID: UUID?
     let destination: URL
     let domainRoot: URL
@@ -76,6 +78,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         task = Task {
             do {
                 let endpoint = try workspace.dropEndpoint(account: account)
+                freeBytes = CacheDiskPressure.available(at: FileManager.default.temporaryDirectory)
                 plan = try await UploadPreflight.inspect(sources: sources, destination: destination, root: domainRoot, endpoint: endpoint)
                 try Task.checkCancellation()
                 phase = .review
@@ -123,6 +126,11 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         plan?.items[index].selected = selected
     }
 
+    func omitTemporary(_ value: Bool, for id: UUID) {
+        guard let i = plan?.items.firstIndex(where: { $0.id == id }) else { return }
+        plan?.items[i].omitTemporary = value
+    }
+
     func showDifferences(_ id: UUID) {
         guard phase == .review, let plan, let i = plan.items.firstIndex(where: { $0.id == id }),
               let name = plan.items[i].existingFolderName else { return }
@@ -157,7 +165,10 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         guard !comparisonBusy, let index = plan?.items.firstIndex(where: { $0.id == differenceID }) else { return }
         if !keep { plan?.items[index].update = nil }
         if keep, plan?.items[index].update?.selected.isEmpty == true { plan?.items[index].selected = false }
-        if keep, plan?.items[index].update?.selected.isEmpty == false { plan?.items[index].selected = true }
+        if keep, plan?.items[index].update?.selected.isEmpty == false {
+            plan?.items[index].selected = true
+            plan?.items[index].omitTemporary = false
+        }
         phase = .review
         differenceID = nil
         comparisonError = nil
@@ -201,6 +212,8 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
             var submitted = Set<UUID>()
             do {
                 try await workspace.validateDropDomain(account: account, root: domainRoot)
+                let protection = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
+                guard protection.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                 detail = keepProofs ? "正在计算本机内容指纹…" : "正在记录文件与空目录…"
                 let record = try await DeliveryManifest.prepare(plan, account: account, batch: batch, hashContents: keepProofs)
                 try await DeliveryArchive.shared.save(record)
@@ -220,6 +233,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                             }
                             await ProviderRecovery.recover(c, authorize: authorize)
                             let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
+                            guard rules.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                             guard try BrowserSafety.relative(update.root.url, endpoint: c.endpoint).first != rules.reservedDirectory else {
                                 throw CloudFailure("不能覆盖云端恢复区。")
                             }
@@ -228,6 +242,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                             }, completed: { result in
                                 let folder = self.destination.appendingPathComponent(row.outputName, isDirectory: true)
                                 if !self.updatedFolders.contains(folder) { self.updatedFolders.append(folder) }
+                                var contentChecked = false
                                 switch result {
                                 case .directory: self.createdDirectoryCount += 1
                                 case .file(let path, let entry, let proof):
@@ -235,16 +250,28 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                                     do {
                                         let relative = try BrowserSafety.relative(entry.url, endpoint: c.endpoint)
                                         let checked = update.entries.first(where: { $0.path == path })?.kind == .changed || rules.requiresVerification(relative)
+                                        contentChecked = checked
                                         try self.workspace.recordFolderUpdate(entry, proof: proof, batch: batch, account: self.account, verified: checked)
                                     }
                                     catch { self.errors.append(path + " 已提交，但保存上传指纹失败。") }
+                                }
+                                manifest?.acknowledge(result, parent: row.id, verified: contentChecked)
+                                if let saved = manifest {
+                                    do { try await DeliveryArchive.shared.save(saved) }
+                                    catch { self.errors.append("无法保存增量提交检查点。") }
                                 }
                             }, report: { self.errors.append($0) })
                         } else {
                             let url = try await plan.deliver(row) { [self] in
                                 try await workspace.validateDropDomain(account: account, root: domainRoot)
+                                let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
+                                guard rules.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                                let path = try DropDestinations.components(of: plan.destination, in: domainRoot) + [row.outputName]
+                                guard path.first != rules.reservedDirectory else { throw DAVFileError.invalidPath }
                             }
                             delivered.append(url)
+                            manifest?.markSubmitted([row.id])
+                            if let saved = manifest { try await DeliveryArchive.shared.save(saved) }
                         }
                         if priorFailures == errors.count { submitted.insert(row.id) }
                     } catch is CancellationError { throw CancellationError() }
@@ -362,7 +389,7 @@ private struct UploadPreflightReview: View {
             .help(folders.joined(separator: " › "))
             Spacer(minLength: 6)
             if let plan = session.plan, session.phase == .review {
-                let bytes = plan.items.reduce(Int64(0)) { $0 + $1.bytes }
+                let bytes = plan.plannedBytes
                 VStack(alignment: .trailing, spacing: 4) {
                     Text("已检查 \(plan.items.count) 项").font(.callout.weight(.medium))
                     Text(WorkspaceFormat.bytes(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -371,6 +398,25 @@ private struct UploadPreflightReview: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
         .background(Workbench.sand.opacity(scheme == .dark ? 0.28 : 0.34))
+    }
+
+    private func estimate(_ plan: UploadPreflight) -> some View {
+        let planned = plan.plannedBytes
+        let seconds = Double(planned) / Double(session.estimatedMB * 1_000_000)
+        return HStack(spacing: 8) {
+            Menu {
+                ForEach([1, 2, 5, 10, 20, 50, 100], id: \.self) { value in
+                    Button("\(value) MB/s") { session.estimatedMB = value }
+                }
+            } label: { Text("按 \(session.estimatedMB) MB/s") }
+                .menuStyle(.borderlessButton).fixedSize().help("按所选网络速率估算上传用时，不含排队和回读")
+            Text("约 " + (seconds < 1 ? "1 秒内" : (TransferReadout.eta(seconds) ?? "较长时间"))).monospacedDigit()
+            Spacer(minLength: 2)
+            if let available = session.freeBytes {
+                Text("本机可用 " + WorkspaceFormat.bytes(available)).foregroundStyle(available < planned ? Workbench.warning : Workbench.stone)
+                    .help(available < planned ? "可用空间小于所选总量。请确认能容纳投递暂存副本。" : "投递会先生成本机暂存副本。")
+            }
+        }.font(Workbench.meta).foregroundStyle(Workbench.stone).padding(.horizontal, 16).padding(.bottom, 9)
     }
 
     @ViewBuilder private var phaseContent: some View {
@@ -390,6 +436,7 @@ private struct UploadPreflightReview: View {
                     Button("修正名称") { session.plan?.repairNames() }.mochiSecondaryControl()
                         .help("修正非法字符和重名，只调整投递副本。")
                 }.font(Workbench.note).padding(.horizontal, 16).padding(.vertical, 9)
+                estimate(plan)
                 Divider()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -492,6 +539,15 @@ private struct UploadPreflightReview: View {
                         Text(row.isDirectory ? "\(row.fileCount) 个文件" : WorkspaceFormat.bytes(row.bytes))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                     }
+                }
+                if !row.warnings.isEmpty {
+                    Label(row.warnings.joined(separator: "  ·  "), systemImage: "exclamationmark.circle")
+                        .font(Workbench.note).foregroundStyle(Workbench.warning).fixedSize(horizontal: false, vertical: true)
+                }
+                if !row.tempFiles.isEmpty, row.isDirectory, row.update == nil, row.selected {
+                    Toggle("仅在投递副本中排除临时文件", isOn: Binding(get: { row.omitTemporary }, set: { session.omitTemporary($0, for: row.id) }))
+                        .toggleStyle(.checkbox).font(Workbench.note)
+                        .help(row.tempFiles.sorted().prefix(15).joined(separator: "\n"))
                 }
                 if let name = row.existingFolderName, row.canSelect {
                     Button(row.update == nil ? "比较并更新已有文件夹…" : "查看投递差异…") { session.showDifferences(row.id) }

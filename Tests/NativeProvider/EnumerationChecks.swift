@@ -36,6 +36,26 @@ import Foundation
         let folder = try index.isKnownFile(ids[0].0)
         precondition(file && !folder)
         let selectedFolder = ids[0].0
+        for chosen in [firstChild.0, selectedFolder] {
+            let inspect = try index.issueVerification(for: chosen, purpose: "fileinfo")
+            let target = try index.consumeVerification(inspect, endpoint: endpoint)
+            precondition(target.purpose == "fileinfo" && target.itemID == chosen.rawValue)
+            do { _ = try index.consumeVerification(inspect, endpoint: endpoint); fatalError("inspection ticket replayed") } catch { }
+        }
+        let huge = NativeProviderIndex(account: "search-fixture", base: base)
+        let fixture = (0..<10_113).map { entry(endpoint.appendingPathComponent("资料 + \($0).pdf"), folder: false) }
+        _ = try huge.remember(fixture, endpoint: endpoint)
+        var cursor = ""
+        var seenPages = Set<String>()
+        while true {
+            let page = try huge.searchPage(after: cursor)
+            guard let last = page.last else { break }
+            precondition(page.count <= 256 && last.1 != cursor)
+            for (_, path, _) in page { precondition(seenPages.insert(path).inserted) }
+            cursor = last.1
+        }
+        precondition(seenPages.count == fixture.count)
+        print("Finder file and folder information tickets, 10113 paged metadata items verified")
         let scanTicket = try index.issueVerification(for: selectedFolder, purpose: "scanfolder")
         let scanTarget = try index.consumeVerification(scanTicket, endpoint: endpoint)
         precondition(scanTarget.purpose == "scanfolder")
@@ -55,6 +75,20 @@ import Foundation
         try checkIndex.relocate(stableID, to: moved, endpoint: endpoint)
         do { _ = try otherAccount.consumeVerification(ticket, endpoint: endpoint); fatalError("ticket crossed accounts") } catch { }
         let reopenedIndex = NativeProviderIndex(account: "verification", base: base)
+        let v1 = Data([1]), v2 = Data([2]), v3 = Data([3])
+        try checkIndex.rememberRename(stableID, at: moved, endpoint: endpoint, from: v1, to: v2, now: when)
+        func follows(_ idx: NativeProviderIndex, _ path: URL, _ from: Data, _ live: Data, seconds: Double = 1) throws -> Bool {
+            try idx.followsRename(stableID, at: path, endpoint: endpoint, base: from, live: live, now: when.addingTimeInterval(seconds))
+        }
+        let accepted = try follows(reopenedIndex, moved, v1, v2)
+        let stale = try follows(checkIndex, moved, v1, v3)
+        let elsewhere = try follows(checkIndex, original.url, v1, v2)
+        let expiredRename = try follows(checkIndex, moved, v1, v2, seconds: 901)
+        let cross = try follows(otherAccount, moved, v1, v2)
+        precondition(accepted && !stale && !elsewhere && !expiredRename && !cross)
+        try reopenedIndex.recordUpload(proof, for: stableID)
+        let afterEdit = try follows(checkIndex, moved, v1, v2)
+        precondition(!afterEdit)
         let target = try reopenedIndex.consumeVerification(ticket, endpoint: endpoint)
         precondition(target.remote == moved && target.previousPath == original.url && target.baseline?.fingerprint == proof)
         do { _ = try checkIndex.consumeVerification(ticket, endpoint: endpoint); fatalError("ticket replayed") } catch { }

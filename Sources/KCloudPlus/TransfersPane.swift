@@ -51,7 +51,7 @@ enum TransferReadout {
             if fraction(job) == 1 { return job.isUpload ? "等待服务端确认" : "正在完成下载" }
             return job.isUpload ? "正在上传" : "正在下载"
         case .queued:
-            if let date = job.notBefore, date > Date() { return "定时 · " + date.formatted(date: .omitted, time: .shortened) }
+            if let date = job.notBefore, date > Date() { return (job.frozen == true ? "已锁定 · " : "定时 · ") + date.formatted(date: .omitted, time: .shortened) }
             return "等待中"
         case .paused: return "已暂停"
         case .succeeded: return job.reviewTitle ?? (job.isFolderTransfer ? "文件夹已处理" : "已完成")
@@ -415,6 +415,11 @@ struct TransferMeter: View {
     var body: some View {
         GeometryReader { size in
             VStack(alignment: .leading, spacing: 0) {
+                QueueMessage(workspace: workspace)
+                if workspace.preparingSnapshot || !workspace.schedulingNote.isEmpty {
+                    Label(workspace.preparingSnapshot ? "正在校验并锁定所选版本…" : workspace.schedulingNote, systemImage: "clock")
+                        .font(Workbench.note).foregroundStyle(Workbench.stone).padding(12)
+                }
                 if workspace.activeTransferCount > 0 {
                     TransferInstrument(jobs: workspace.jobs, uploads: workspace.uploadRateHistory,
                                        downloads: workspace.downloadRateHistory, showsChart: size.size.width >= 650,
@@ -441,6 +446,15 @@ struct TransferMeter: View {
                         }.pickerStyle(.segmented).labelsHidden().fixedSize()
                         Spacer()
                         Menu {
+                            if !workspace.unsettled.isEmpty {
+                                if NetworkPolicy.shared.finishing {
+                                    Button("取消完成动作") { NetworkPolicy.shared.finishing = false }
+                                } else {
+                                    Button("传输完成后退出") { NotificationCenter.default.post(name: .init("MochiMountFinishBatch"), object: "quit") }
+                                    Button("传输完成后请求 Mac 睡眠") { NotificationCenter.default.post(name: .init("MochiMountFinishBatch"), object: "sleep") }
+                                }
+                                Divider()
+                            }
                             Button("整包核对…") { DeliveryDesk.show(workspace: workspace) }
                             Button("查看待核对的回执…") { review = true }
                             Button(workspace.hasPanelPause ? "继续应用传输" : "暂停应用传输") { workspace.togglePanelPause() }
@@ -546,6 +560,7 @@ struct TransferMeter: View {
                 row(job, spacious: spacious)
                     .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                     .tag(job.id).id(job.id)
+                    .modifier(QueueDrag(workspace: workspace, job: job))
             }
             .listStyle(.inset)
             .scrollContentBackground(.hidden)
@@ -719,6 +734,9 @@ struct TransferMeter: View {
     }
 
     @ViewBuilder private func actions(for job: CloudTransferItem, inMenu: Bool) -> some View {
+        if inMenu, job.state == .queued, job.isUpload, !job.isFinder {
+            Button("优先上传") { workspace.prioritize(job.id) }
+        }
         if job.state == .queued, let date = job.notBefore, date > Date() {
             Button("立即开始") { workspace.runNow(job.id) }.controlSize(.small).disabled(readOnly)
         }

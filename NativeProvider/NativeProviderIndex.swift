@@ -193,6 +193,41 @@ final class NativeProviderIndex: @unchecked Sendable {
         }
     }
 
+    /// A DAV child can appear before its Finder ID is published. Look it up
+    /// by the current root, never allocate a synthetic ID or follow a stale path.
+    func offlineIDs(root: NSFileProviderItemIdentifier, relative: [String]) throws -> [String: NSFileProviderItemIdentifier] {
+        try database { db in
+            let base = try path(db, id: root)
+            guard !base.isEmpty else { throw DAVFileError.invalidPath }
+            var found: [String: NSFileProviderItemIdentifier] = [:]
+            for begin in stride(from: 0, to: relative.count, by: 250) {
+                try Task.checkCancellation()
+                let batch = relative[begin..<min(relative.count,begin + 250)].filter {
+                    !$0.isEmpty && !$0.split(separator: "/", omittingEmptySubsequences: false).contains { $0.isEmpty || $0 == "." || $0 == ".." }
+                }.map { base + "/" + $0 }
+                guard !batch.isEmpty else { continue }
+                let marks = Array(repeating:"?", count:batch.count).joined(separator:",")
+                for row in try rows(db, "SELECT path,id FROM nodes WHERE entry<>'' AND path IN (" + marks + ")", batch) {
+                    found[String(row[0].dropFirst(base.count + 1))] = NSFileProviderItemIdentifier(row[1])
+                }
+            }
+            return found
+        }
+    }
+
+    /// Keyset pagination avoids loading the entire working set and releases SQLite
+    /// between pages, so a user search never holds a transaction while calling XPC.
+    func searchPage(after path: String, limit: Int = 256) throws -> [(String, String, DAVEntry)] {
+        try database { db in
+            let page = try rows(db, "SELECT id,path,entry FROM nodes WHERE entry<>'' AND path>? ORDER BY path LIMIT ?",
+                                [path, String(min(512, max(1, limit)))])
+            return try page.map { row in
+                try Task.checkCancellation()
+                return (row[0], row[1], try JSONDecoder().decode(DAVEntry.self, from: Data(row[2].utf8)))
+            }
+        }
+    }
+
     func known(endpoint: URL) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
         try database { db in
             let all = try rows(db,"SELECT id,path,entry FROM nodes WHERE entry<>''")
@@ -215,11 +250,43 @@ final class NativeProviderIndex: @unchecked Sendable {
         let sql = """
             CREATE TABLE IF NOT EXISTS uploadIdentity(nodeID TEXT PRIMARY KEY, baseline TEXT, originalPath TEXT, firstMove REAL, lastMove REAL);
             CREATE TRIGGER IF NOT EXISTS discardUploadIdentity AFTER DELETE ON nodes BEGIN DELETE FROM uploadIdentity WHERE nodeID=OLD.id; END;
+            CREATE TABLE IF NOT EXISTS renameReceipt(nodeID TEXT PRIMARY KEY, path TEXT NOT NULL, previous TEXT NOT NULL, current TEXT NOT NULL, stamp REAL NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS discardRenameReceipt AFTER DELETE ON nodes BEGIN DELETE FROM renameReceipt WHERE nodeID=OLD.id; END;
             CREATE TABLE IF NOT EXISTS verifyTickets(token TEXT PRIMARY KEY, nodeID TEXT NOT NULL, issued REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS folderTicketPurpose(token TEXT PRIMARY KEY, purpose TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS discardFolderPurpose AFTER DELETE ON verifyTickets BEGIN DELETE FROM folderTicketPurpose WHERE token=OLD.token; END;
             """
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw storageError }
+    }
+
+    // A DAV MOVE changes the ETag and timestamps on 123. A second structural
+    // change can arrive against Finder's pre-MOVE content version. Only bridge
+    // the precise version pair issued by this Mac, for this id and this path.
+    func rememberRename(_ id: NSFileProviderItemIdentifier, at url: URL, endpoint: URL,
+                        from previous: Data, to current: Data, now: Date = Date()) throws {
+        try database { db in
+            try verificationTables(db)
+            let name = try key(url, endpoint: endpoint)
+            guard !name.isEmpty, try path(db, id: id) == name else { throw DAVFileError.stale }
+            _ = try rows(db, "DELETE FROM renameReceipt WHERE stamp < ? OR nodeID=?",
+                         [String(now.timeIntervalSince1970 - 900), id.rawValue])
+            _ = try rows(db, "INSERT INTO renameReceipt(nodeID,path,previous,current,stamp) VALUES(?,?,?,?,?)",
+                         [id.rawValue, name, previous.base64EncodedString(), current.base64EncodedString(), String(now.timeIntervalSince1970)])
+        }
+    }
+    func followsRename(_ id: NSFileProviderItemIdentifier, at url: URL, endpoint: URL,
+                       base: Data, live: Data, now: Date = Date()) throws -> Bool {
+        guard !base.isEmpty, !live.isEmpty, base != live else { return false }
+        return try database { db in
+            try verificationTables(db)
+            let name = try key(url, endpoint: endpoint)
+            let record = try rows(db, """
+                SELECT r.stamp FROM renameReceipt r JOIN nodes n ON n.id=r.nodeID
+                WHERE n.id=? AND n.path=? AND n.path=r.path AND r.previous=? AND r.current=?
+                """, [id.rawValue, name, base.base64EncodedString(), live.base64EncodedString()])
+            guard let value = record.first?.first, let recorded = Double(value) else { return false }
+            return (0...900).contains(now.timeIntervalSince1970 - recorded)
+        }
     }
 
     func recordUpload(_ proof: UploadFingerprint, for id: NSFileProviderItemIdentifier) throws {
@@ -228,6 +295,7 @@ final class NativeProviderIndex: @unchecked Sendable {
         try database { db in
             try verificationTables(db)
             _ = try path(db, id: id)
+            _ = try rows(db, "DELETE FROM renameReceipt WHERE nodeID=?", [id.rawValue])
             _ = try rows(db, "INSERT INTO uploadIdentity(nodeID,baseline) VALUES(?,?) ON CONFLICT(nodeID) DO UPDATE SET baseline=excluded.baseline", [id.rawValue, json])
         }
     }
@@ -269,9 +337,9 @@ final class NativeProviderIndex: @unchecked Sendable {
     func issueVerification(for id: NSFileProviderItemIdentifier, purpose: String = "verify", now: Date = Date()) throws -> UUID {
         try database { db in
             try verificationTables(db)
-            guard ["verify", "watchfolder", "scanfolder", "copypath"].contains(purpose),
+            guard ["verify", "watchfolder", "scanfolder", "copypath", "fileinfo"].contains(purpose),
                   let entry = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first,
-                  try purpose == "copypath" || JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory == (purpose != "verify") else { throw NSFileProviderError(.noSuchItem) }
+                  try ["copypath", "fileinfo"].contains(purpose) || JSONDecoder().decode(DAVEntry.self, from: Data(entry.utf8)).isDirectory == (purpose != "verify") else { throw NSFileProviderError(.noSuchItem) }
             _ = try rows(db, "DELETE FROM verifyTickets WHERE issued < ?", [String(now.addingTimeInterval(-600).timeIntervalSince1970)])
             let token = UUID()
             _ = try rows(db, "INSERT INTO verifyTickets VALUES(?,?,?)", [token.uuidString, id.rawValue, String(now.timeIntervalSince1970)])

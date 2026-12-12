@@ -16,6 +16,8 @@ final class CloudModel: ObservableObject {
     @Published private(set) var directorySummary = "尚未检查"
     @Published private(set) var nativeFinderSummary = "启用后，可在访达的「位置」中打开 123云盘。"
     private var nativeRoot: URL?
+    var finderRoot: URL? { nativeFinderEnabled ? nativeRoot : nil }
+    @Published private(set) var latencyMS: Int?
     private var nativeConfiguredAccount: String?
     private var authorizationAwaitingFinder: String?
     private var activationWatch: Task<Void, Never>?
@@ -467,6 +469,7 @@ final class CloudModel: ObservableObject {
             authorizationFailureDate = nil
         }
         lastCheck = Date()
+        latencyMS = Int(check.latencyMS)
         directorySummary = "授权目录可读 · \(check.latencyMS) ms"
         resolveEvents(.connection)
     }
@@ -544,7 +547,7 @@ final class CloudModel: ObservableObject {
             let name = self.username.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw CloudFailure("请输入 WebDAV 授权页显示的账号。") }
             let old = self.configuration.profile
-            let same = old?.matches(endpoint: url, username: name) == true
+            var same = old?.matches(endpoint: url, username: name) == true
             guard !self.isMounted || same else { throw CloudFailure("切换账号或服务器前，请先停用访达位置。") }
             let supplied = self.password
             let secret: String
@@ -558,6 +561,24 @@ final class CloudModel: ObservableObject {
                 // A rejected replacement password does not invalidate the saved credentials.
                 if same && supplied.isEmpty { self.handleWatchFailure(error); return }
                 throw error
+            }
+            // The same WebDAV account may own several passwords rooted at different directories.
+            if same, let old, !supplied.isEmpty, (try? CredentialStore.read(old.credentialID)) != supplied {
+                let alert = NSAlert()
+                alert.messageText = "这次授权仍指向原来的目录吗？"
+                alert.informativeText = "同一账号的应用密码可能授权不同文件夹。仅在确认原目录未变时沿用待传任务、离线索引和保护设置。暂时无法确认时请取消。"
+                alert.addButton(withTitle: "取消")
+                alert.addButton(withTitle: "仍是原目录")
+                alert.addButton(withTitle: "使用新目录")
+                switch alert.runModal() {
+                case .alertSecondButtonReturn: break
+                case .alertThirdButtonReturn:
+                    guard !self.isMounted && !self.nativeFinderRegistered else {
+                        throw CloudFailure("请先等传输完成并停用访达位置，再选择新目录。")
+                    }
+                    same = false
+                default: return
+                }
             }
             // A password rotation on the same account preserves its offline library and Finder identity.
             let id = (same ? old?.credentialID : nil) ?? UUID().uuidString

@@ -198,6 +198,8 @@ private enum CatalogPrompt: Identifiable {
             }
             Text("定期检查时优先释放较久未使用的普通下载。实际回收由 macOS 决定。")
             Divider()
+            smartRules
+            Divider()
             Text("排除自动清理 · \(policy.exclusions.count) 个目录").font(Workbench.label).foregroundStyle(Workbench.ink)
             Text("展开明细，在「按目录」中添加排除。规则跟随访达项目，显示名称取自添加时。")
             ForEach(policy.exclusions.keys.sorted(), id: \.self) { key in
@@ -211,6 +213,41 @@ private enum CatalogPrompt: Identifiable {
             }
         }.font(Workbench.note).foregroundStyle(Workbench.stone)
             .padding(12).background(Workbench.binder.opacity(0.55), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var smartRules: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("按类型设置闲置保留时间", isOn: Binding(get: { policy.smart != nil },
+                set: { edit(.init(action: .smart, smart: $0 ? SmartCacheRules() : nil)) }))
+                .toggleStyle(.switch).controlSize(.small).font(Workbench.label).foregroundStyle(Workbench.ink)
+            if let smart = policy.smart {
+                smartPicker("视频", icon: "film", key: \.movies, rules: smart)
+                smartPicker("压缩包与磁盘映像", icon: "archivebox", key: \.archives, rules: smart)
+                smartPicker("办公文档与 PDF", icon: "doc.text", key: \.documents, rules: smart)
+                Toggle("近七天打开至少三次，延长到至少七天", isOn: Binding(get: { smart.extendFrequent }, set: { flag in
+                    var value = smart
+                    value.extendFrequent = flag
+                    edit(.init(action: .smart, smart: value))
+                }))
+                Text("按访达报告的使用记录估算，半小时内合并计数。仅影响自动清理，保留项和排除目录优先，磁盘紧张时普通缓存会提前释放。")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.disabled(busy)
+    }
+    private func smartPicker(_ label: String, icon: String, key: WritableKeyPath<SmartCacheRules, Int>, rules: SmartCacheRules) -> some View {
+        HStack {
+            Label(label, systemImage: icon)
+            Spacer()
+            Picker(label, selection: Binding(get: { rules[keyPath:key] }, set: { n in
+                var value = rules
+                value[keyPath:key] = n
+                edit(.init(action: .smart, smart: value))
+            })) {
+                ForEach(SmartCacheRules.intervals, id: \.self) { hours in
+                    Text(hours == 0 ? "跟随全局" : hours < 24 ? "\(hours) 小时" : "\(hours / 24) 天").tag(hours)
+                }
+            }.labelsHidden().frame(width: 122)
+        }
     }
 
     private func edit(_ request: CacheToolRequest) {

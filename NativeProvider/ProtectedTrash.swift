@@ -5,9 +5,13 @@ import Foundation
 /// The journal is private to the extension. Its directory includes the DAV login and domain.
 struct ProtectedTrash {
     enum Failure: LocalizedError {
+        case safety, foreign, invalidReview
         case busy, reserved, displaced, retry, changed, expired, noEntry, parent, occupied, storage, invalidBackup, incompatible, tooLarge
         var errorDescription: String? {
             switch self {
+            case .safety: return "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。"
+            case .foreign: return "导入的副本由原 Mac 管理，请在原 Mac 调整期限或锁定状态。"
+            case .invalidReview: return "待复核的操作已变更，请刷新后重新确认。"
             case .invalidBackup: return "恢复记录无效，或与当前账号和授权目录不匹配。"
             case .incompatible: return "这台 Mac 已在使用其他恢复区。为保留两边的记录，未合并。"
             case .tooLarge: return "记录量超过导入上限。请先处理已到期的项目。"
@@ -40,7 +44,17 @@ struct ProtectedTrash {
         var restoredTo: [String]?
         var storedTag: String?
         var storedBytes: Int64?
-        var expires: Date { deadline ?? deleted.addingTimeInterval(TimeInterval(FinderTrashSnapshot.days) * 86400) }
+        var lockedVersion: Bool?
+        var managedElsewhere: Bool?
+        var unlockedAt: Date?
+        var expires: Date {
+            if versionRule != nil, lockedVersion == true { return .distantFuture }
+            return deadline ?? deleted.addingTimeInterval(TimeInterval(FinderTrashSnapshot.days) * 86400)
+        }
+        var canExtend: Bool {
+            versionRule == nil && phase == .saved && managedElsewhere != true &&
+                expires.addingTimeInterval(7 * 86400) <= deleted.addingTimeInterval(91 * 86400)
+        }
         var slot: String {
             var leaf = source.name
             while leaf.utf8.count > 190 { leaf.removeLast() }
@@ -78,6 +92,95 @@ struct ProtectedTrash {
         try DAVFiles.validateTarget(url, under: endpoint)
         return Array(url.pathComponents.dropFirst(endpoint.pathComponents.count))
     }
+    /// This file is separate from the transaction journal. A short local lock protects
+    /// simultaneous Finder callbacks without waiting on a network operation.
+    private struct SafetyState: Codable {
+        struct Count: Codable {
+            let event: FinderSafetyHold.Event
+            let time: Date
+            let key: Data
+        }
+        struct Approval: Codable {
+            let event: FinderSafetyHold.Event
+            let key: Data
+            let until: Date
+        }
+        var hold: FinderSafetyHold?
+        var pendingKey: Data?
+        var approval: Approval?
+        var events: [Count] = []
+    }
+    private var safetyFile: URL { directory.appendingPathComponent("safety.json") }
+    private func riskState() throws -> SafetyState {
+        do { return try JSONDecoder().decode(SafetyState.self, from: Data(contentsOf: safetyFile)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return SafetyState() }
+        catch { throw Failure.storage }
+    }
+
+    private func updateRisk(_ change: (inout SafetyState) throws -> Void) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.appendingPathComponent("safety.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw Failure.storage }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw Failure.busy }
+        var state = try riskState()
+        try change(&state)
+        try JSONEncoder().encode(state).write(to: safetyFile, options: .atomic)
+    }
+
+    func requireSafeWrite() throws {
+        if try riskState().hold != nil { throw Failure.safety }
+    }
+
+    func checkRisk(_ event: FinderSafetyHold.Event, url: URL, count: Int = 1,
+                   version: String? = nil, at now: Date = Date()) throws {
+        try authorize()
+        let path = try Self.path(url, under: credentials.endpoint)
+        guard !path.isEmpty || event == .pause else { throw DAVFileError.invalidPath }
+        var blocked = false
+        try updateRisk { state in
+            guard state.hold == nil else { throw Failure.safety }
+            let identity = path.joined(separator: "/") + "\u{0}" + (version ?? "") + "\u{0}" + String(count)
+            let key = Data(SHA256.hash(data: Data(identity.utf8)))
+            if let once = state.approval, once.event == event, once.key == key,
+               now <= once.until && once.until.timeIntervalSince(now) <= 60 {
+                state.approval = nil
+                return
+            }
+            state.events.removeAll { $0.time < now.addingTimeInterval(-60) || $0.time > now }
+            let limit: Int
+            switch event {
+            case .remove, .overwrite: limit = 30
+            case .suffix: limit = 8
+            case .pause, .empty, .tree: limit = 1
+            }
+            let token = Data(SHA256.hash(data: Data(path.joined(separator: "/").utf8)))
+            let seen = state.events.filter { $0.event == event }
+            if seen.contains(where: { $0.key == token }) { return }
+            if seen.count + 1 < limit {
+                state.events.append(.init(event: event, time: now, key: token))
+                return
+            }
+            state.hold = FinderSafetyHold(id: UUID(), date: now, event: event, path: path,
+                                          count: event == .tree ? count : seen.count + 1)
+            state.pendingKey = key
+            state.approval = nil
+            blocked = event != .pause
+        }
+        if blocked { throw Failure.safety }
+    }
+
+    func resumeWrites(_ id: UUID, allowOnce: Bool, at now: Date = Date()) throws {
+        try authorize()
+        try updateRisk { state in
+            guard let hold = state.hold, hold.id == id, let key = state.pendingKey else { throw Failure.invalidReview }
+            state = SafetyState()
+            if allowOnce, hold.singleException {
+                state.approval = .init(event: hold.event, key: key, until: now.addingTimeInterval(60))
+            }
+        }
+    }
+
     private func saved() throws -> Journal? {
         do { return try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file)) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
@@ -324,6 +427,11 @@ struct ProtectedTrash {
         try guardUserPath(entry.url)
         let path = try Self.path(entry.url, under: credentials.endpoint)
         guard !path.isEmpty else { throw DAVFileError.invalidPath }
+        if entry.isDirectory && recursive {
+            let size = try await ProviderDAVWrites.childrenForMutation(entry, credentials).count
+            if size >= 30 { try checkRisk(.tree, url: entry.url, count: size, version: entry.etag) }
+        }
+        try checkRisk(.remove, url: entry.url)
         let protected = try await locked { journal in
             try refreshPaths(&journal, lookup: lookup)
             if journal.owned && path.first == journal.vault { throw Failure.reserved }
@@ -354,6 +462,7 @@ struct ProtectedTrash {
                 try await validateSource(current, original: receipt.source, proof: receipt.proof)
                 try Task.checkCancellation()
                 try authorize()
+                try requireSafeWrite()
                 try await DAVFiles.move(current, to: target, credentials: credentials)
             }
             let archived = try await ProviderDAVWrites.require(target, credentials)
@@ -377,7 +486,7 @@ struct ProtectedTrash {
             try save(journal)
             return true
         }
-        if !protected { try await ordinary() }
+        if !protected { try requireSafeWrite(); try await ordinary() }
     }
 
     private func requireEmpty(_ entry: DAVEntry) async throws {
@@ -414,7 +523,12 @@ struct ProtectedTrash {
     func snapshot(rulesOnly: Bool = false, summary: Bool = false, lookup: Lookup = { _ in nil }, at now: Date = Date()) async throws -> FinderTrashSnapshot {
         try await locked { journal in
             try refreshPaths(&journal, lookup: lookup)
-            if rulesOnly { return journal.rules }
+            let hold = try riskState().hold
+            if rulesOnly {
+                var rules = journal.rules
+                rules.safetyHold = hold
+                return rules
+            }
             var items: [FinderTrashItem] = []
             for var r in journal.receipts {
                 var detail: String?
@@ -426,22 +540,25 @@ struct ProtectedTrash {
                     if let retained {
                         journal.receipts.removeAll { $0.id == r.id }
                         if retained { journal.receipts.append(r) }
+                        else if let path = r.restoredTo { try inheritRules(r, at: path, in: &journal) }
                         try save(journal)
                         if !retained { continue }
                     }
                 }
                 if detail != nil { detail = (detail ?? "") + " 云端目录：" + journal.vault }
                 if r.expires <= now, detail == nil {
-                    if r.phase == .awaitingDeletion { detail = "已请求清理，正在等待云端确认。不会重复删除。" }
+                    if r.managedElsewhere == true { detail = "副本已到期，清理由原 Mac 管理。" }
+                    else if r.phase == .awaitingDeletion { detail = "已请求清理，正在等待云端确认。不会重复删除。" }
                     else if let error = r.lastCleanupError { detail = "上次清理未完成。\(error) 将在后续维护时重试。" }
                     else { detail = "已到期，等待云端清理。" }
                 }
                 items.append(.init(id: r.id, path: r.path, directory: r.source.isDirectory, deleted: r.deleted, expires: r.expires,
                                    ready: r.phase == .saved && r.expires > now, detail: detail, bytes: r.storedBytes ?? (r.source.isDirectory ? nil : r.source.size),
-                                   isVersion: r.versionRule != nil, canExtend: r.versionRule == nil && r.expires < now.addingTimeInterval(83 * 86400)))
+                                   isVersion: r.versionRule != nil, canExtend: r.canExtend && r.expires > now,
+                                   lockedVersion: r.lockedVersion, managedElsewhere: r.managedElsewhere, digest: r.proof))
             }
             return FinderTrashSnapshot(folders: journal.folders.sorted { $0.path.joined(separator: "/") < $1.path.joined(separator: "/") },
-                                       items: items.sorted { $0.deleted > $1.deleted }, reservedDirectory: journal.owned ? journal.vault : nil)
+                                       items: items.sorted { $0.deleted > $1.deleted }, reservedDirectory: journal.owned ? journal.vault : nil, safetyHold: hold)
         }
     }
 
@@ -468,7 +585,7 @@ struct ProtectedTrash {
         var budget = Int64(policy.limitGiB) * 1_073_741_824
         let eligible = journal.receipts.indices.filter {
             let row = journal.receipts[$0]
-            return row.phase == .saved && row.versionRule == rule && row.expires > now
+            return row.phase == .saved && row.versionRule == rule && row.expires > now && row.lockedVersion != true && row.managedElsewhere != true
         }.sorted { journal.receipts[$0].deleted > journal.receipts[$1].deleted }
         for i in eligible {
             let row = journal.receipts[i]
@@ -498,7 +615,10 @@ struct ProtectedTrash {
             guard let folder = journal.rules.versionRule(for: path), let policy = folder.history else { return false }
             guard path.first != journal.vault else { throw Failure.reserved }
             try authorize()
-            if let latest = journal.receipts.last(where: { $0.versionRule == folder.id && $0.path == path && $0.phase == .saved && $0.expires > now }),
+            if let latest = journal.receipts.last(where: {
+                $0.versionRule == folder.id && $0.path == path && $0.phase == .saved &&
+                $0.managedElsewhere != true && $0.expires > now
+            }),
                now >= latest.deleted, now.timeIntervalSince(latest.deleted) < 300, try await hasMarker(journal),
                let prior = try await DAVFiles.metadata(at: slot(latest, in: journal), credentials: credentials) {
                 // Never coalesce into a missing or externally altered archive.
@@ -543,9 +663,51 @@ struct ProtectedTrash {
             try authorize()
             guard let i = journal.receipts.firstIndex(where: { $0.id == id }) else { throw Failure.noEntry }
             let item = journal.receipts[i]
-            guard item.versionRule == nil, item.phase == .saved, item.expires > now,
-                  item.expires < now.addingTimeInterval(83 * 86400) else { throw Failure.expired }
+            guard item.managedElsewhere != true else { throw Failure.foreign }
+            guard item.canExtend, item.expires > now else { throw Failure.expired }
             journal.receipts[i].deadline = item.expires.addingTimeInterval(7 * 86400)
+            try save(journal)
+        }
+    }
+
+    // Restoring a folder elsewhere assigns a new Finder identity. Copy rules by path,
+    // retaining the original rules in case the old directory has been recreated.
+    private func inheritRules(_ receipt: Receipt, at destination: [String], in journal: inout Journal) throws {
+        guard receipt.source.isDirectory, destination != receipt.path else { return }
+        var rules = journal.folders.filter { $0.path.starts(with: receipt.path) }
+        if !rules.contains(where: { $0.path == receipt.path }),
+           journal.folders.contains(where: { receipt.path.starts(with: $0.path) }) {
+            rules.append(.init(id: UUID(), item: UUID().uuidString, path: receipt.path,
+                enhancedVerification: journal.rules.requiresVerification(receipt.path),
+                history: journal.rules.versionRule(for: receipt.path)?.history))
+        }
+        for var rule in rules {
+            let source = rule.path
+            rule.path = destination + source.dropFirst(receipt.path.count)
+            rule.enhancedVerification = journal.rules.requiresVerification(source)
+            rule.history = journal.rules.versionRule(for: source)?.history
+            if let i = journal.folders.firstIndex(where: { $0.path == rule.path }) {
+                if rule.enhancedVerification == true { journal.folders[i].enhancedVerification = true }
+                if journal.folders[i].history == nil { journal.folders[i].history = rule.history }
+            } else {
+                try merge([rule], into: &journal)
+            }
+        }
+    }
+
+    func lockVersion(_ id: UUID, locked enabled: Bool, at now: Date = Date()) async throws {
+        try await locked { journal in
+            try authorize()
+            guard let i = journal.receipts.firstIndex(where: { $0.id == id }) else { throw Failure.noEntry }
+            let item = journal.receipts[i]
+            guard item.managedElsewhere != true else { throw Failure.foreign }
+            guard item.phase == .saved, item.versionRule != nil, item.expires > now else { throw Failure.expired }
+            guard (item.lockedVersion == true) != enabled else { return }
+            journal.receipts[i].lockedVersion = enabled
+            if !enabled {
+                journal.receipts[i].unlockedAt = now
+                journal.receipts[i].deadline = max(item.deadline ?? now, now.addingTimeInterval(7 * 86400))
+            }
             try save(journal)
         }
     }
@@ -575,6 +737,7 @@ struct ProtectedTrash {
         try await locked { journal in
             guard let i = journal.receipts.firstIndex(where: { $0.id == id }) else { throw Failure.noEntry }
             let r = journal.receipts[i]
+            guard r.lockedVersion != true else { throw Failure.reserved }
             guard r.expires > now, r.phase == .saved || r.phase == .restoring else { throw Failure.expired }
             guard try await hasMarker(journal) else { throw Failure.displaced }
             try guardUserPath(r.source.url)
@@ -595,6 +758,7 @@ struct ProtectedTrash {
             try guardUserPath(dest)
             if let occupied = try await DAVFiles.metadata(at: dest, credentials: credentials) {
                 if r.phase == .restoring, archived == nil, try await matches(occupied, r) {
+                    try inheritRules(r, at: path, in: &journal)
                     journal.receipts.remove(at: i)
                     try save(journal)
                     return path
@@ -612,6 +776,7 @@ struct ProtectedTrash {
             let restored = try await ProviderDAVWrites.require(dest, credentials)
             guard try await matches(restored, r) else { throw Failure.retry }
             try await confirmRemoval(target)
+            try inheritRules(r, at: path, in: &journal)
             journal.receipts.remove(at: i)
             try save(journal)
             return path
@@ -626,6 +791,7 @@ struct ProtectedTrash {
     // transitions, never for reading the file tree or waiting for a network request.
     func prune(at now: Date = Date(), maxItems: Int = 24) async throws {
         guard maxItems > 0, let journal = try saved(), journal.owned else { return }
+        try requireSafeWrite()
         let fd = open(directory.appendingPathComponent("prune.lock").path,
                       O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw Failure.storage }
@@ -635,14 +801,16 @@ struct ProtectedTrash {
             throw Failure.storage
         }
         let expired = journal.receipts.filter {
-            $0.expires <= now && ($0.phase == .saved || $0.phase == .purging || $0.phase == .awaitingDeletion)
+            $0.managedElsewhere != true && $0.lockedVersion != true && $0.expires <= now && ($0.phase == .saved || $0.phase == .purging || $0.phase == .awaitingDeletion)
         }.sorted { ($0.lastCleanupAttempt ?? .distantPast) < ($1.lastCleanupAttempt ?? .distantPast) }
         for item in expired.prefix(maxItems) {
             try Task.checkCancellation()
+            try requireSafeWrite()
             // Read again inside the lock. A restore could have completed after the initial scan.
             let candidate: Receipt? = try await locked { current in
                 guard current.marker == journal.marker, current.vault == journal.vault, current.owned,
                       let i = current.receipts.firstIndex(where: { $0.id == item.id }),
+                      current.receipts[i].managedElsewhere != true, current.receipts[i].lockedVersion != true,
                       current.receipts[i].phase == item.phase, current.receipts[i].expires <= now else { return nil }
                 current.receipts[i].lastCleanupAttempt = now
                 current.receipts[i].lastCleanupError = nil
@@ -669,11 +837,16 @@ struct ProtectedTrash {
         return tag == receipt.storedTag
     }
 
-    private func updateExpiry(_ r: Receipt, _ change: (inout Receipt) -> Void) async throws {
+    @discardableResult
+    private func updateExpiry(_ r: Receipt, _ change: (inout Receipt) -> Void) async throws -> Bool {
         try await locked { journal in
             guard let i = journal.receipts.firstIndex(where: { $0.id == r.id }) else { throw Failure.noEntry }
+            // A lock or deadline change during long readback invalidates this worker's claim.
+            guard journal.receipts[i].lockedVersion != true, journal.receipts[i].managedElsewhere != true,
+                  journal.receipts[i].expires == r.expires else { return false }
             change(&journal.receipts[i])
             try save(journal)
+            return true
         }
     }
 
@@ -694,9 +867,17 @@ struct ProtectedTrash {
             if !trustedArchive(archived, receipt: r) {
                 guard try await matches(archived, r) else { throw Failure.changed }
             }
-            try await updateExpiry(r) { $0.phase = .purging }
+            try await locked { current in
+                guard let i = current.receipts.firstIndex(where: { $0.id == r.id }),
+                      current.receipts[i].expires == r.expires, current.receipts[i].lockedVersion != true,
+                      current.receipts[i].managedElsewhere != true,
+                      current.receipts[i].phase == r.phase else { throw Failure.busy }
+                current.receipts[i].phase = .purging
+                try save(current)
+            }
             try Task.checkCancellation()
             try authorize()
+            try requireSafeWrite()
             try await DAVFiles.move(archived, to: target, credentials: credentials)
             parked = try await ProviderDAVWrites.require(target, credentials)
         } else if parked != nil && r.phase != .purging { throw Failure.changed }
@@ -705,9 +886,10 @@ struct ProtectedTrash {
             try Task.checkCancellation()
             guard try await hasMarker(journal) else { throw Failure.displaced }
             try authorize()
-            try await updateExpiry(r) { $0.phase = .awaitingDeletion }
+            guard try await updateExpiry(r, { $0.phase = .awaitingDeletion }) else { return }
             do {
                 try authorize()
+                try requireSafeWrite()
                 try await DAVFiles.delete(endpoint: credentials.endpoint, username: credentials.username,
                                           password: credentials.password, entry: parked)
             } catch DAVFileError.pendingDelete {
@@ -796,7 +978,12 @@ extension ProtectedTrash {
                 guard source.phase == .saved, !source.path.isEmpty, source.path.first != journal.vault,
                       source.path.last == source.source.name, source.proof.count == 32,
                       source.path == (try Self.path(source.source.url, under: credentials.endpoint)),
-                      source.expires <= source.deleted.addingTimeInterval(91 * 86400),
+                      source.lockedVersion != true || source.versionRule != nil,
+                      (source.unlockedAt ?? .distantPast) <= now.addingTimeInterval(120),
+                      source.unlockedAt == nil || source.versionRule != nil,
+                      source.lockedVersion == true || source.expires <= max(
+                        source.deleted.addingTimeInterval(91 * 86400),
+                        (source.unlockedAt ?? .distantPast).addingTimeInterval(7 * 86400)),
                       source.deleted <= now.addingTimeInterval(120) else { throw Failure.invalidBackup }
                 _ = try url(source.path)
                 guard let object = try await DAVFiles.metadata(at: slot(source, in: journal), credentials: credentials) else { continue }
@@ -804,6 +991,9 @@ extension ProtectedTrash {
                 // must not enroll an unrelated cloud object for automated expiration.
                 guard try await matches(object, source) else { throw Failure.changed }
                 var row = source
+                // A portable archive is a recovery aid, not a cleanup lease. The exporting
+                // machine retains the only clock allowed to purge these specific objects.
+                row.managedElsewhere = true
                 if row.versionRule != nil { row.versionRule = journal.rules.versionRule(for: row.path)?.id ?? UUID() }
                 row.storedTag = DAVContentRequest.strongTag(object.etag)
                 row.restoredTo = nil

@@ -223,6 +223,20 @@ extension DAVWriteChecks {
         try await migrated.importJournal(package)
         try expect(try await migrated.snapshot().items.first?.id == version.id, "migration identity")
         try expect(try await migrated.snapshot().folders.first?.history == FinderVersionPolicy(), "migration settings")
+        try expect(try await migrated.snapshot().items.first?.managedElsewhere == true, "recovery import has no expiry rights")
+        if !online {
+            try await store.lockVersion(version.id, locked: true)
+            try await store.prune(at: version.expires.addingTimeInterval(1))
+            try await migrated.prune(at: version.expires.addingTimeInterval(1))
+            let pinned = try await store.snapshot(at: version.expires.addingTimeInterval(1)).items.first
+            try expect(pinned?.ready == true && pinned?.lockedVersion == true, "locked history survives both cleanup tasks")
+            _ = try await store.preview(version.id, at: version.expires.addingTimeInterval(1))
+            do {
+                try await migrated.lockVersion(version.id, locked: true)
+                throw Check.mismatch("imported version locked by second Mac")
+            } catch ProtectedTrash.Failure.foreign {}
+            try await store.lockVersion(version.id, locked: false)
+        }
         let restored = try await store.restore(version.id)
         guard restored.last != file.name, let leaf = restored.last else { throw Check.mismatch("unsafe original name") }
         let copy = try await ProviderDAVWrites.require(folder.url.appendingPathComponent(leaf), c)
@@ -236,6 +250,19 @@ extension DAVWriteChecks {
         try await store.extend(deleted.id)
         let extended = try await store.snapshot().latest
         try expect((extended?.expires ?? .distantPast) > deleted.expires, "record extension")
+        if !online {
+            for _ in 0..<11 { try await store.extend(deleted.id) }
+            do {
+                try await store.extend(deleted.id, at: deleted.deleted.addingTimeInterval(11 * 86400))
+                throw Check.mismatch("rolling expiry exceeded import limit")
+            } catch ProtectedTrash.Failure.expired {}
+            let backup = try await store.exportJournal()
+            try await migrated.importJournal(backup)
+            do {
+                try await migrated.extend(deleted.id)
+                throw Check.mismatch("second Mac changed cleanup deadline")
+            } catch ProtectedTrash.Failure.foreign {}
+        }
         try await store.prune(at: deleted.expires.addingTimeInterval(1))
         let alternate = try await store.restore(deleted.id, parent: [], rename: true)
         try expect(alternate == [leaf], "different parent")
@@ -262,6 +289,56 @@ extension DAVWriteChecks {
         guard let again = try await store.snapshot().latest else { throw Check.mismatch("missing restore source") }
         let changed = try await store.restore(again.id, rename: true)
         try expect(changed.last != file.name, "safe auto rename")
-        print("Account isolation, autosave coalescing, expiry cap and rename-on-collision verified")
+        let activeFolder = try await ProviderDAVWrites.require(folder.url, c)
+        try await store.routeDelete(activeFolder, key: "folder-elsewhere", recursive: true, lookup: { _ in nil }) {
+            throw Check.mismatch("protected folder bypassed")
+        }
+        guard let movedFolder = try await store.snapshot().latest else { throw Check.mismatch("missing archived folder") }
+        try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
+                                        directory: c.endpoint, name: "Restored")
+        let later = try await store.restore(movedFolder.id, parent: ["Restored"], rename: true)
+        let restoredRules = try await store.snapshot(rulesOnly: true)
+        try expect(restoredRules.versionRule(for: later + ["test.txt"])?.history == FinderVersionPolicy(), "alternate restore preserved history")
+        try expect(restoredRules.versionRule(for: ["Versions", "test.txt"]) != nil, "original protection retained")
+        print("Account isolation, autosave coalescing, locked history, import handling, expiry cap and alternate rules verified")
+        try await guardrailChecks(c, work)
+    }
+
+    private static func guardrailChecks(_ c: DAVAccessCredentials, _ work: URL) async throws {
+        let root = work.appendingPathComponent("guardrails")
+        let store = ProtectedTrash(c, base: root)
+        let now = Date()
+        for (event, limit) in [(FinderSafetyHold.Event.overwrite, 30), (.remove, 30), (.suffix, 8), (.tree, 1), (.empty, 1)] {
+            for i in 1..<limit {
+                try store.checkRisk(event, url: c.endpoint.appendingPathComponent("trial-\(i)"), at: now)
+            }
+            let pending = c.endpoint.appendingPathComponent("trial-final")
+            do {
+                try store.checkRisk(event, url: pending, at: now)
+                throw Check.mismatch("safety threshold did not stop a write")
+            } catch ProtectedTrash.Failure.safety {}
+            let after = ProtectedTrash(c, base: root)
+            guard let hold = try await after.snapshot(rulesOnly: true).safetyHold else { throw Check.mismatch("missing safety hold") }
+            try expect(hold.event == event, "safety reason")
+            do {
+                try after.resumeWrites(UUID(), allowOnce: true, at: now)
+                throw Check.mismatch("stale review")
+            } catch ProtectedTrash.Failure.invalidReview {}
+            try after.resumeWrites(hold.id, allowOnce: true, at: now)
+            try after.requireSafeWrite()
+            if hold.singleException {
+                try after.checkRisk(event, url: pending, at: now)
+                do {
+                    try after.checkRisk(event, url: pending, at: now)
+                    throw Check.mismatch("one-time approval was reusable")
+                } catch ProtectedTrash.Failure.safety {}
+                let second = try await after.snapshot().safetyHold!
+                try after.resumeWrites(second.id, allowOnce: false, at: now)
+            }
+        }
+        try store.checkRisk(.pause, url: c.endpoint)
+        do { try store.requireSafeWrite(); throw Check.mismatch("manual hold ignored") }
+        catch ProtectedTrash.Failure.safety {}
+        print("Safety hold persistence, one-time review and burst detection verified")
     }
 }

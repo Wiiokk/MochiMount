@@ -88,6 +88,16 @@ extension ProviderService {
                     reply(try JSONEncoder().encode(response), nil)
                     return
                 case .summary, .rules, .list: break
+                case .checkOverwrite:
+                    guard !readOnly, let original = input.original else { throw ProviderWriteError.readOnly }
+                    try trash.guardUserPath(original)
+                    if input.zeroReplacement == true { try trash.checkRisk(.empty, url: original) }
+                    try trash.checkRisk(.overwrite, url: original)
+                    reply(try JSONEncoder().encode(response), nil)
+                    return
+                case .pauseWrites:
+                    guard !readOnly else { throw ProviderWriteError.readOnly }
+                    try trash.checkRisk(.pause, url: c.endpoint)
                 case .importJournal:
                     guard !readOnly, let data = input.journal else { throw ProviderWriteError.readOnly }
                     try await trash.importJournal(data)
@@ -107,6 +117,8 @@ extension ProviderService {
                     guard !readOnly else { throw ProviderWriteError.readOnly }
                     guard let id = input.id else { throw ProtectedTrash.Failure.noEntry }
                     switch input.action {
+                    case .resumeWrites: try trash.resumeWrites(id, allowOnce: input.allowOnce == true)
+                    case .lockVersion, .unlockVersion: try await trash.lockVersion(id, locked: input.action == .lockVersion)
                     case .restore:
                         let path = try await trash.restore(id, parent: input.parent, rename: input.rename == true)
                         destination = path

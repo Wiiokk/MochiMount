@@ -17,6 +17,7 @@ enum ProviderLastUse {
                   prior.itemVersion.metadataVersion == base.metadataVersion else { throw NSFileProviderError(.cannotSynchronize) }
         }
         try ProviderLocalMetadata.update(change, fields: .lastUsedDate, domain: domain, identifier: id)
+        NativeRetentionStore(account: domain.identifier.rawValue).recordAccess(id)
         return try item()
     }
 }

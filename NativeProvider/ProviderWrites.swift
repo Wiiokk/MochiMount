@@ -38,7 +38,7 @@ extension NativeProvider {
         case ProviderWriteError.readOnly: return CocoaError(.fileWriteVolumeReadOnly)
         case DAVProbeError.http(507): code = .insufficientQuota
         case ProviderWriteError.versionChanged, ProviderWriteError.missingValidation, ProviderWriteError.fileType,
-             ProviderWriteError.contentMismatch, ProviderWriteError.incompleteDirectory,
+             ProtectedTrash.Failure.safety, ProviderWriteError.contentMismatch, ProviderWriteError.incompleteDirectory,
              ProviderWriteError.recovery, DAVFileError.invalidName, is Pan123WebDAV.NameError: code = .cannotSynchronize
         default:
             return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
@@ -50,6 +50,7 @@ extension NativeProvider {
 
     private func enforceWritable() throws {
         if try isReadOnly() { throw ProviderWriteError.readOnly }
+        try ProtectedTrash(credentials()).requireSafeWrite()
     }
 
     private func collision(_ entry: DAVEntry, _ c: DAVAccessCredentials) throws -> NSError {
@@ -118,13 +119,14 @@ extension NativeProvider {
                         verified = true // acceptsReplay already compared the bytes with the supplied clone.
                     }
                 } else if isDir {
+                    try enforceWritable()
                     try origin.beginCommit()
                     try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
                                                     directory: dir, name: itemTemplate.filename)
                 } else if let url {
                     if let interrupted { try await ManagedUpload.discardStaging(interrupted, credentials: c) }
                     let upload = try await ManagedUpload.sendRecorded(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
-                        credentials: c, beforeCommit: { try origin.beginCommit() }, checkpoint: { value in
+                        credentials: c, beforeCommit: { try self.enforceWritable(); try origin.beginCommit() }, checkpoint: { value in
                             try JSONEncoder().encode(value).write(to: state, options: .atomic)
                         }, progress: { job.update($0, $1) })
                     remote = upload.entry
@@ -141,7 +143,7 @@ extension NativeProvider {
                     try Data().write(to: empty, options: .withoutOverwriting)
                     defer { try? FileManager.default.removeItem(at: empty) }
                     let upload = try await ManagedUpload.sendRecorded(file: empty, name: itemTemplate.filename, directory: dir, credentials: c,
-                        beforeCommit: { try origin.beginCommit() }, checkpoint: { value in
+                        beforeCommit: { try self.enforceWritable(); try origin.beginCommit() }, checkpoint: { value in
                             try JSONEncoder().encode(value).write(to: state, options: .atomic)
                         }, progress: { job.update($0, $1) })
                     remote = upload.entry
@@ -250,7 +252,20 @@ extension NativeProvider {
                     lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) : false
                 let strict: Bool
                 if #available(macOS 26, *) { strict = options.contains(.failOnConflict) } else { strict = false }
-                if (hasContent || moving || strict), old.itemVersion.contentVersion != version.contentVersion {
+                var sameContent = old.itemVersion.contentVersion == version.contentVersion
+                if !sameContent, moving, !current.isDirectory, !hasContent, newContents == nil,
+                   old.itemIdentifier == id,
+                   try index.followsRename(id, at: current.url, endpoint: c.endpoint, base: version.contentVersion,
+                                           live: old.itemVersion.contentVersion) {
+                    if let baseline = try index.uploadBaseline(for: id) {
+                        sameContent = try await ManagedUpload.matches(current, proof: baseline.fingerprint, credentials: c)
+                    } else {
+                        // No local upload proof for cloud-only files. Only accept the
+                        // exact MOVE receipt with a stable, strong DAV version.
+                        sameContent = !strict && current.etag?.hasPrefix("\"") == true && current.modifiedAt != nil
+                    }
+                }
+                if (hasContent || moving || strict), !sameContent {
                     guard !strict, hasContent, let newContents else { throw ProviderWriteError.versionChanged }
                     let copy = try await ProviderDAVWrites.saveConflict(file: checkedContents(newContents), preferred: target.lastPathComponent,
                                                                        parent: target.deletingLastPathComponent(), c: c, verifyContents: verify,
@@ -258,7 +273,7 @@ extension NativeProvider {
                                                                            let id = try self.item(entry, using: c).itemIdentifier
                                                                            try self.index.recordUpload(proof, for: id)
                                                                            job.recordProof(proof)
-                                                                       }, beforeCommit: { try origin.beginCommit() },
+                                                                       }, beforeCommit: { try self.enforceWritable(); try origin.beginCommit() },
                                                                        progress: { job.update($0, $1) })
                     let conflict = try item(copy, using: c)
                     job.savedConflict(conflict)
@@ -274,9 +289,19 @@ extension NativeProvider {
                     throw ProviderWriteError.versionChanged
                 }
                 if moving, let existing = try await DAVFiles.metadata(at: target, credentials: c) { throw try collision(existing, c) }
+                let guardrail = ProtectedTrash(providerCredentials: c)
+                if moving && !current.isDirectory && current.url.pathExtension.lowercased() != target.pathExtension.lowercased() {
+                    try guardrail.checkRisk(.suffix, url: target)
+                }
                 if hasContent {
                     guard let newContents else { throw ProviderWriteError.missingContents }
-                    result = try await ProviderDAVWrites.replace(current, to: target, contents: checkedContents(newContents), c,
+                    let contents = try checkedContents(newContents)
+                    guard let length = try contents.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw ProviderWriteError.missingContents }
+                    if length == 0 && current.size != 0 {
+                        try guardrail.checkRisk(.empty, url: current.url, version: current.etag)
+                    }
+                    try guardrail.checkRisk(.overwrite, url: current.url)
+                    result = try await ProviderDAVWrites.replace(current, to: target, contents: contents, c,
                                                                  verifyContents: verify,
                                                                  archivePrevious: { parked, proof in
                                                                      try await ProtectedTrash(providerCredentials: c).archiveVersion(
@@ -287,23 +312,30 @@ extension NativeProvider {
                                                                      job.recordProof(proof)
                                                                      do { try self.index.recordUpload(proof, for: id) }
                                                                      catch { job.setWarning("新版本已提交，但本机未能保存上传指纹。") }
-                                                                 }, recovery: { job.checkpoint($0) }, beforeCommit: { try origin.beginCommit() },
+                                                                 }, recovery: { job.checkpoint($0) }, beforeCommit: { try self.enforceWritable(); try origin.beginCommit() },
                                                                  warning: { job.setWarning($0) }, progress: { job.update($0, $1) })
                 } else if moving {
                     if current.isDirectory {
                         try await ProtectedTrash(c).trackFolderMove(from: current.url, item: id.rawValue,
                             lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) })
                     }
+                    try enforceWritable()
                     result = try await ProviderDAVWrites.rename(current, to: target, c)
                 }
                 if moving { try relocate(id, to: result.url, using: c) }
                 try ProviderLocalMetadata.update(changed, fields: fields, domain: domain, identifier: id)
                 let saved = try item(result, using: c)
+                if moving, !hasContent, !result.isDirectory, saved.itemIdentifier == id {
+                    do {
+                        try index.rememberRename(id, at: result.url, endpoint: c.endpoint,
+                                                 from: old.itemVersion.contentVersion, to: saved.itemVersion.contentVersion)
+                    } catch { job.setWarning("已改名，但未能保存版本衔接记录。请待访达刷新后再改名。") }
+                }
                 job.identify(saved)
                 origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
                 signal([old.parentItemIdentifier, saved.parentItemIdentifier])
                 var confirmation = hasContent ? UploadConfirmation(result) : nil
-                if verify { confirmation?.contentVerifiedAt = Date() }
+                if hasContent { confirmation?.contentVerifiedAt = Date() }
                 job.finish(confirmedUpload: confirmation)
                 completionHandler(saved, [], false, nil)
             } catch {
@@ -384,7 +416,8 @@ extension NativeProvider {
                     let recursive = options.contains(.recursive)
                     try await ProtectedTrash(providerCredentials: c, deletionProgress: progress).routeDelete(remote, key: stableID.rawValue, recursive: recursive,
                         lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
-                        try await ProviderDAVWrites.delete(remote, recursive: recursive, c, recovery: {
+                        try await ProviderDAVWrites.delete(remote, recursive: recursive, c,
+                            beforeCommit: { try self.enforceWritable() }, recovery: {
                             activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
                         })
                     }

@@ -140,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
                 update_reads.append(self.resource())
             if self.path == "/delete-count":
                 return self.reply(200, str(deletes.get("/lag-delete/file", 0)).encode())
+            if self.path == "/count-backups":
+                return self.reply(200, str(sum("/MochiMount-Recovery-" in key for key in objects)).encode())
             if self.path == "/stage-count":
                 return self.reply(200, str(sum("/.kcloud-upload-" in key for key in objects)).encode())
             if self.path == "/slow-count":

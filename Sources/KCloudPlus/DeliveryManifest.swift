@@ -32,6 +32,16 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
         let stamp: DropSourceStamp?
         let proof: UploadFingerprint?
         var result: Result
+        // Keep content evidence separate from the most recent directory listing.
+        // Optional fields preserve compatibility with saved v0.9 reports.
+        var contentChecked: Date?
+        var mismatch: Bool?
+        var unconfirmed: Bool?
+        var evidence: String {
+            guard let date = contentChecked else { return "" }
+            return (mismatch == true ? "上次内容不一致" : "上次内容一致") + " · " +
+                date.formatted(date: .abbreviated, time: .shortened)
+        }
         var isFolder: Bool { stamp?.isDirectory == true }
         var name: String { path.joined(separator: "/") }
     }
@@ -42,6 +52,11 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
     var submitted: Date?
     var checked: Date?
     var items: [Item]
+    var shouldRecheck: Bool {
+        items.contains { [.waiting, .missing, .unknown, .stopped].contains($0.result) }
+    }
+    var fileCount: Int { items.filter { !$0.isFolder && $0.result != .skipped }.count }
+    var missingProofCount: Int { items.filter { !$0.isFolder && $0.result != .skipped && $0.proof == nil }.count }
     var hasContentProof: Bool { items.contains { $0.proof != nil } }
     var title: String { items.first { $0.result != .skipped }?.path.first ?? "投递清单" }
     var pending: Int { items.filter { $0.result.needsReview }.count }
@@ -104,7 +119,8 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
                 guard let stamp = row.stamps[path] else { continue }
                 let output = [row.outputName] + row.mapped(path).split(separator: "/").map(String.init)
                 let skip = (row.update != nil && !path.isEmpty && !selected.contains(path)) ||
-                    (!path.isEmpty && output.last == ".DS_Store" && stamp.isFile)
+                    (!path.isEmpty && output.last == ".DS_Store" && stamp.isFile) ||
+                    (row.update == nil && row.excludedFiles.contains(path))
                 let proof: UploadFingerprint? = hashContents && !skip && stamp.isFile
                     ? try row.readFile(path) { try ManagedUpload.fingerprint($0) } : nil
                 items.append(.init(parent: row.id, path: output, original: path, stamp: stamp,
@@ -118,6 +134,31 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
 
     mutating func markSubmitted(_ approved: Set<UUID>, now: Date = Date()) {
         for i in items.indices where approved.contains(items[i].parent) && items[i].result == .stopped { items[i].result = .waiting }
+        submitted = now
+    }
+
+    mutating func acknowledge(_ result: FolderUpdate.Completion, parent: UUID, verified: Bool, at now: Date = Date()) {
+        let path: String
+        switch result {
+        case .directory(let name): path = name
+        case .file(let name, _, _): path = name
+        }
+        var ancestors = Set<String>([""])
+        var stem = path
+        while !stem.isEmpty {
+            stem = (stem as NSString).deletingLastPathComponent
+            ancestors.insert(stem)
+        }
+        for i in items.indices where items[i].parent == parent && items[i].result == .stopped {
+            if ancestors.contains(items[i].original) { items[i].result = .waiting }
+            else if items[i].original == path {
+                items[i].result = .waiting
+                if verified, case .file(_, _, let proof) = result, items[i].proof == proof {
+                    items[i].contentChecked = now
+                    items[i].mismatch = false
+                }
+            }
+        }
         submitted = now
     }
 
@@ -145,7 +186,7 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
                verify: (DAVEntry, UploadFingerprint) async throws -> Bool,
                progress: (Int, Int) async -> Void = { _,_ in }) async throws -> Self {
         var next = self
-        let indices = items.indices.filter { items[$0].result != .skipped && items[$0].result != .stopped }
+        let indices = items.indices.filter { items[$0].result != .skipped }
         let groups = Dictionary(grouping: indices, by: { Array(items[$0].path.dropLast()) })
         let notFound: Result = now.timeIntervalSince(submitted ?? created) < 30 ? .waiting : .missing
         var parents = [[String]: Result]()
@@ -187,7 +228,23 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
                         }
                     } else { result = .size }
                 } else { result = notFound }
-                next.items[index].result = expected.result == .wrongContent && result != .verified ? .wrongContent : result
+                var row = expected
+                if row.contentChecked == nil, expected.result == .wrongContent || expected.result == .verified {
+                    row.contentChecked = checked
+                    row.mismatch = expected.result == .wrongContent
+                }
+                if expected.result == .stopped { row.unconfirmed = true }
+                if result == .verified || result == .wrongContent {
+                    row.contentChecked = now
+                    row.mismatch = result == .wrongContent
+                    if result == .verified { row.unconfirmed = false }
+                }
+                // A confirmed missing item is repairable even if it previously contained
+                // incorrect bytes. A size-only response cannot clear a mismatch.
+                if result == .size && row.mismatch == true { row.result = .wrongContent }
+                else if result == .size && row.unconfirmed == true { row.result = .stopped }
+                else { row.result = result }
+                next.items[index] = row
                 if expected.isFolder { parents[expected.path] = result }
                 count += 1
                 if count.isMultiple(of: 32) || deep { await progress(count, indices.count) }
@@ -208,6 +265,8 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
                 let bytes: Int64?
                 let sha256: String?
                 let status: String
+                let contentChecked: Date?
+                let contentMismatch: Bool?
             }
             let created: Date
             let checked: Date?
@@ -215,7 +274,8 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
             let items: [Row]
         }
         let rows = items.map { Report.Row(path: $0.path, directory: $0.isFolder, bytes: $0.isFolder ? nil : $0.stamp?.bytes,
-                                          sha256: $0.proof?.hex, status: $0.result.label) }
+                                          sha256: $0.proof?.hex, status: $0.result.label,
+                                          contentChecked: $0.contentChecked, contentMismatch: $0.mismatch) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -244,12 +304,19 @@ actor DeliveryArchive {
         try JSONEncoder().encode(report).write(to: file, options: .atomic)
     }
     func load(_ account: String) throws -> [DeliveryManifest] {
+        try history(account).reports
+    }
+    func history(_ account: String) throws -> (reports: [DeliveryManifest], damaged: Int) {
         let dir = path(account)
-        guard FileManager.default.fileExists(atPath: dir.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }
-            .compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }
-            .map { try get(account: account, id: $0) }.sorted { $0.created > $1.created }
+        guard FileManager.default.fileExists(atPath: dir.path) else { return ([], 0) }
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        var reports = [DeliveryManifest](), damaged = 0
+        for file in files where file.pathExtension == "json" {
+            guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
+            do { reports.append(try get(account: account, id: id)) }
+            catch { damaged += 1 }
+        }
+        return (reports.sorted { $0.created > $1.created }, damaged)
     }
     func get(account: String, id: UUID) throws -> DeliveryManifest {
         let file = path(account).appendingPathComponent(id.uuidString + ".json")

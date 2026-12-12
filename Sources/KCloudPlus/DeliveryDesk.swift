@@ -50,6 +50,19 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
         history = []
         notice = ""
         reload()
+        resume()
+    }
+    static func resumePending(_ workspace: WorkspaceModel) { controller(workspace).resume() }
+    private func resume() {
+        guard let account else { return }
+        Task {
+            guard let rows = try? await DeliveryArchive.shared.load(account),
+                  self.account == account, !Self.terminating else { return }
+            let cutoff = Date().addingTimeInterval(-7 * 86400)
+            for report in rows where report.created >= cutoff && report.shouldRecheck {
+                schedule(report)
+            }
+        }
     }
     private static func controller(_ workspace: WorkspaceModel) -> DeliveryDesk {
         if let active, active.workspace === workspace {
@@ -91,8 +104,9 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
         reloadID = id
         Task {
             do {
-                let saved = try await DeliveryArchive.shared.load(account)
+                let (saved, damaged) = try await DeliveryArchive.shared.history(account)
                 guard self.account == account, id == reloadID else { return }
+                if damaged > 0 { notice = "有 \(damaged) 份清单无法读取。已保留原文件，不影响其余清单核对。" }
                 history = saved
                 selection = saved.first(where: { $0.id == (select ?? selection) })?.id ?? saved.first?.id
             } catch {
@@ -104,23 +118,26 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
         guard !terminating, workspace.deliveryAccount == report.account else { return }
         let desk = controller(workspace)
         if desk.window != nil { desk.reload(select: report.id) }
-        guard report.items.contains(where: { $0.result == .waiting }) else { return }
+        guard report.shouldRecheck else { return }
         desk.schedule(report)
     }
     private func schedule(_ report: DeliveryManifest) {
-        guard automatic[report.id] == nil else { return }
+        if let existing = automatic[report.id], !existing.isCancelled { return }
         automatic[report.id] = Task {
-            defer { automatic[report.id] = nil }
+            defer { if !Task.isCancelled || automatic[report.id]?.isCancelled == true { automatic[report.id] = nil } }
             // A new placeholder is not immediately visible to the remote DAV listing.
             // Limit automatic passes to metadata and let a manual check supersede them.
             for delay in [12, 45, 150] {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                guard !Task.isCancelled, account == report.account else { return }
-                guard !busy, !NetworkPolicy.shared.deferBackground else { continue }
+                while busy || NetworkPolicy.shared.deferBackground || (try? workspace.deliveryReadCredentials(account: report.account)) == nil {
+                    guard !Task.isCancelled, !Self.terminating, account == report.account else { return }
+                    do { try await Task.sleep(for: .seconds(35)) } catch { return }
+                }
+                guard !Task.isCancelled, !Self.terminating, account == report.account else { return }
                 do {
                     let latest = try await DeliveryArchive.shared.get(account: report.account, id: report.id)
                     guard !Task.isCancelled, !busy, account == report.account else { continue }
-                    guard latest.items.contains(where: { [.waiting, .missing, .unknown].contains($0.result) }) else { return }
+                    guard latest.shouldRecheck else { return }
                     check(latest, deep: false, background: true)
                     await job?.value
                 } catch { return }
@@ -212,6 +229,7 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
                     let validate: @MainActor () async throws -> Void = { [self] in
                         try await workspace.validateDropDomain(account: report.account, root: grant)
                         let rules = try await NativeProviderHost.protectedTrash(account: report.account, .init(action: .rules))
+                        guard rules.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                         guard components.first != rules.reservedDirectory, !BrowserSafety.possibleVault(components),
                               try await DAVFiles.metadata(at: remote, credentials: c) == nil else { throw DAVFileError.exists }
                         try await workspace.validateDropDomain(account: report.account, root: grant)
@@ -228,6 +246,7 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
                 let roots = missing.filter { submitted.contains($0.id) }.map(\.path)
                 for i in next.items.indices where next.items[i].parent == parent && roots.contains(where: { next.items[i].path.starts(with: $0) }) {
                     next.items[i].result = .waiting
+                    next.items[i].unconfirmed = false
                 }
                 next.submitted = Date()
                 try await DeliveryArchive.shared.save(next)
@@ -304,17 +323,32 @@ private struct DeliveryDeskView: View {
                 Text(entry.checked.map { "上次核对 " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "等待首次核对")
                     .font(Workbench.meta).foregroundStyle(Workbench.stone)
             }
-            ProgressView(value: Double(total - entry.pending), total: Double(max(total, 1))).tint(Workbench.verified)
-                .accessibilityLabel("文件夹已找到或文件大小、内容相符的项目")
+            let listed = total - entry.pending
+            let count = entry.fileCount
+            HStack(spacing: 20) {
+                gauge("目录核对通过", listed, total, Workbench.accent)
+                gauge("本轮内容已验", proof, count, Workbench.verified)
+            }
             HStack(spacing: 14) {
                 Text("\(entry.pending) 项待核对").foregroundStyle(entry.pending > 0 ? Workbench.warning : Workbench.verified)
                     .font(Workbench.label)
                 Text("目录 \(groups[.present, default: 0])")
                 Text("大小一致 \(size)")
-                Text("内容一致 \(proof)")
+                Text("无指纹 \(entry.missingProofCount)")
                 Text("跳过 \(groups[.skipped, default: 0])")
             }.font(Workbench.note).monospacedDigit()
         }.padding(14).mochiPaper()
+    }
+
+    private func gauge(_ label: String, _ value: Int, _ total: Int, _ color: Color) -> some View {
+        VStack(spacing: 5) {
+            HStack {
+                Text(label).foregroundStyle(Workbench.stone)
+                Spacer()
+                Text(total == 0 ? "—" : "\(value) / \(total)").monospacedDigit()
+            }.font(Workbench.note)
+            ProgressView(value: Double(value), total: Double(max(1, total))).tint(color).accessibilityLabel(label)
+        }
     }
 
     private func items(_ entry: DeliveryManifest) -> some View {
@@ -335,13 +369,19 @@ private struct DeliveryDeskView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: item.isFolder ? "folder" : "doc").frame(width: 16)
                                     .foregroundStyle(Workbench.stone)
-                                Text(item.name).lineLimit(1).truncationMode(.middle).help(item.name).textSelection(.enabled)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.name).lineLimit(1).truncationMode(.middle).help(item.name).textSelection(.enabled)
+                                    if !item.evidence.isEmpty {
+                                        Text(item.evidence).font(Workbench.meta).lineLimit(1)
+                                            .foregroundStyle(item.mismatch == true ? Workbench.warning : Workbench.stone)
+                                    }
+                                }
                                 Spacer(minLength: 6)
                                 if !item.isFolder, let stamp = item.stamp {
                                     Text(WorkspaceFormat.bytes(stamp.bytes)).font(Workbench.meta).foregroundStyle(Workbench.stone)
                                 }
                                 Text(item.result.label).font(Workbench.note)
-                                    .foregroundStyle(item.result.needsReview ? Workbench.warning : (item.result.good ? Workbench.verified : Workbench.stone))
+                                    .foregroundStyle(item.result.needsReview ? Workbench.warning : (item.result == .verified ? Workbench.verified : Workbench.stone))
                                     .frame(width: 100, alignment: .trailing)
                             }.padding(.horizontal, 14).padding(.vertical, 8)
                             if item.id != rows.last?.id { Divider().padding(.horizontal, 14) }
@@ -354,7 +394,7 @@ private struct DeliveryDeskView: View {
 
     private func footer(_ entry: DeliveryManifest) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("仅核对投递范围，文件夹不检查额外项目。大小一致不能证明内容一致。")
+            Text("目录核对检查名称、类型和大小。内容核验需有指纹，仅覆盖投递范围。")
                 .font(Workbench.note).foregroundStyle(Workbench.stone)
             if model.busy {
                 HStack {

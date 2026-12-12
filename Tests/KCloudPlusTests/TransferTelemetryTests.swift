@@ -277,3 +277,36 @@ extension TransferTelemetryTests {
         #expect(restored.uploadBatches.first?.needsAttentionCount == 0)
     }
 }
+
+extension TransferTelemetryTests {
+    @MainActor @Test func auditRegressionBrokenRowDoesNotEraseQueuedUploadOnQuit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = try makeCloud(in: root)
+        let history = root.appendingPathComponent("transfers.json")
+        let source = root.appendingPathComponent("fixture.txt")
+        try Data("original".utf8).write(to: source)
+        let id = UUID()
+        let task: [String: Any] = [
+            "id":id.uuidString, "name":source.lastPathComponent, "account":"test",
+            "bytesDone":0, "state":"queued", "message":"", "isFinder":false,
+            "date":Date().timeIntervalSinceReferenceDate, "direction":"upload",
+            "notBefore":Date().addingTimeInterval(86400).timeIntervalSinceReferenceDate,
+            "file":source.absoluteString, "directory":"https://example.test/dav",
+            "uploadBatchID":UUID().uuidString
+        ]
+        let good = try JSONSerialization.data(withJSONObject: [task])
+        _ = try JSONDecoder().decode([CloudTransferItem].self, from: good)
+        let mixed = Data(good.dropLast()) + Data(",{}]".utf8)
+        try mixed.write(to: history)
+        let workspace = WorkspaceModel(cloud: cloud, historyFile: history)
+        await workspace.prepareManagedForQuit(keepingUploads: true)
+        let saved = try Data(contentsOf: history)
+        let recovered = try JSONDecoder().decode([CloudTransferItem].self, from: saved)
+        #expect(recovered.count == 1)
+        #expect(recovered.first?.state == .paused)
+        #expect(!workspace.recoveryNotice.isEmpty)
+        #expect(try Data(contentsOf: source) == Data("original".utf8))
+        #expect(String(decoding: saved, as: UTF8.self).contains(id.uuidString))
+    }
+}

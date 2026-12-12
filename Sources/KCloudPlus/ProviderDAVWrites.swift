@@ -195,8 +195,9 @@ enum ProviderDAVWrites {
                 let journal = try ProviderRecovery(original.url, backup: slot, to: destination, deleting: false, credentials: c, backupSHA256: baseline)
                 defer { withExtendedLifetime(journal) {} }
                 recovery("若同步中断，原目录内的“" + slot.lastPathComponent + "”是本次操作的备份名。")
-                let verify = verifyContents || reviewedFingerprint != nil
-                let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: verify, c)
+                // A replacement can discard the only intact cloud copy. Always verify both
+                // sides, even for a folder that does not request hashes for new uploads.
+                let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: true, c)
                 do { try await DAVFiles.move(staged, to: destination, credentials: c) }
                 catch { try await restore(parked, original.url, c, failure: error) }
                 var new: DAVEntry
@@ -205,16 +206,14 @@ enum ProviderDAVWrites {
                 guard !new.isDirectory, new.size == staged.size else {
                     throw ProviderWriteError.recovery(parked.name, "云端未确认新文件字节数。")
                 }
-                if verify {
-                    do {
-                        let digest = try await fingerprint(new, c)
-                        let after = try await require(destination, c)
-                        guard acceptsReadback(new, after: after, digest: digest, proof: uploaded.proof) else {
-                            throw ProviderWriteError.versionChanged
-                        }
-                        new = after
-                    } catch { throw ProviderWriteError.recovery(parked.name, "新版内容未通过核对，已保留备份。") }
-                }
+                do {
+                    let digest = try await fingerprint(new, c)
+                    let after = try await require(destination, c)
+                    guard acceptsReadback(new, after: after, digest: digest, proof: uploaded.proof) else {
+                        throw ProviderWriteError.versionChanged
+                    }
+                    new = after
+                } catch { throw ProviderWriteError.recovery(parked.name, "新版内容未通过核对，已保留备份。") }
                 // Do not turn a successful edit into an automatic retry if old-version cleanup fails.
                 do {
                     // The callback only claims an older version after the replacement is durable.
@@ -255,6 +254,7 @@ enum ProviderDAVWrites {
     }
 
     static func delete(_ original: DAVEntry, recursive: Bool, _ c: DAVAccessCredentials,
+                       beforeCommit: @escaping @Sendable () throws -> Void = {},
                        recovery: @escaping @Sendable (String) -> Void = { _ in }) async throws {
         // Directory DELETE is recursive on WebDAV, including if another device created a child.
         // Park first, then inspect the uniquely named original before authorizing that DELETE.
@@ -265,6 +265,7 @@ enum ProviderDAVWrites {
         }
         let baseline = try await verifiedFingerprint(original, c)
         try Task.checkCancellation()
+        try beforeCommit()
         try await Task.detached {
             let journal = try ProviderRecovery(original.url, backup: slot, to: nil, deleting: true, credentials: c, backupSHA256: baseline)
             defer { withExtendedLifetime(journal) {} }
@@ -272,7 +273,10 @@ enum ProviderDAVWrites {
             let parked = try await park(original, at: slot, baseline: baseline, c)
             do {
                 try await removeUnchanged(parked, c, requireEmpty: parked.isDirectory && !recursive,
-                                          beforeDelete: journal.armDeletion)
+                                          beforeDelete: {
+                                              try beforeCommit()
+                                              try journal.armDeletion()
+                                          })
                 journal.resolved()
             } catch DAVFileError.pendingDelete {
                 // DELETE might have committed. Repeating it or moving the pending object is unsafe.
