@@ -80,7 +80,7 @@ import Foundation
         } catch DAVFileError.exists { }
         let newProof = try await ManagedUpload.fingerprint(b)
         var committedProof: UploadFingerprint?
-        let updated = try await ProviderDAVWrites.replace(source, to: source.url, contents: b, c,
+        let updated = try await ProviderDAVWrites.replace(source, to: source.url, contents: b, c, verifyContents: true,
             record: { _, proof in committedProof = proof }, warning: { _ in print("Backup retained") }, progress: { _,_ in })
         try expect(updated.size == 65_811 && committedProof == newProof, "edit size and original fingerprint")
         let local = work.appendingPathComponent("downloaded")
@@ -108,13 +108,29 @@ import Foundation
         try recoverInSeparateProcess(c)
         let recovered = try await ProviderDAVWrites.require(updated.url, c)
         try expect(recovered.size == updated.size, "interrupted edit restored")
+        for armed in [false, true] {
+            let leaf = "MochiMount-Recovery-" + UUID().uuidString.lowercased()
+            let slot = try DAVFiles.safeChildURL(endpoint: root, directory: root, name: leaf)
+            let initial = try await ProviderDAVWrites.require(updated.url, c)
+            var interruptedDelete: ProviderRecovery? = try ProviderRecovery(initial.url, backup: slot, to: nil,
+                deleting: true, credentials: c, backupSHA256: newProof.sha256)
+            try await DAVFiles.move(initial, to: slot, credentials: c)
+            if armed { try interruptedDelete?.armDeletion() }
+            withExtendedLifetime(interruptedDelete) {}
+            interruptedDelete = nil
+            try recoverInSeparateProcess(c)
+            let stillParked = try await DAVFiles.metadata(at: slot, credentials: c)
+            try expect((stillParked != nil) == armed, "restore only before an interrupted DELETE could have been sent")
+            if let stillParked { try await DAVFiles.move(stillParked, to: initial.url, credentials: c) }
+        }
+        print("Pre-DELETE interruption restored, ambiguous DELETE left intact")
         print("Conflict copy and interrupted commit verified")
         do { _ = try await ProviderDAVWrites.replace(source, to: source.url, contents: a, c, warning: { _ in },progress:{ _,_ in })
             throw Check.mismatch("outdated version") } catch ProviderWriteError.versionChanged { }
         try await DAVFiles.createFolder(endpoint: root, username: c.username, password: c.password, directory: root, name: "Container")
         let folder = try await ProviderDAVWrites.require(root.appendingPathComponent("Container"), c)
         print("Folder version","etag",folder.etag != nil,"dates",folder.createdAt != nil,folder.modifiedAt != nil)
-        let moved = try await ProviderDAVWrites.rename(recovered, to: folder.url.appendingPathComponent("renamed.bin"), c)
+        let moved = try await ProviderDAVWrites.rename(try await ProviderDAVWrites.require(recovered.url, c), to: folder.url.appendingPathComponent("renamed.bin"), c)
         try expect(moved.size == 65_811,"moved")
         print("Move and rename verified")
         do {

@@ -8,14 +8,26 @@ struct CloudFolderScan {
     var bytes: Int64 = 0
     var exceedsRange = false
     var unknownSizes = 0
-    var unreadable = 0
+    struct Failure {
+        let group: URL
+        let reason: String
+    }
+    var denied: [URL: Failure] = [:]
+    var unknownGroups: Set<URL> = []
+    var unreadable: Int { denied.count }
+    var incomplete: Bool { exceedsRange || unreadable > 0 || unknownSizes > 0 }
+    func isIncomplete(_ group: URL) -> Bool {
+        unknownGroups.contains(group) || denied.values.contains { $0.group == group }
+    }
     var largest: [DAVEntry] = []
     var subfolders: [URL: Int64] = [:]
 
-    static func walk(_ root: URL, list: (URL) async throws -> [DAVEntry],
+    static func walk(_ root: URL, retrying previous: Self? = nil, list: (URL) async throws -> [DAVEntry],
                      report: @MainActor (Self) -> Void) async throws -> Self {
-        var result = Self()
-        var queue: [(URL, URL?)] = [(root, nil)]
+        // A failed directory contributed no children. Retrying exactly that subtree
+        // preserves already counted siblings, including any unknown file sizes.
+        var result = previous ?? Self()
+        var queue: [(URL, URL?)] = previous.map { $0.denied.map { ($0.key, $0.value.group) } } ?? [(root, nil)]
         var visited: Set<URL> = [root.standardized]
         var cursor = 0
         while cursor < queue.count {
@@ -26,11 +38,12 @@ struct CloudFolderScan {
             do { entries = try await list(folder) }
             catch {
                 try Task.checkCancellation()
-                if cursor == 1 { throw error }
-                result.unreadable += 1
+                guard let parentGroup else { throw error }
+                result.denied[folder] = Failure(group: parentGroup, reason: error.localizedDescription)
                 await report(result)
                 continue
             }
+            result.denied[folder] = nil
             for entry in entries {
                 try Task.checkCancellation()
                 guard visited.insert(entry.url.standardized).inserted else { continue }
@@ -41,12 +54,17 @@ struct CloudFolderScan {
                     queue.append((entry.url, group))
                 } else {
                     result.fileCount += 1
-                    guard let size = entry.size, size >= 0 else { result.unknownSizes += 1; continue }
+                    guard let size = entry.size, size >= 0 else {
+                        result.unknownSizes += 1
+                        if let group = parentGroup { result.unknownGroups.insert(group) }
+                        continue
+                    }
                     let total = result.bytes.addingReportingOverflow(size)
                     result.exceedsRange = result.exceedsRange || total.overflow
                     result.bytes = total.overflow ? .max : total.partialValue
                     if let group = parentGroup {
                         let subtotal = result.subfolders[group, default: 0].addingReportingOverflow(size)
+                        if subtotal.overflow { result.unknownGroups.insert(group) }
                         result.subfolders[group] = subtotal.overflow ? .max : subtotal.partialValue
                     }
                     if result.largest.count < 12 || size >= result.largest.last?.size ?? 0 {
@@ -119,7 +137,10 @@ final class FolderTools: ObservableObject {
     @Published private(set) var scan = CloudFolderScan()
     @Published private(set) var scanning = false
     @Published private(set) var scanURL: URL?
-    @Published private(set) var message = ""
+    @Published private(set) var watchMessage = ""
+    @Published private(set) var scanMessage = ""
+    @Published private(set) var scanFinished = false
+    var message: String { mode == 0 ? watchMessage : scanMessage }
     @Published private(set) var polling = false
     @Published private var records: [String: [CloudFolderWatch]] = [:]
     var watches: [CloudFolderWatch] { cloud.savedConnectionID.flatMap { records[$0] } ?? [] }
@@ -141,7 +162,7 @@ final class FolderTools: ObservableObject {
             guard let self, observedAccount != cloud.savedConnectionID else { return }
             observedAccount = cloud.savedConnectionID
             generation = UUID(); scanTask?.cancel(); scanURL = nil; scanning = false
-            scan = CloudFolderScan(); message = ""
+            scan = CloudFolderScan(); watchMessage = ""; scanMessage = ""; scanFinished = false
         }
     }
 
@@ -156,7 +177,10 @@ final class FolderTools: ObservableObject {
     }
     func stop() { timer?.cancel(); timer = nil; cancelScan() }
     func cancelScan() { scanTask?.cancel() }
-    func showError(_ error: Error) { message = error.localizedDescription }
+    func showError(_ error: Error) {
+        if mode == 0 { watchMessage = error.localizedDescription }
+        else { scanMessage = error.localizedDescription }
+    }
     func addWatch(_ url: URL) async throws {
         let c = try cloud.accessCredentials()
         try DAVFiles.validateTarget(url, under: c.endpoint)
@@ -176,10 +200,11 @@ final class FolderTools: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(records).write(to: store, options: .atomic)
-        } catch { showError(error) }
+        } catch { watchMessage = error.localizedDescription }
     }
     func refresh() async {
         guard !polling, !watches.isEmpty else { return }
+        watchMessage = ""
         polling = true
         defer { polling = false }
         do {
@@ -199,20 +224,21 @@ final class FolderTools: ObservableObject {
                 if let i = watches.firstIndex(where: { $0.id == watch.id }) { records[c.connectionID]?[i].accept(result, at: Date()) }
             }
             save()
-        } catch { showError(error) }
+        } catch { watchMessage = error.localizedDescription }
     }
-    func count(_ url: URL) {
+    func count(_ url: URL, retryOnly: Bool = false) {
+        let base = retryOnly && scanURL == url && scanFinished ? scan : nil
         mode = 1
         let token = UUID(); generation = token
         scanTask?.cancel()
-        scanURL = url; scan = CloudFolderScan(); scanning = true; message = ""
+        scanURL = url; scan = base ?? CloudFolderScan(); scanning = true; scanFinished = false; scanMessage = ""
         scanTask = Task {
             defer { if token == generation { scanning = false } }
             do {
                 let c = try cloud.accessCredentials()
                 try DAVFiles.validateTarget(url, under: c.endpoint)
                 var lastUpdate = Date.distantPast
-                let final = try await CloudFolderScan.walk(url) { folder in
+                let final = try await CloudFolderScan.walk(url, retrying: base) { folder in
                     try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password,
                                             directory: folder, timeout: 30, requireComplete: true)
                 } report: { partial in
@@ -220,15 +246,19 @@ final class FolderTools: ObservableObject {
                 }
                 guard c.connectionID == cloud.savedConnectionID, generation == token else { return }
                 scan = final
-                message = final.exceedsRange ? "部分统计 · 累计容量超过可显示范围" : final.unreadable + final.unknownSizes > 0 ? "部分统计 · 有目录或大小暂不可读" : "统计完成"
+                scanFinished = true
+                scanMessage = final.exceedsRange ? "部分统计 · 累计容量超过可显示范围" : final.unreadable + final.unknownSizes > 0 ? "部分统计 · 有目录或大小暂不可读" : "统计完成"
             } catch {
                 guard generation == token else { return }
-                message = Task.isCancelled ? "已停止 · 保留已统计的结果" : error.localizedDescription
+                if let base { scan = base; scanFinished = true }
+                scanMessage = Task.isCancelled ? "已停止 · 保留已统计的结果" : error.localizedDescription
             }
         }
     }
     func reveal(_ remote: URL) {
-        guard let root = cloud.mountedPath, let endpoint = cloud.savedProfile?.endpoint else { return }
+        guard let root = cloud.mountedPath, let endpoint = cloud.savedProfile?.endpoint else {
+            showError(CloudFailure("请先启用访达位置，再定位云端项目。")); return
+        }
         do {
             try DAVFiles.validateTarget(remote, under: endpoint)
             let local = remote.pathComponents.dropFirst(endpoint.pathComponents.count)

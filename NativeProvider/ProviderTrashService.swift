@@ -41,7 +41,7 @@ extension ProviderService {
                 let (c, readOnly) = try trashLogin()
                 let trash = ProtectedTrash(providerCredentials: c)
                 let index = NativeProviderIndex(account: c.connectionID)
-                if input.action != .list {
+                if input.action != .list && input.action != .rules {
                     guard !readOnly else { throw ProviderWriteError.readOnly }
                     guard let id = input.id else { throw ProtectedTrash.Failure.noEntry }
                     switch input.action {
@@ -56,10 +56,14 @@ extension ProviderService {
                             }
                         }
                     case .unprotect: try await trash.unprotect(id)
-                    case .list: break
+                    case .enableVerification, .disableVerification:
+                        try await trash.setVerification(id, enabled: input.action == .enableVerification)
+                    case .list, .rules: break
                     }
                 }
-                let state = try await trash.snapshot { try index.protectedFolderURL($0, endpoint: c.endpoint) }
+                let state = try await trash.snapshot(rulesOnly: input.action == .rules) {
+                    try index.protectedFolderURL($0, endpoint: c.endpoint)
+                }
                 reply(try JSONEncoder().encode(state), nil)
             } catch { reply(nil, error.localizedDescription) }
         }

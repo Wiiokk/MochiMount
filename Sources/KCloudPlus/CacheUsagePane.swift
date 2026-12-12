@@ -18,14 +18,33 @@ struct CacheStorageBar: View {
                 (usage.protectedBytes, Workbench.storageProtected)
             ]
             var offset: CGFloat = 0
-            for (bytes, color) in portions where bytes > 0 {
+            for (index, portion) in portions.enumerated() where portion.0 > 0 {
+                let (bytes, color) = portion
                 let width = size.width * CGFloat(Double(bytes) / Double(usage.totalBytes))
                 if offset > 0 && width > 1 {
                     context.fill(Path(CGRect(x: offset + 1, y: 0, width: width - 1, height: size.height)), with: .color(color))
                 } else {
                     context.fill(Path(CGRect(x: offset, y: 0, width: width, height: size.height)), with: .color(color))
                 }
+                // Hatching remains legible when the three hues are indistinguishable.
+                if height >= 10, index == 2 {
+                    context.drawLayer { layer in
+                        layer.clip(to: Path(CGRect(x: offset, y: 0, width: width, height: height)))
+                        var marks = Path()
+                        for x in stride(from: offset, to: offset + width + height, by: 8) {
+                            marks.move(to: CGPoint(x: x, y: 0))
+                            marks.addLine(to: CGPoint(x: x - height, y: height))
+                        }
+                        layer.stroke(marks, with: .color(.white.opacity(0.36)), lineWidth: 1)
+                    }
+                }
                 offset += width
+            }
+            if height >= 10 {
+                for step in 1..<10 {
+                    let x = (size.width * CGFloat(step) / 10).rounded()
+                    context.fill(Path(CGRect(x: x, y: 0, width: 1, height: step == 5 ? 6 : 3)), with: .color(.black.opacity(0.36)))
+                }
             }
         }
         .frame(height: height)
@@ -40,6 +59,7 @@ struct CacheStorageBar: View {
     @Published var selection = Set<UUID>()
     @Published var confirmation = Set<UUID>()
     @Published var showAll = false
+    @Published var showProtected = false
 }
 
 @MainActor struct CacheUsagePane: View {
@@ -57,7 +77,7 @@ struct CacheStorageBar: View {
 
     private var target: Set<UUID> {
         let selected = local.selection.intersection(ready)
-        return selected.isEmpty ? ready : selected
+        return local.selection.isEmpty ? ready : selected
     }
 
     var body: some View {
@@ -76,7 +96,7 @@ struct CacheStorageBar: View {
                         recent
                     }
                     .frame(maxWidth: 930, alignment: .leading)
-                    .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 24)
+                    .padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 24)
                     .frame(maxWidth: .infinity)
                 }
             }
@@ -100,7 +120,7 @@ struct CacheStorageBar: View {
                 let next = sum.addingReportingOverflow(row.bytes)
                 return next.overflow ? Int64.max : next.partialValue
             }
-            Text("预计读取约 \(WorkspaceFormat.bytes(estimate)) 云端流量。逐个核对云端、本机与上传时的 SHA-256，一致后释放对应副本。可随时取消剩余项目。")
+            Text("选中 \(ids.count) 项，其他 \(max(0, workspace.recentUploads.count - ids.count)) 项不处理。预计下载约 \(WorkspaceFormat.bytes(estimate))。逐个核对云端、本机与上传时的 SHA-256，一致后释放对应副本。可随时取消剩余项目。")
         }
     }
 
@@ -109,8 +129,8 @@ struct CacheStorageBar: View {
         return VStack(alignment: .leading, spacing: 15) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("MochiMount 磁盘占用", systemImage: "internaldrive")
-                        .font(.headline).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
+                    Label("本机缓存占用", systemImage: "internaldrive")
+                        .font(Workbench.section).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
                     Text(merged.map { WorkspaceFormat.bytes($0.totalBytes) } ?? "—")
                         .font(.system(size: 33, weight: .medium, design: .rounded)).monospacedDigit()
                         .foregroundStyle(Workbench.ink)
@@ -128,11 +148,29 @@ struct CacheStorageBar: View {
                 }
             }
             if let usage = merged {
-                CacheStorageBar(usage: usage)
+                CacheStorageBar(usage: usage, height: 18)
                 HStack(alignment: .top, spacing: 10) {
                     datum("长期保留", usage.heldBytes, Workbench.storageHeld)
                     datum("可尝试释放", usage.reclaimableBytes, Workbench.storageFreeable)
                     datum("受保护", usage.protectedBytes, Workbench.storageProtected)
+                }
+                if usage.protectedBytes > 0 {
+                    DisclosureGroup(isExpanded: $local.showProtected) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(usage.protectedGroups, id: \.reason) { group in
+                                HStack {
+                                    Text(group.reason)
+                                    Spacer()
+                                    Text(WorkspaceFormat.bytes(group.bytes)).monospacedDigit()
+                                }
+                            }
+                            Text("完成传输、关闭占用的应用后刷新。尚未确定同步状态的文件会留在本机。")
+                                .foregroundStyle(Workbench.stone)
+                        }.font(Workbench.note).padding(.top, 6)
+                    } label: {
+                        Label("为什么有 \(WorkspaceFormat.bytes(usage.protectedBytes)) 暂时不能释放？", systemImage: "lock.shield")
+                            .font(Workbench.note)
+                    }
                 }
             }
             Divider().mochiTrayEdge()
@@ -143,13 +181,13 @@ struct CacheStorageBar: View {
                 sourceRow("应用离线副本", symbol: "arrow.down.to.line", usage: workspace.appDiskUsage, missing: "暂不可读")
             }
             if !workspace.cacheUsageMessage.isEmpty {
-                Label(workspace.cacheUsageMessage, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                Label(workspace.cacheUsageMessage, systemImage: "info.circle").font(Workbench.note).foregroundStyle(Workbench.stone)
             } else {
                 Text(merged?.isPartial == true ? "统计包含当前可读取的项目。" : "按文件已分配的数据块统计。APFS 共享数据块时，实际腾出的空间由系统计算。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Workbench.note).foregroundStyle(Workbench.stone)
             }
         }
-        .padding(18)
+        .padding(20)
         .mochiPaper()
     }
 
@@ -157,7 +195,7 @@ struct CacheStorageBar: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
-                Text(label).font(.caption).foregroundStyle(.secondary)
+                Text(label).font(Workbench.note).foregroundStyle(Workbench.stone)
             }
             Text(WorkspaceFormat.bytes(bytes)).font(.callout.weight(.semibold)).monospacedDigit()
         }
@@ -171,13 +209,13 @@ struct CacheStorageBar: View {
             Text(title).font(.callout.weight(.medium))
             Spacer(minLength: 5)
             if let usage {
-                if let free = usage.availableBytes {
+                if let free = usage.availableBytes, title == "访达下载" || free != workspace.finderDiskUsage?.availableBytes {
                     Text("所在卷可用 \(WorkspaceFormat.bytes(free))").foregroundStyle(.secondary).font(.caption)
                 }
                 Text(WorkspaceFormat.bytes(usage.totalBytes)).font(.callout.weight(.medium)).monospacedDigit()
                     .frame(minWidth: 72, alignment: .trailing)
             } else {
-                Text(workspace.cacheUsageBusy ? "正在读取…" : missing).font(.caption).foregroundStyle(.secondary)
+                Text(workspace.cacheUsageBusy ? "正在读取…" : missing).font(Workbench.note).foregroundStyle(Workbench.stone)
             }
         }.padding(.vertical, 10)
     }
@@ -198,7 +236,7 @@ struct CacheStorageBar: View {
             Divider().mochiTrayEdge()
             if !workspace.uploadCopySummary.isEmpty {
                 Label(workspace.uploadCopySummary, systemImage: "info.circle")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .font(Workbench.note).foregroundStyle(Workbench.stone).textSelection(.enabled)
             }
             if workspace.recentUploads.isEmpty {
                 Label("近 7 天没有已成功上传的文件记录", systemImage: "tray")
@@ -218,14 +256,20 @@ struct CacheStorageBar: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
+        .padding(20)
         .mochiPaper()
     }
 
     private var recentHeading: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("最近上传的下载副本").font(.headline).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
-            Text("近 7 天 · 上传完成后保留在这台 Mac 的可用副本").font(.caption).foregroundStyle(.secondary)
+            Text("最近上传 · 本地副本").font(Workbench.section).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
+            let bytes = workspace.recentUploads.filter { target.contains($0.id) }.reduce(Int64(0)) { sum, item in
+                let next = sum.addingReportingOverflow(max(0, item.bytes))
+                return next.overflow ? Int64.max : next.partialValue
+            }
+            Text(workspace.uploadCopiesBusy ? "正在核对本机副本…" :
+                 "近 7 天 · 可校验 \(ready.count) 项 · 预计回读 \(WorkspaceFormat.bytes(bytes))")
+                .font(Workbench.note).foregroundStyle(Workbench.stone)
         }
     }
 
@@ -236,7 +280,7 @@ struct CacheStorageBar: View {
                 if workspace.releasingUploadCopies {
                     Button("取消校验") { workspace.cancelUploadCopyVerification() }.mochiSecondaryControl()
                 } else {
-                    Text("检查副本…").font(.caption).foregroundStyle(.secondary)
+                    Text("检查副本…").font(Workbench.note).foregroundStyle(Workbench.stone)
                 }
             }
             if !local.selection.isEmpty {
@@ -246,7 +290,7 @@ struct CacheStorageBar: View {
             Button {
                 local.confirmation = target
             } label: {
-                Label(local.selection.isEmpty ? "批量校验并释放…" : "校验并释放 \(target.count) 项…", systemImage: "externaldrive.badge.minus")
+                Label(target.isEmpty ? "暂无可释放副本" : "校验并释放 \(target.count) 项…", systemImage: "externaldrive.badge.minus")
             }
             .disabled(target.isEmpty || workspace.uploadCopiesBusy)
             .keyboardShortcut("r", modifiers: [.command, .shift])
@@ -264,23 +308,24 @@ struct CacheStorageBar: View {
             .disabled(status?.state != .available || workspace.uploadCopiesBusy)
             FileGlyph(name: entry.name, directory: false, side: 20)
             VStack(alignment: .leading, spacing: 3) {
-                Text(entry.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(entry.name)
+                Text(entry.name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle).help(entry.name)
                 if let reason = status?.message, status?.state == .protected || status?.state == .unavailable || status?.state == .retained {
-                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(reason)
+                    Text(reason.contains("文件不存在") || reason.contains("项目不存在") || reason.contains("找不到此文件") ? "暂时无法定位本机副本，已跳过。请检查访达中的位置。" : reason).font(Workbench.note).foregroundStyle(Workbench.stone).lineLimit(3).help(reason)
                 }
                 let origin = entry.isFinder ? "访达" : "应用离线库"
-                let verification = entry.confirmation == nil ? "历史完成" : "云端已确认"
+                let evidence = workspace.uploadStatus(for: entry)
+                let verification = evidence?.title ?? "历史记录"
                 Text([origin, verification, WorkspaceFormat.bytes(entry.bytes),
-                      entry.date.formatted(date: .abbreviated, time: .shortened)].joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                      (evidence?.date ?? entry.date).formatted(date: .abbreviated, time: .shortened)].joined(separator: " · "))
+                    .font(Workbench.meta).foregroundStyle(evidence?.needsAttention == true ? Workbench.warning : Workbench.stone).lineLimit(2)
             }
             Spacer(minLength: 4)
             if let status {
                 Text(copyLabel(status)).font(.caption).foregroundStyle(status.state == .released ? Workbench.verified : .secondary)
                     .help(status.message ?? copyLabel(status))
-            } else { Text("待检查").font(.caption).foregroundStyle(.secondary) }
+            } else { Text("待检查").font(Workbench.note).foregroundStyle(Workbench.stone) }
             if workspace.jobs.contains(where: { $0.id == entry.id }) {
-                Button { openTransfer(entry.id) } label: { Image(systemName: "chevron.right") }
+                Button { openTransfer(entry.id) } label: { Image(systemName: "chevron.right").frame(width: 28, height: 28).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                     .help("查看上传确认").accessibilityLabel("查看 \(entry.name) 的上传确认")
             }
@@ -291,7 +336,7 @@ struct CacheStorageBar: View {
     private func copyLabel(_ state: UploadCopyResult) -> String {
         switch state.state {
         case .available: return WorkspaceFormat.bytes(state.bytes)
-        case .cloudOnly: return "仅云端"
+        case .cloudOnly: return "本机无副本"
         case .retained: return "已保留"
         case .protected: return "暂缓释放"
         case .unavailable: return "暂不可读"

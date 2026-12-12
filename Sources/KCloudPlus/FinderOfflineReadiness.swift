@@ -32,6 +32,20 @@ struct FinderOfflineFolder: Codable, Identifiable, Sendable {
     var problems = 0
     var detailCount = 0
     var details: [Detail] = []
+    // The detail preview is truncated independently. Keep a bounded batch of
+    // identities, never paths, for Finder to revalidate at request time.
+    private(set) var pendingTargets: [String]?
+    var retryTargets: [String] {
+        guard finished else { return [] }
+        var seen = Set<String>()
+        let targets = pendingTargets ?? details.filter { $0.canRetry && !$0.targetsParent }.map(\.target)
+        return targets.filter { seen.insert($0).inserted }
+    }
+    var readinessPercent: Int? {
+        guard finished, unreadDirectories == 0 else { return nil }
+        if isReady { return 100 }
+        return files > 0 ? min(99, Int(100 * Double(ready) / Double(files))) : nil
+    }
 
     var isReady: Bool {
         finished && ready == files && unreadDirectories == 0 && waitingDirectories == 0 && problems == 0
@@ -52,6 +66,10 @@ struct FinderOfflineFolder: Codable, Identifiable, Sendable {
 
     mutating func detail(id: String, targetsParent: Bool = false, path: String, message: String, retry: Bool, problem: Bool) {
         detailCount += 1
+        if retry && !targetsParent && (pendingTargets?.count ?? 0) < 256 {
+            if pendingTargets == nil { pendingTargets = [] }
+            pendingTargets?.append(id)
+        }
         if problem { problems += 1 }
         let detail = Detail(target: id, targetsParent: targetsParent, path: path, message: message, canRetry: retry, isProblem: problem)
         // Keep the IPC response bounded on large trees. Errors take precedence over queued downloads.

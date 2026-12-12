@@ -11,11 +11,13 @@ final class ProviderRecovery: @unchecked Sendable {
         let target: URL?
         let deleting: Bool
         var backupSHA256: Data?
+        var preparingDeletion: Bool?
     }
     private let file: URL
     private let descriptor: Int32
+    private let armedRecord: Data?
 
-    private static func directory(_ c: DAVAccessCredentials) throws -> URL {
+    static func directory(_ c: DAVAccessCredentials) throws -> URL {
         let address = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let identity = Data([c.connectionID, c.username, c.endpoint.absoluteString].joined(separator: "\u{0}").utf8)
         let key = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
@@ -30,7 +32,12 @@ final class ProviderRecovery: @unchecked Sendable {
         let descriptor = open(file.path, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR | O_EXLOCK, 0o600)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         do {
-            let bytes = try JSONEncoder().encode(Record(original: source, backup: backup, target: target, deleting: deleting, backupSHA256: backupSHA256))
+            var record = Record(original: source, backup: backup, target: target, deleting: deleting, backupSHA256: backupSHA256)
+            if deleting && backupSHA256 != nil {
+                self.armedRecord = try JSONEncoder().encode(record)
+                record.preparingDeletion = true
+            } else { self.armedRecord = nil }
+            let bytes = try JSONEncoder().encode(record)
             try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: bytes)
             guard fsync(descriptor) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
@@ -40,6 +47,17 @@ final class ProviderRecovery: @unchecked Sendable {
         }
         self.file = file
         self.descriptor = descriptor
+    }
+
+    /// Persist the point of no automatic restoration before sending DELETE. The exclusive
+    /// descriptor stays locked throughout. An interrupted rewrite is deliberately unreadable.
+    func armDeletion() throws {
+        guard let armedRecord else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try handle.truncate(atOffset: 0)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: armedRecord)
+        guard fsync(descriptor) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
 
     func resolved() { _ = unlink(file.path) }
@@ -67,7 +85,8 @@ final class ProviderRecovery: @unchecked Sendable {
                 try DAVFiles.validateTarget(record.backup, under: c.endpoint)
                 if let target = record.target { try DAVFiles.validateTarget(target, under: c.endpoint) }
                 guard let parked = try await DAVFiles.metadata(at: record.backup, credentials: c) else { _ = unlink(file.path); continue }
-                guard !record.deleting, try await DAVFiles.metadata(at: record.original, credentials: c) == nil else { continue }
+                guard !record.deleting || (record.preparingDeletion == true && record.backupSHA256 != nil),
+                      try await DAVFiles.metadata(at: record.original, credentials: c) == nil else { continue }
                 if let target = record.target, target.pathComponents != record.original.pathComponents,
                    try await DAVFiles.metadata(at: target, credentials: c) != nil { continue }
                 if let expected = record.backupSHA256 {

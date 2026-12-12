@@ -69,53 +69,37 @@ extension Notification.Name {
     @ViewState private var message: String?
     @ViewState private var revision = 0
 
+    @ViewState private var askVerify: FinderTrashFolder?
+    @ViewState private var askDisable: FinderTrashFolder?
+    @ViewState private var failed = false
+
+    private var readOnly: Bool { model.savedReadOnly || model.actualReadOnly == true }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Text("最近删除").font(.title2.bold())
-                    Spacer()
-                    Button("刷新") { revision += 1 }.disabled(busy || !model.nativeFinderEnabled)
+            VStack(alignment: .leading, spacing: 20) {
+                if let message {
+                    Label(message, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                        .font(Workbench.note).foregroundStyle(failed ? Workbench.warning : Workbench.verified)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
-                if let message { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
                 if model.nativeFinderEnabled {
-                    GroupBox("受保护的文件夹") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("在“123云盘”中右键点按文件夹，选择“开启删除保护（7 天）”。从这台 Mac 的访达删除其中的项目后，可在这里恢复。到期后，MochiMount 会在下次维护时清理恢复副本。")
-                                .foregroundStyle(.secondary)
-                            ForEach(state?.folders ?? []) { folder in
-                                HStack {
-                                    Label(folder.path.joined(separator: "/"), systemImage: "folder")
-                                    Spacer()
-                                    Button("关闭保护") { act(.init(action: .unprotect, id: folder.id)) }
-                                        .disabled(busy || model.savedReadOnly)
-                                }
-                            }
-                        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if let state, state.items.isEmpty {
-                        Text("暂无受保护的删除记录").foregroundStyle(.secondary)
-                    }
-                    ForEach(state?.items ?? []) { entry in
-                        HStack(spacing: 12) {
-                            Image(systemName: entry.directory ? "folder" : "doc").foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(entry.path.last ?? "").fontWeight(.semibold)
-                                Text("/" + entry.path.joined(separator: "/")).textSelection(.enabled)
-                                Text("删除于 " + entry.deleted.formatted(date: .abbreviated, time: .shortened)
-                                     + " · 到期 " + entry.expires.formatted(date: .abbreviated, time: .shortened))
-                                if let detail = entry.detail { Text(detail) }
-                            }.font(.callout)
-                            Spacer()
-                            Button("恢复到原位置") { act(.init(action: .restore, id: entry.id)) }
-                                .disabled(!entry.ready || busy || model.savedReadOnly)
-                        }.padding(12).mochiPaper()
+                    if let state {
+                        rules(state)
+                        history(state)
+                    } else if busy {
+                        ProgressView("正在读取保护记录…").frame(maxWidth: .infinity).padding(.top, 60)
+                    } else {
+                        Button("重新读取") { revision += 1 }
                     }
                 } else {
-                    Text("启用并连接原生访达位置后，可查看本账号的删除保护记录。").foregroundStyle(.secondary)
+                    VStack(spacing: 12) {
+                        Image(systemName: "externaldrive.badge.icloud").font(.system(size: 32)).foregroundStyle(Workbench.accent)
+                        Text("启用访达位置后可管理删除保护").font(Workbench.section)
+                        FinderEntryControl(model: model)
+                    }.frame(maxWidth: .infinity).padding(.vertical, 60).mochiPaper()
                 }
-                if busy { ProgressView().controlSize(.small) }
-            }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: 820, alignment: .leading).padding(24).frame(maxWidth: .infinity)
         }
         .task(id: revision) {
             guard !busy, model.nativeFinderEnabled, let account = model.savedConnectionID else { return }
@@ -124,6 +108,145 @@ extension Notification.Name {
         .onReceive(NotificationCenter.default.publisher(for: .finderTrashChanged)) { note in
             if note.object as? String == model.savedConnectionID { revision += 1 }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // A protection rule is normally added in Finder while this panel is still open.
+            if !busy && state != nil { revision += 1 }
+        }
+        .alert("为重要文件夹开启增强校验？",
+               isPresented: Binding(get: { askVerify != nil }, set: { if !$0 { askVerify = nil } }),
+               presenting: askVerify) { folder in
+            Button("取消", role: .cancel) {}
+            Button("开启增强校验") { act(.init(action: .enableVerification, id: folder.id)) }
+        } message: { folder in
+            Text("今后在这台 Mac 的“\(folder.path.last ?? "")”及其子目录上传文件时，将完整下载新版并核对 SHA-256。每上传 1 GB 至少额外下载 1 GB，覆盖文件还会读取旧版。校验失败时保留旧版备份。")
+        }
+        .alert("关闭这个文件夹的保护？",
+               isPresented: Binding(get: { askDisable != nil }, set: { if !$0 { askDisable = nil } }),
+               presenting: askDisable) { folder in
+            Button("取消", role: .cancel) {}
+            Button("关闭保护", role: .destructive) { act(.init(action: .unprotect, id: folder.id)) }
+        } message: { folder in
+            Text("将移除“\(folder.path.last ?? "")”的删除保护与增强校验规则。其他文件夹的规则继续生效。已有删除记录保留至各自到期日。")
+        }
+    }
+
+    private func rules(_ state: FinderTrashSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: state.folders.isEmpty ? "shield" : "checkmark.shield.fill")
+                    .font(.system(size: 19, weight: .medium)).foregroundStyle(Workbench.accent)
+                    .frame(width: 36, height: 36)
+                    .background(Workbench.sand, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(state.folders.isEmpty ? "尚未保护任何文件夹" : "已保护 \(state.folders.count) 个文件夹")
+                    .font(Workbench.title).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                if busy { ProgressView().controlSize(.small) }
+                Button { revision += 1 } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 16, height: 20)
+                }.mochiSecondaryControl().disabled(busy).help("刷新记录").accessibilityLabel("刷新记录")
+            }
+            Text("在访达的“123云盘”中右键点按文件夹，选择“开启删除保护（7 天）”。")
+                .font(Workbench.note).foregroundStyle(Workbench.stone).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+            if readOnly {
+                Label("当前连接只读，暂时无法修改保护规则或恢复项目。", systemImage: "lock")
+                    .font(Workbench.note).foregroundStyle(Workbench.stone)
+            } else if state.folders.isEmpty {
+                Button { model.openVolume() } label: { Label("去访达选择文件夹", systemImage: "folder.badge.plus") }
+            }
+            if !state.folders.isEmpty {
+                ForEach(state.folders) { folder in
+                    Divider()
+                    ruleRow(folder, inherited: state.folders.contains {
+                        $0.id != folder.id && $0.enhancedVerification == true && folder.path.starts(with: $0.path)
+                    })
+                }
+                Text("增强校验会在上传后回读整个文件，对比 SHA-256。开启后会增加流量和传输时间。")
+                    .font(Workbench.note).foregroundStyle(Workbench.stone)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(20).frame(maxWidth: .infinity, alignment: .leading).mochiPaper()
+    }
+
+    private func ruleRow(_ folder: FinderTrashFolder, inherited: Bool) -> some View {
+        HStack(spacing: 12) {
+            FileGlyph(name: folder.path.last ?? "", directory: true, side: 28)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(folder.path.last ?? "").font(Workbench.label)
+                Text(parentPath(folder.path)).font(Workbench.meta).foregroundStyle(Workbench.stone)
+            }.lineLimit(1).truncationMode(.middle).help(folder.path.joined(separator: "/"))
+            Spacer(minLength: 4)
+            if inherited && folder.enhancedVerification != true {
+                Label("上级已启用校验", systemImage: "checkmark.shield").font(Workbench.note).foregroundStyle(Workbench.verified)
+            } else {
+                Toggle("增强校验", isOn: Binding(get: { folder.enhancedVerification == true }, set: { enabled in
+                    if enabled { askVerify = folder }
+                    else { act(.init(action: .disableVerification, id: folder.id)) }
+                })).toggleStyle(.switch).font(Workbench.note).disabled(busy || readOnly)
+                    .accessibilityLabel("为\(folder.path.last ?? "文件夹")启用增强校验")
+            }
+            Button("关闭保护…") { askDisable = folder }
+                .mochiSecondaryControl().controlSize(.small).disabled(busy || readOnly)
+        }.padding(.vertical, 2)
+    }
+
+    private func history(_ state: FinderTrashSnapshot) -> some View {
+        let ready = state.items.filter { $0.ready && $0.expires > Date() }.count
+        let expired = state.items.filter { $0.expires <= Date() }.count
+        let used = state.items.compactMap(\.bytes).filter { $0 > 0 }.reduce(Int64(0)) { a, b in a > Int64.max - b ? Int64.max : a + b }
+        let partial = state.items.contains { $0.bytes == nil }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("删除记录").font(Workbench.section).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if !state.items.isEmpty {
+                    Text("\(ready) 项可恢复" + (expired > 0 ? " · \(expired) 项已到期" : "") +
+                         (used > 0 ? " · 云端占用" + (partial ? "至少 " : " ") + WorkspaceFormat.bytes(used) : ""))
+                        .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
+                }
+            }
+            if state.items.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "tray").font(.system(size: 26)).foregroundStyle(Workbench.accent)
+                    Text(state.folders.isEmpty ? "开启保护后可撤销删除" : "暂无待恢复的项目").font(Workbench.label)
+                    Text("仅保护这台 Mac 通过访达删除的项目。恢复副本占用云端空间，7 天后自动清理。")
+                        .font(Workbench.note).foregroundStyle(Workbench.stone)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity).padding(.horizontal, 20).padding(.vertical, 34).mochiPaper()
+            } else {
+                Text("仅列出这台 Mac 通过访达删除的受保护项目。恢复副本到期后自动清理。")
+                    .font(Workbench.note).foregroundStyle(Workbench.stone)
+                LazyVStack(spacing: 10) {
+                    ForEach(state.items) { entry in
+                        HStack(spacing: 14) {
+                            FileGlyph(name: entry.path.last ?? "", directory: entry.directory, side: 32)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.path.last ?? "").font(Workbench.label).lineLimit(1).truncationMode(.middle)
+                                Text(parentPath(entry.path)).lineLimit(2).textSelection(.enabled)
+                                    .font(Workbench.note).foregroundStyle(Workbench.stone)
+                                Text("删除 " + entry.deleted.formatted(date: .numeric, time: .shortened)
+                                     + " · 到期 " + entry.expires.formatted(date: .numeric, time: .shortened))
+                                    .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
+                                if let detail = entry.detail {
+                                    Text(detail).font(Workbench.note).foregroundStyle(Workbench.warning)
+                                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                }
+                            }
+                            Spacer()
+                            if entry.ready && entry.expires > Date() {
+                                Button("恢复到原位置") { act(.init(action: .restore, id: entry.id)) }
+                                    .mochiSecondaryControl().disabled(busy || readOnly)
+                            }
+                        }.padding(16).mochiPaper()
+                    }
+                }
+            }
+        }
+    }
+
+    private func parentPath(_ components: [String]) -> String {
+        "123云盘" + components.dropLast().map { "/" + $0 }.joined()
     }
 
     private func act(_ request: FinderTrashRequest) {
@@ -134,14 +257,23 @@ extension Notification.Name {
     private func perform(_ request: FinderTrashRequest, account: String) async {
         guard !busy else { return }
         busy = true
+        message = nil
         defer { busy = false }
         do {
             let result = try await NativeProviderHost.protectedTrash(account: account, request)
             guard account == model.savedConnectionID, !Task.isCancelled else { return }
             state = result
-            message = request.action == .restore ? "已恢复到原位置。" : nil
+            failed = false
+            switch request.action {
+            case .restore: message = "已恢复到原位置。"
+            case .enableVerification: message = "已开启增强校验，后续上传将回读云端文件。"
+            case .disableVerification: message = "已移除这条增强校验规则，删除保护仍然生效。"
+            case .unprotect: message = "已关闭这条保护规则。"
+            case .list, .rules: break
+            }
         } catch {
             guard account == model.savedConnectionID, !Task.isCancelled else { return }
+            failed = true
             message = error.localizedDescription
         }
     }

@@ -38,6 +38,7 @@ extension NativeProvider {
         case ProviderWriteError.readOnly: return CocoaError(.fileWriteVolumeReadOnly)
         case DAVProbeError.http(507): code = .insufficientQuota
         case ProviderWriteError.versionChanged, ProviderWriteError.missingValidation, ProviderWriteError.fileType,
+             ProviderWriteError.contentMismatch, ProviderWriteError.incompleteDirectory,
              ProviderWriteError.recovery, DAVFileError.invalidName, is Pan123WebDAV.NameError: code = .cannotSynchronize
         default:
             return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
@@ -96,6 +97,7 @@ extension NativeProvider {
                 let state = receipt.appendingPathExtension("upload")
                 let interrupted = try? JSONDecoder().decode(InterruptedUpload.self, from: Data(contentsOf: state))
                 var uploadedProof: UploadFingerprint?
+                var verified = false
                 var remote = try await DAVFiles.metadata(at: target, credentials: c)
                 if let existing = remote {
                     let known = try self.item(existing, using: c)
@@ -109,8 +111,11 @@ extension NativeProvider {
                         remote = try await ManagedUpload.recover(interrupted, at: target, credentials: c)
                         uploadedProof = proof
                         guard remote != nil else { throw NSFileProviderError(.serverUnreachable) }
+                        verified = true
                     } else if !replayed && !(options.contains(.mayAlreadyExist) && existing.isDirectory == isDir && (isDir || url == nil)) {
                         throw try collision(existing, c)
+                    } else if replayed, !isDir, url != nil {
+                        verified = true // acceptsReplay already compared the bytes with the supplied clone.
                     }
                 } else if isDir {
                     try origin.beginCommit()
@@ -144,6 +149,15 @@ extension NativeProvider {
                 }
                 if remote == nil { remote = try await ProviderDAVWrites.require(target, c) }
                 guard let remote else { throw ProviderWriteError.missingContents }
+                if let uploadedProof, !verified, try await ProtectedTrash(c).needsVerification(at: target,
+                    lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
+                    job.checkpoint("正在回读云端文件，核对 SHA-256。")
+                    // Once committed, finish verification even if Finder cancels the original request.
+                    guard try await Task.detached(operation: {
+                        try await ManagedUpload.matches(remote, proof: uploadedProof, credentials: c)
+                    }).value else { throw ProviderWriteError.contentMismatch }
+                    verified = true
+                }
                 let result = try item(remote, using: c)
                 job.identify(result)
                 if let uploadedProof {
@@ -157,7 +171,9 @@ extension NativeProvider {
                 let saved = try item(remote, using: c)
                 origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
                 signal([saved.parentItemIdentifier])
-                job.finish(confirmedUpload: UploadConfirmation(remote))
+                var confirmation = UploadConfirmation(remote)
+                if verified { confirmation?.contentVerifiedAt = Date() }
+                job.finish(confirmedUpload: confirmation)
                 completionHandler(saved, [], false, nil)
             } catch {
                 var failure = error
@@ -230,12 +246,14 @@ extension NativeProvider {
                 } else { target = current.url }
                 try ProtectedTrash(c).guardUserPath(target)
                 let moving = target.pathComponents != current.url.pathComponents
+                let verify = hasContent ? try await ProtectedTrash(c).needsVerification(at: target, from: current.url,
+                    lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) : false
                 let strict: Bool
                 if #available(macOS 26, *) { strict = options.contains(.failOnConflict) } else { strict = false }
                 if (hasContent || moving || strict), old.itemVersion.contentVersion != version.contentVersion {
                     guard !strict, hasContent, let newContents else { throw ProviderWriteError.versionChanged }
                     let copy = try await ProviderDAVWrites.saveConflict(file: checkedContents(newContents), preferred: target.lastPathComponent,
-                                                                       parent: target.deletingLastPathComponent(), c: c,
+                                                                       parent: target.deletingLastPathComponent(), c: c, verifyContents: verify,
                                                                        record: { entry, proof in
                                                                            let id = try self.item(entry, using: c).itemIdentifier
                                                                            try self.index.recordUpload(proof, for: id)
@@ -246,7 +264,9 @@ extension NativeProvider {
                     job.savedConflict(conflict)
                     try ProviderLocalMetadata.update(changed, fields: fields, domain: domain, identifier: conflict.itemIdentifier)
                     signal([old.parentItemIdentifier, conflict.parentItemIdentifier])
-                    job.finish(confirmedUpload: UploadConfirmation(copy))
+                    var confirmation = UploadConfirmation(copy)
+                    if verify { confirmation?.contentVerifiedAt = Date() }
+                    job.finish(confirmedUpload: confirmation)
                     completionHandler(old, [], true, nil)
                     return
                 }
@@ -257,6 +277,7 @@ extension NativeProvider {
                 if hasContent {
                     guard let newContents else { throw ProviderWriteError.missingContents }
                     result = try await ProviderDAVWrites.replace(current, to: target, contents: checkedContents(newContents), c,
+                                                                 verifyContents: verify,
                                                                  record: { _, proof in
                                                                      job.recordProof(proof)
                                                                      do { try self.index.recordUpload(proof, for: id) }
@@ -276,7 +297,9 @@ extension NativeProvider {
                 job.identify(saved)
                 origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
                 signal([old.parentItemIdentifier, saved.parentItemIdentifier])
-                job.finish(confirmedUpload: hasContent ? UploadConfirmation(result) : nil)
+                var confirmation = hasContent ? UploadConfirmation(result) : nil
+                if verify { confirmation?.contentVerifiedAt = Date() }
+                job.finish(confirmedUpload: confirmation)
                 completionHandler(saved, [], false, nil)
             } catch {
                 let retryable: Bool

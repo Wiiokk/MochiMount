@@ -92,4 +92,7 @@ struct AppConfiguration: Codable {
     var profile: ConnectionProfile?
     var mount = MountPreferences()
     var intentRecord: MountIntentRecord?
+    // A readable extension keychain entry alone cannot establish that it
+    // received a newly rotated password or permission change before a restart.
+    var pendingFinderConfiguration: String?
 }

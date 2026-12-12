@@ -96,6 +96,8 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
         return conflictItemID ?? itemID
     }
 
+    var isFolderTransfer: Bool { operation == "createFolder" }
+
     var canCheckUpload: Bool {
         isUpload && state == .succeeded && (uploadConfirmation?.bytes ?? totalBytes) != nil &&
             (isFinder ? finalFinderUploadID != nil : (finalUploadURL != nil || directory != nil))
@@ -287,7 +289,10 @@ final class WorkspaceModel: ObservableObject {
         return CacheDiskUsage(heldBytes: snapshots.reduce(0) { $0 + $1.heldBytes },
                               reclaimableBytes: snapshots.reduce(0) { $0 + $1.reclaimableBytes },
                               protectedBytes: snapshots.reduce(0) { $0 + $1.protectedBytes },
-                              isPartial: snapshots.contains(where: \.isPartial) || (cloud.nativeFinderEnabled && snapshots.count < 2))
+                              isPartial: snapshots.contains(where: \.isPartial) || (cloud.nativeFinderEnabled && snapshots.count < 2),
+                              protection: snapshots.reduce(into: [String: Int64]()) { result, usage in
+                                  result.merge(usage.protection ?? [:], uniquingKeysWith: +)
+                              })
     }
     @Published private(set) var recentUploads: [RecentUpload] = []
     @Published private(set) var uploadCopyStatus: [UUID: UploadCopyResult] = [:]
@@ -345,6 +350,13 @@ final class WorkspaceModel: ObservableObject {
     private let archivedIssueFile: URL
     private let recentUploadFile: URL
     private let uploadBatchFile: URL
+    private let uploadCheckFile: URL
+    private var checkHistory: [String: [UUID: UploadCloudCheck]] = [:]
+    private var checkSession = UUID()
+    private var previousHealth: ConnectionHealth = .idle
+    private var autoChecked = Set<UUID>()
+    private var rechecks: [UUID] = []
+    private var nextAutoCheck = Date.distantPast
     private var archivedIssues: [String: ClearedSyncIssueLog] = [:]
     private var managedRecentUploads: [String: [RecentUpload]] = [:]
     private var uploadBatchHistory: [String: [UploadBatch]] = [:]
@@ -379,7 +391,7 @@ final class WorkspaceModel: ObservableObject {
     private var listing: Task<Void, Never>?
     private var mutation: Task<Void, Never>?
     private var quotaTask: Task<Void, Never>?
-    private var lastQuota: Date?
+    private(set) var lastQuota: Date?
     private var listingID = UUID()
     private var subscriptions = Set<AnyCancellable>()
     private var activityPoll: Task<Void, Never>?
@@ -397,6 +409,11 @@ final class WorkspaceModel: ObservableObject {
         archivedIssueFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("archived-sync-issues.json")
         recentUploadFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("recent-cloud-uploads.json")
         uploadBatchFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("upload-batches.json")
+        uploadCheckFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("upload-evidence.json")
+        if let bytes = try? Data(contentsOf: uploadCheckFile),
+           let saved = try? JSONDecoder().decode([String: [UUID: UploadCloudCheck]].self, from: bytes) {
+            checkHistory = saved
+        }
         if let bytes = try? Data(contentsOf: uploadBatchFile),
            let batches = try? JSONDecoder().decode([String: [UploadBatch]].self, from: bytes) { uploadBatchHistory = batches }
         if let bytes = try? Data(contentsOf: hiddenFinderFile),
@@ -431,6 +448,7 @@ final class WorkspaceModel: ObservableObject {
         cloud.objectWillChange.debounce(for: .milliseconds(30), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 self?.synchronizeAccount()
+                self?.trackReconnection()
                 self?.rebuildIssues()
             }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: .init("MochiMountAuthorizationRepaired"))
@@ -451,6 +469,7 @@ final class WorkspaceModel: ObservableObject {
             }
             self.startNext()
             self.readFinderActivity()
+            self.retryRecoveredCheck()
             let finderReporting = self.cloud.nativeFinderEnabled && Date().timeIntervalSince(self.lastFinderContact) < 30
             self.batchAlerts.update(account: self.account, batches: self.uploadBatches,
                 running: Set(self.jobs.lazy.filter { $0.state == .running && (!$0.isFinder || finderReporting) }.map(\.id)),
@@ -471,7 +490,11 @@ final class WorkspaceModel: ObservableObject {
         uploadCopiesTask?.cancel()
         uploadCopiesTask = nil
         recentUploads = []; uploadCopyStatus = [:]; uploadCopiesBusy = false; releasingUploadCopies = false; uploadCopySummary = ""
-        checkingUploadIDs = []; cloudUploadChecks = [:]; requestedTransferID = nil
+        checkSession = UUID()
+        previousHealth = .idle
+        autoChecked.removeAll()
+        rechecks = []
+        checkingUploadIDs = []; cloudUploadChecks = new.flatMap { checkHistory[$0] } ?? [:]; requestedTransferID = nil
         uploadBatches = []; requestedUploadBatchID = nil
         finderDiskUsage = nil; appDiskUsage = nil; cacheUsageBusy = false; cacheUsageMessage = ""
         selectedIssueID = nil; issueActionMessage = ""
@@ -493,6 +516,8 @@ final class WorkspaceModel: ObservableObject {
             save(archivedIssues, to: archivedIssueFile)
             managedRecentUploads.removeValue(forKey: prior)
             save(managedRecentUploads, to: recentUploadFile)
+            checkHistory.removeValue(forKey: prior)
+            save(checkHistory, to: uploadCheckFile)
             uploadBatchHistory.removeValue(forKey: prior)
             save(uploadBatchHistory, to: uploadBatchFile)
             saveHistory()
@@ -526,7 +551,10 @@ final class WorkspaceModel: ObservableObject {
                 let c = try cloud.accessCredentials()
                 let list = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: path)
                 guard !Task.isCancelled, listingID == ticket, cloud.savedConnectionID == key else { return }
-                entries = list.map(CloudRemoteEntry.init(remote:))
+                let rules = cloud.nativeFinderEnabled && path.pathComponents == c.endpoint.pathComponents
+                    ? try? await NativeProviderHost.protectedTrash(account: key, .init(action: .rules)) : nil
+                guard !Task.isCancelled, listingID == ticket, cloud.savedConnectionID == key else { return }
+                entries = list.filter { $0.name != rules?.reservedDirectory }.map(CloudRemoteEntry.init(remote:))
                 if lastQuota.map({ Date().timeIntervalSince($0) > 60 }) ?? true { fetchQuota(c) }
             } catch {
                 guard !Task.isCancelled, listingID == ticket else { return }
@@ -580,14 +608,49 @@ final class WorkspaceModel: ObservableObject {
 
     func createDirectory(_ name: String) {
         mutate { path, c in
+            let url = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: path, name: name)
+            _ = try await self.checkWriteRules(url, credentials: c)
             try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password, directory: path, name: name)
         }
     }
 
-    func delete(_ entry: CloudRemoteEntry) {
-        guard entries.contains(entry) else { return }
-        mutate { _, c in
-            try await DAVFiles.delete(endpoint: c.endpoint, username: c.username, password: c.password, entry: entry.remote)
+    func prepareFinderDeletion(_ entry: CloudRemoteEntry) async -> String? {
+        guard let key = account, entries.contains(entry), !cloud.savedReadOnly,
+              let endpoint = cloud.savedProfile?.endpoint else { return nil }
+        guard cloud.nativeFinderEnabled else {
+            listingMessage = "请先启用访达位置。删除由访达统一处理，以保留文件夹保护规则。"
+            return nil
+        }
+        do {
+            let path = try BrowserSafety.relative(entry.remote.url, endpoint: endpoint)
+            let rules = try await NativeProviderHost.protectedTrash(account: key, .init(action: .rules))
+            guard key == cloud.savedConnectionID, entries.contains(entry), cloud.nativeFinderEnabled else { return nil }
+            guard path.first != rules.reservedDirectory else { throw CloudFailure("恢复区由「最近删除」管理。") }
+            return rules.protects(path, directory: entry.isDirectory)
+                ? "当前目录已保护。通过此 Mac 的访达删除后，恢复副本保留 7 天。"
+                : "当前目录未受保护。删除后无法从 MochiMount 的「最近删除」恢复。"
+        } catch {
+            if account == key { listingMessage = "无法确认保护规则，已停止操作。\(error.localizedDescription)" }
+            return nil
+        }
+    }
+
+    func revealForDeletion(_ entry: CloudRemoteEntry) {
+        guard let key = account, entries.contains(entry), !cloud.savedReadOnly,
+              let endpoint = cloud.savedProfile?.endpoint, cloud.nativeFinderEnabled else { return }
+        Task {
+            do {
+                let path = try BrowserSafety.relative(entry.remote.url, endpoint: endpoint)
+                let rules = try await NativeProviderHost.protectedTrash(account: key, .init(action: .rules))
+                let state = try await NativeProviderHost.state(account: key)
+                guard cloud.savedConnectionID == key, state.enabled, let root = state.root,
+                      cloud.mountedPath == root.path, entries.contains(entry) else { throw DAVFileError.stale }
+                let url = try BrowserSafety.finderSelection(path, in: root, rules: rules)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                listingMessage = "已请求访达定位。请核对选中的项目后再移到废纸篓。"
+            } catch {
+                if account == key { listingMessage = "无法定位访达项目。\(error.localizedDescription)" }
+            }
         }
     }
 
@@ -607,6 +670,16 @@ final class WorkspaceModel: ObservableObject {
                 listingMessage = error.localizedDescription
             }
         }
+    }
+
+    private func checkWriteRules(_ target: URL, credentials c: DAVAccessCredentials) async throws -> Bool {
+        let path = try BrowserSafety.relative(target, endpoint: c.endpoint)
+        guard !BrowserSafety.possibleVault(path) else { throw CloudFailure("请勿将文件写入云端恢复区。") }
+        let verify = cloud.nativeFinderEnabled
+            ? try await NativeProviderHost.enhancedVerification(account: c.connectionID, endpoint: c.endpoint, remote: target)
+            : true
+        guard c.connectionID == cloud.savedConnectionID, !cloud.savedReadOnly else { throw DAVFileError.stale }
+        return verify
     }
 
     func upload(_ urls: [URL]) {
@@ -697,7 +770,7 @@ final class WorkspaceModel: ObservableObject {
         managed[index].message = ""
         managed[index].uploadConfirmation = nil
         managed[index].finalUploadURL = nil
-        cloudUploadChecks.removeValue(forKey: managed[index].id)
+        if cloudUploadChecks.removeValue(forKey: managed[index].id) != nil { saveUploadChecks() }
         saveHistory(); publishJobs(); startNext()
     }
 
@@ -730,7 +803,7 @@ final class WorkspaceModel: ObservableObject {
             managed.removeAll { $0.id == id && $0.account == item.account }
             saveHistory()
         }
-        cloudUploadChecks.removeValue(forKey: id)
+        // A hidden transfer can still have a recent-upload copy. Keep its latest proof.
         publishJobs()
     }
 
@@ -748,7 +821,6 @@ final class WorkspaceModel: ObservableObject {
             hiddenFinder[account, default: []].formUnion(native)
             saveHiddenFinder()
         }
-        for id in completed.map(\.id) { cloudUploadChecks.removeValue(forKey: id) }
         publishJobs()
     }
 
@@ -779,10 +851,21 @@ final class WorkspaceModel: ObservableObject {
                 guard !cloud.savedReadOnly else { throw CloudFailure("已启用只读模式。") }
                 let c = try cloud.accessCredentials()
                 guard c.connectionID == job.account else { throw CloudFailure("原连接已更改。") }
+                let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: job.name)
+                let verify = try await checkWriteRules(target, credentials: c)
                 let upload = try await uploadOrRecover(job, file: file, directory: dir, credentials: c, attempt: attempt)
                 let final = upload.entry
                 var confirmation = UploadConfirmation(final)
                 confirmation?.fingerprint = upload.proof
+                if verify {
+                    update(job.id) { $0.message = "已提交 · 正在回读云端内容…" }
+                    // Keep the upload journal intact until the cloud bytes are proven.
+                    // A retry checks the existing destination before considering another PUT.
+                    guard try await ManagedUpload.matches(final, proof: upload.proof, credentials: c) else {
+                        throw CloudFailure("文件已经提交，但云端内容不一致。请保留原件并重新核对。")
+                    }
+                    confirmation?.contentVerifiedAt = Date()
+                }
                 try AppUploadBaselines().save(upload.proof, remote: final.url, account: c.connectionID,
                                               at: confirmation?.confirmedAt ?? Date())
                 update(job.id) { item in
@@ -1018,7 +1101,7 @@ final class WorkspaceModel: ObservableObject {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
-    private func publishJobs(silentIssues: Bool = false) {
+    private func publishJobs(silentIssues: Bool = false, finderSnapshot: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         let rows = managed.filter { $0.account == account } + finder.filter {
             !(hiddenFinder[$0.account]?.contains($0.id) == true && $0.state.isTerminal)
@@ -1048,7 +1131,7 @@ final class WorkspaceModel: ObservableObject {
         if jobs != next { jobs = next }
         updateRecentUploads()
         rebuildIssues(silent: silentIssues)
-        observeUploadBatches()
+        observeUploadBatches(finderSnapshot: finderSnapshot)
     }
 
     func refreshFinderActivity() {
@@ -1064,8 +1147,15 @@ final class WorkspaceModel: ObservableObject {
             defer { activityPoll = nil }
             guard let bytes = try? await NativeProviderHost.activity(account: key), !Task.isCancelled,
                   key == account else { return }
+            if bytes == lastActivity, readInitialFinderSnapshot {
+                lastFinderContact = Date()
+                if uploadBatches.contains(where: { $0.items.contains { $0.missingSince != nil && $0.result.inProgress } }) {
+                    observeUploadBatches(finderSnapshot: true)
+                }
+                return
+            }
+            guard let activity = try? JSONDecoder().decode([FinderActivity].self, from: bytes) else { return }
             lastFinderContact = Date()
-            guard bytes != lastActivity, let activity = try? JSONDecoder().decode([FinderActivity].self, from: bytes) else { return }
             lastActivity = bytes
             updateFinder(activity, account: key)
         }
@@ -1093,8 +1183,10 @@ final class WorkspaceModel: ObservableObject {
             $0.resolvedBy == nil && ($0.activityDate ?? $0.date) > repaired }) {
             cloud.requireReauthorization(account: key)
         }
-        publishJobs(silentIssues: !readInitialFinderSnapshot)
+        let initial = !readInitialFinderSnapshot
         readInitialFinderSnapshot = true
+        publishJobs(silentIssues: initial, finderSnapshot: true)
+        if initial { scheduleRecoveredChecks() }
     }
 }
 
@@ -1350,25 +1442,44 @@ extension WorkspaceModel {
 }
 
 extension WorkspaceModel {
-    private func observeUploadBatches() {
+    private func observeUploadBatches(finderSnapshot: Bool = false) {
         guard let account else { return }
         let archived = archivedIssues[account]?.keys ?? []
         let observations = (managed.filter { $0.account == account } + finder).compactMap { row -> UploadBatch.Observation? in
             guard row.isUpload,
                   row.isFinder ? ["create", "createFolder", "modify"].contains(row.operation ?? "") || row.uploadConfirmation != nil
                                : row.uploadBatchID != nil else { return nil }
+            let evidence = uploadStatus(for: row)
+            let alert = evidence?.needsAttention == true
             let outcome = UploadBatch.Result(state: row.state, confirmed: row.uploadConfirmation != nil,
-                                             needsReview: row.needsFileReview, archived: archived.contains(row.issueEventKey))
+                                             needsReview: row.needsFileReview || alert,
+                                             archived: !alert && archived.contains(row.issueEventKey))
             let target = row.isFinder ? (row.parentID ?? row.id.uuidString) : (row.directory?.absoluteString ?? "")
             let targetName = row.parentName ?? (row.isFinder ? "访达目标目录" : (
                 target == cloud.savedEndpoint ? "授权目录" : row.directory?.lastPathComponent ?? "上传目录"))
-            let item = UploadBatch.Item(id: row.id, name: row.name, result: outcome, date: row.date, detail: row.message,
-                                        folderID: row.operation == "createFolder" ? row.itemID : nil)
+            let showEvidence = outcome == .verified || alert
+            let item = UploadBatch.Item(id: row.id, name: row.name, result: outcome, date: row.date,
+                                        detail: showEvidence ? "" : row.message,
+                                        folderID: row.isFolderTransfer ? row.itemID : nil,
+                                        evidenceTitle: showEvidence ? evidence?.title : nil)
             return .init(item: item, batchID: row.uploadBatchID, target: target, targetName: targetName,
                          origin: row.isFinder ? .finder : .app, updated: row.activityDate ?? row.date, resolvedBy: row.resolvedBy)
         }
         let previous = uploadBatchHistory[account] ?? []
-        let next = UploadBatch.merging(observations, into: previous)
+        var next = UploadBatch.merging(observations, into: previous, finderSnapshot: finderSnapshot,
+                                       retained: batchAlerts.retainedBatchIDs(account))
+        // Storage and Finder can also verify a file after its transfer row was cleared.
+        let live = Set(observations.map(\.item.id))
+        let archivedUploads = recentUploads.filter { !live.contains($0.id) && cloudUploadChecks[$0.id] != nil }
+        for item in archivedUploads {
+            guard let evidence = uploadStatus(for: item) else { continue }
+            for index in next.indices {
+                guard let slot = next[index].items.firstIndex(where: { $0.id == item.id }),
+                      next[index].items[slot].evidenceTitle != nil else { continue }
+                next[index].items[slot].evidenceTitle = evidence.title
+                next[index].items[slot].result = evidence.needsAttention ? .review : .verified
+            }
+        }
         if next != previous {
             uploadBatchHistory[account] = next
             save(uploadBatchHistory, to: uploadBatchFile)
@@ -1536,9 +1647,17 @@ extension WorkspaceModel {
                     guard uploadCopiesRun == run, account == key, cloud.savedConnectionID == key else { return }
                     if Task.isCancelled, status.state != .released { break }
                     all.append(status)
-                    if release { uploadCopyStatus[item.id] = status }
+                    if release {
+                        uploadCopyStatus[item.id] = status
+                        if status.state == .released {
+                            recordCheck(.init(result: .contentMatched, checkedAt: Date(), name: item.name), for: item.id)
+                        } else if let check = status.cloudCheck { recordCheck(check, for: item.id) }
+                    }
                 } catch {
                     guard !Task.isCancelled, account == key else { break }
+                    if case UploadReleaseError.cloudMismatch = error {
+                        recordCheck(.init(result: .contentMismatch, checkedAt: Date(), name: item.name), for: item.id)
+                    }
                     let status = UploadCopyResult(id: item.id, state: .protected, message: error.localizedDescription)
                     all.append(status)
                     if release { uploadCopyStatus[item.id] = status }
@@ -1579,26 +1698,111 @@ extension WorkspaceModel {
         catch { return ids.map { .init(id: $0, state: .unavailable, message: error.localizedDescription) } }
     }
 
+    func uploadStatus(for item: CloudTransferItem) -> UploadStatus? {
+        guard item.isUpload, item.state == .succeeded, item.account == account else { return nil }
+        return UploadStatus(receipt: item.uploadConfirmation, check: cloudUploadChecks[item.id])
+    }
+
+    func uploadStatus(for item: RecentUpload) -> UploadStatus? {
+        UploadStatus(receipt: item.confirmation, check: cloudUploadChecks[item.id])
+    }
+
+    func recordContentCheck(target: FinderVerificationTarget, account key: String, baseline: UploadBaseline,
+                            readback: UploadFingerprint) {
+        guard key == account, key == cloud.savedConnectionID else { return }
+        // A path or name alone is insufficient after a rename, replacement, or account switch.
+        let match = recentUploads.first { item in
+            if item.isFinder {
+                return target.itemID != nil && item.finderItem == target.itemID &&
+                    baseline == target.baseline && item.confirmation?.fingerprint == baseline.fingerprint &&
+                    item.date >= baseline.uploadedAt
+            }
+            return item.date == baseline.uploadedAt && (item.remote == target.remote || item.remote == target.previousPath)
+        }
+        guard let match else { return }
+        recordCheck(.init(result: readback == baseline.fingerprint ? .contentMatched : .contentMismatch,
+                          checkedAt: Date(), name: match.name), for: match.id)
+    }
+
+    private func saveUploadChecks() {
+        guard let account else { return }
+        // The provider retains up to 400 upload receipts and our managed history keeps 100.
+        // Keep a margin for release checks and older active batches without growing forever.
+        if cloudUploadChecks.count > 700 {
+            let newest = cloudUploadChecks.sorted { $0.value.checkedAt > $1.value.checkedAt }.prefix(650)
+            cloudUploadChecks = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        }
+        checkHistory[account] = cloudUploadChecks
+        save(checkHistory, to: uploadCheckFile)
+    }
+
+    private func recordCheck(_ result: UploadCloudCheck, for id: UUID) {
+        guard account != nil, account == cloud.savedConnectionID else { return }
+        cloudUploadChecks[id] = result.superseding(cloudUploadChecks[id])
+        saveUploadChecks()
+        observeUploadBatches()
+    }
+
+    private func trackReconnection() {
+        defer { previousHealth = cloud.connectionHealth }
+        if cloud.connectionHealth == .healthy && previousHealth != .healthy {
+            scheduleRecoveredChecks()
+        }
+    }
+
+    private func scheduleRecoveredChecks() {
+        guard cloud.connectionHealth == .healthy else { return }
+        // Only lightweight metadata checks. Never retry a known mismatch or silently download bytes.
+        rechecks = Array(jobs.lazy.filter { job in
+            guard job.canCheckUpload, !self.autoChecked.contains(job.id),
+                  let check = self.cloudUploadChecks[job.id], check.result == .unavailable,
+                  check.failure == .transient else { return false }
+            return check.checkedAt > Date().addingTimeInterval(-7 * 86_400)
+        }.prefix(12).map(\.id))
+    }
+
+    private func retryRecoveredCheck() {
+        guard !preparingForQuit, !rechecks.isEmpty, checkingUploadIDs.isEmpty, Date() >= nextAutoCheck,
+              cloud.connectionHealth == .healthy, cloud.readyForManagedUpload else { return }
+        let id = rechecks.removeFirst()
+        guard cloudUploadChecks[id]?.failure == .transient, autoChecked.insert(id).inserted else { return }
+        nextAutoCheck = Date().addingTimeInterval(2)
+        checkCloudUpload(id)
+    }
+
     func checkCloudUpload(_ id: UUID) {
-        guard let key = account, let job = jobs.first(where: { $0.id == id }), job.canCheckUpload,
-              let bytes = job.uploadConfirmation?.bytes ?? job.totalBytes, checkingUploadIDs.insert(id).inserted else { return }
+        guard let key = account else { return }
+        let job = jobs.first(where: { $0.id == id && $0.canCheckUpload })
+        let recent = recentUploads.first { $0.id == id }
+        guard let bytes = job?.uploadConfirmation?.bytes ?? job?.totalBytes ?? recent?.bytes,
+              checkingUploadIDs.insert(id).inserted else { return }
+        let isFinder = job?.isFinder ?? recent?.isFinder ?? false
+        let receipt = job?.uploadConfirmation ?? recent?.confirmation
+        let session = checkSession
         Task {
-            let result: UploadCloudCheck
+            var result: UploadCloudCheck
             do {
-                if job.isFinder { result = try await NativeProviderHost.checkUpload(account: key, id: id) }
-                else {
+                if !cloud.readyForManagedUpload {
+                    result = .init(result: .unavailable, checkedAt: Date(), name: nil,
+                                   failure: cloud.connectionHealth == .needsAttention ? .authorization : .transient)
+                } else if isFinder {
+                    result = try await NativeProviderHost.checkUpload(account: key, id: id)
+                } else {
                     let credentials = try cloud.accessCredentials()
-                    guard credentials.connectionID == key, let remote = uploadTargetURL(job, endpoint: credentials.endpoint) else {
+                    let location = job.flatMap { uploadTargetURL($0, endpoint: credentials.endpoint) } ?? recent?.remote
+                    guard credentials.connectionID == key, let remote = location else {
                         throw CloudFailure("无法定位本次上传的最终地址。")
                     }
                     let actual = try await DAVFiles.metadata(at: remote, credentials: credentials, timeout: 18)
-                    result = UploadCloudCheck.compare(actual, expectedBytes: bytes, initial: job.uploadConfirmation)
+                    result = UploadCloudCheck.compare(actual, expectedBytes: bytes, initial: receipt)
+                    if result.result == .unavailable { result.failure = .incomplete }
                 }
-            } catch { result = .init(result: .unavailable, checkedAt: Date(), name: nil) }
-            guard account == key, cloud.savedConnectionID == key else { return }
+            } catch { result = .failed(error, finder: isFinder) }
+            guard checkSession == session, account == key, cloud.savedConnectionID == key else { return }
             checkingUploadIDs.remove(id)
-            guard jobs.contains(where: { $0.id == id }) else { return }
-            cloudUploadChecks[id] = result
+            guard jobs.contains(where: { $0.id == id && $0.canCheckUpload && $0.uploadConfirmation == receipt }) ||
+                    recentUploads.contains(where: { $0.id == id && $0.confirmation == receipt }) else { return }
+            recordCheck(result, for: id)
         }
     }
 }
@@ -1612,9 +1816,11 @@ extension WorkspaceModel {
         return endpoint
     }
 
-    func recordFolderUpdate(_ entry: DAVEntry, proof: UploadFingerprint, batch: UUID, account key: String) throws {
+    func recordFolderUpdate(_ entry: DAVEntry, proof: UploadFingerprint, batch: UUID, account key: String, verified: Bool = false) throws {
         guard cloud.savedConnectionID == key else { return }
-        let confirmation = UploadConfirmation(entry)
+        var confirmation = UploadConfirmation(entry)
+        if verified { confirmation?.contentVerifiedAt = Date() }
+        confirmation?.fingerprint = proof
         let item = CloudTransferItem(name: entry.name, bytesDone: proof.bytes, totalBytes: proof.bytes,
                                      state: .succeeded, direction: "upload", uploadConfirmation: confirmation,
                                      finalUploadURL: entry.url, uploadBatchID: batch, account: key)

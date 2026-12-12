@@ -3,6 +3,23 @@ import Testing
 @testable import KCloudPlus
 
 struct ConnectionHealthTests {
+    @Test func startupRegistrationRetriesPreserveExplicitIntent() {
+        typealias Retry = ConnectionRecoveryPolicy.FinderRecovery
+        #expect(Retry(record: .paused, mounted: false, onLaunch: true, reconnect: true, starting: true) == .stop)
+        #expect(Retry(record: .recovering, mounted: false, onLaunch: false, reconnect: false, starting: true) == .stop)
+        #expect(Retry(record: nil, mounted: false, onLaunch: true, reconnect: true, starting: true) == .reconnect)
+        #expect(Retry(record: .recovering, mounted: false, onLaunch: false, reconnect: true, starting: true) == .reconnect)
+        #expect(Retry(record: .attached, mounted: false, onLaunch: false, reconnect: true, starting: true) == .inspect)
+        #expect(Retry(record: nil, mounted: false, onLaunch: true, reconnect: true, starting: false) == .inspect)
+    }
+
+    @Test func reenteringCredentialsIsNotTheSuggestedFixForTransportFailures() {
+        #expect(ConnectionRecoveryPolicy.needsAuthorization(DAVProbeError.http(403)))
+        #expect(ConnectionRecoveryPolicy.needsAuthorization(DAVProbeError.http(401)))
+        #expect(!ConnectionRecoveryPolicy.needsAuthorization(DAVProbeError.network(NSURLErrorServerCertificateUntrusted)))
+        #expect(!ConnectionRecoveryPolicy.needsAuthorization(DAVProbeError.network(NSURLErrorTimedOut)))
+    }
+
     @Test func testConsecutiveTransientFailuresBackOffAndResetAfterSuccess() {
         var policy = ConnectionRecoveryPolicy()
         var now = Date(timeIntervalSince1970: 0)

@@ -4,6 +4,7 @@ import SwiftUI
     @Published var query = ""
     @Published var selection = Set<String>()
     @Published var showingCleared = false
+    @Published var resolved = false
     @Published var historySelection: String?
     @Published var comparison: SyncIssue?
 }
@@ -16,6 +17,12 @@ import SwiftUI
 
     private var filtered: [SyncIssue] {
         workspace.syncIssues.filter { matches([$0.name, $0.reason, $0.sourceTitle, $0.operationTitle]) }
+    }
+
+    private var groups: [[SyncIssue]] {
+        let grouped = Dictionary(grouping: filtered, by: \.reason)
+        var seen = Set<String>()
+        return filtered.compactMap { seen.insert($0.reason).inserted ? grouped[$0.reason] : nil }
     }
 
     private var history: [ClearedSyncIssue] {
@@ -34,8 +41,10 @@ import SwiftUI
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider().mochiTrayEdge()
+            if local.showingCleared || !workspace.syncIssues.isEmpty || !local.query.isEmpty {
+                header
+                Divider().mochiTrayEdge()
+            }
             if local.showingCleared { clearedList }
             else { activeList }
             if !workspace.issueActionMessage.isEmpty && !local.showingCleared {
@@ -49,6 +58,9 @@ import SwiftUI
         .mochiFeedback(local.showingCleared)
         .sheet(item: $local.comparison) { ConflictComparisonSheet(issue: $0, workspace: workspace) }
         .task(id: isConfigured) { if isConfigured { workspace.refreshFinderActivity() } }
+        .onChange(of: workspace.syncIssues.isEmpty) { before, after in
+            local.resolved = !before && after && !local.showingCleared
+        }
         .onChange(of: filtered.map(\.id), initial: true) { _, ids in
             local.selection.formIntersection(ids)
             if let focus = workspace.selectedIssueID, local.selection.isEmpty, ids.contains(focus) { local.selection = [focus] }
@@ -109,9 +121,21 @@ import SwiftUI
         if filtered.isEmpty {
             emptyState.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(filtered, selection: $local.selection) { issue in
-                issueRow(title: issue.name, subtitle: issue.sourceTitle + " · " + issue.operationTitle, date: issue.date, icon: icon(issue))
-                    .tag(issue.id)
+            List(selection: $local.selection) {
+                ForEach(groups, id: \.first?.id) { group in
+                    if group.count > 1, let first = group.first {
+                        Section {
+                            ForEach(group) { issue in activeIssue(issue) }
+                        } header: {
+                            HStack {
+                                Text(first.reason).lineLimit(1).help(first.reason)
+                                Spacer()
+                                Button("选择同类 \(group.count) 项") { local.selection = Set(group.map(\.id)) }
+                                    .buttonStyle(.plain).foregroundStyle(Workbench.accent)
+                            }.font(Workbench.note)
+                        }
+                    } else if let issue = group.first { activeIssue(issue) }
+                }
             }.listStyle(.inset)
                 .scrollContentBackground(.hidden)
                 .contextMenu(forSelectionType: String.self) { ids in
@@ -133,6 +157,11 @@ import SwiftUI
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 11)
             }
         }
+    }
+
+    private func activeIssue(_ issue: SyncIssue) -> some View {
+        let subtitle = issue.sourceTitle + " · " + issue.operationTitle + (issue.canRetry ? " · 可重试" : "")
+        return issueRow(title: issue.name, subtitle: subtitle, date: issue.date, icon: icon(issue)).tag(issue.id)
     }
 
     @ViewBuilder private var clearedList: some View {
@@ -168,8 +197,8 @@ import SwiftUI
         HStack(spacing: 10) {
             Image(systemName: icon).foregroundStyle(.secondary).frame(width: 20)
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(title).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Text(subtitle).font(Workbench.note).foregroundStyle(Workbench.stone).lineLimit(1)
             }
             Spacer(minLength: 6)
             Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -185,7 +214,9 @@ import SwiftUI
             }
         } else if isConfigured {
             WorkspacePlaceholder(symbol: "checkmark.circle", title: "暂无待处理的同步问题", detail: "",
-                                 isSuccess: true) { EmptyView() }
+                                 isSuccess: true, animateSuccess: local.resolved) {
+                Button("查看已清除记录") { toggleHistory() }.mochiSecondaryControl()
+            }
         } else {
             WorkspacePlaceholder(symbol: "link", title: "尚未连接云盘", detail: "连接云盘后，可以在这里查看同步失败原因和冲突副本。") {
                 Button("连接管理", action: openConnection)
@@ -237,6 +268,7 @@ import SwiftUI
     private func toggleHistory() {
         local.query = ""
         workspace.clearIssueActionMessage()
+        local.resolved = false
         local.showingCleared.toggle()
     }
 

@@ -27,6 +27,25 @@ struct FolderOperationsTests {
         #expect(result.unreadable == 1 && result.unknownSizes == 1)
         #expect(result.largest.map(\.name) == ["logo", "cover", "preview"])
     }
+    @Test func onlyRetriesUncountedSubtreeWithoutDuplicatingSiblings() async throws {
+        let a = entry("art", folder: true), b = entry("art/private", folder: true)
+        let empty = entry("empty", folder: true), unknown = entry("unknown", folder: true)
+        let tree = [root: [a, empty, unknown], a.url: [b, entry("art/ok", size: 2)],
+                    empty.url: [], unknown.url: [entry("unknown/data")]]
+        let partial = try await CloudFolderScan.walk(root) { url in
+            guard let rows = tree[url] else { throw DAVProbeError.http(403) }
+            return rows
+        } report: { _ in }
+        #expect(partial.isIncomplete(a.url) && partial.isIncomplete(unknown.url))
+        #expect(!partial.isIncomplete(empty.url) && partial.subfolders[empty.url] == 0)
+        let final = try await CloudFolderScan.walk(root, retrying: partial) { url in
+            #expect(url == b.url)
+            return [entry("art/private/project", size: 7)]
+        } report: { _ in }
+        #expect(final.fileCount == 3 && final.bytes == 9 && final.unreadable == 0)
+        #expect(!final.isIncomplete(a.url) && final.subfolders[a.url] == 9)
+        #expect(final.isIncomplete(unknown.url) && final.unknownSizes == 1)
+    }
     @Test func watchStoresBaselineOnlyOnSuccessAndSurvivesRestart() throws {
         var watch = CloudFolderWatch(id: UUID(), url: root)
         watch.accept([entry("old", size: 1), entry("file", size: 2, tag: "a")], at: Date())

@@ -40,12 +40,14 @@ struct UploadBatchSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                             if batch.origin == .finder {
                                 Text("访达项目按目标目录和相近时间汇总，计数随系统上报更新。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(Workbench.note).foregroundStyle(Workbench.stone)
                             }
                         }
                     }
                     .padding(14)
-                    BatchAlertControls(alerts: workspace.batchAlerts, batch: batch, account: workspace.batchAccount)
+                    if batch.pendingCount > 0 || workspace.batchAlerts.rule(workspace.batchAccount, batch.id) != nil {
+                        BatchAlertControls(alerts: workspace.batchAlerts, batch: batch, account: workspace.batchAccount)
+                    }
                     Divider()
                     HStack(spacing: 12) {
                         Picker("筛选批次项目", selection: $attentionOnly) {
@@ -53,8 +55,13 @@ struct UploadBatchSheet: View {
                             Text("待处理").tag(true)
                         }.labelsHidden().pickerStyle(.segmented).fixedSize()
                         Spacer(minLength: 8)
-                        Button("重试可处理项") { workspace.retryUploadBatch(batch.id) }
-                            .mochiSecondaryControl().disabled(workspace.retryableUploadBatchIssues(batch).isEmpty)
+                        if batch.origin == .finder {
+                            Button("更新记录") { workspace.refreshFinderActivity() }
+                                .mochiSecondaryControl().help("根据访达上报的任务重新核对批次")
+                        }
+                        if !workspace.retryableUploadBatchIssues(batch).isEmpty {
+                            Button("重试可处理项") { workspace.retryUploadBatch(batch.id) }.mochiSecondaryControl()
+                        }
                     }
                     .controlSize(.small).padding(.horizontal, 14).padding(.vertical, 10)
                     Divider()
@@ -67,16 +74,17 @@ struct UploadBatchSheet: View {
                             HStack(spacing: 10) {
                                 FileGlyph(name: item.name, directory: item.folderID != nil, side: 26)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.name).font(.callout.weight(.medium)).lineLimit(1)
+                                    Text(item.name).font(Workbench.label).lineLimit(1)
                                         .truncationMode(.middle).help(item.name)
                                     if !item.detail.isEmpty {
-                                        Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                                        Text(item.detail).font(Workbench.note).foregroundStyle(Workbench.stone)
                                             .lineLimit(2).help(item.detail)
                                     }
                                 }
                                 Spacer(minLength: 8)
-                                Text(item.result.title).font(.caption).fixedSize()
-                                    .foregroundStyle(item.result == .verified ? Workbench.verified : Color.secondary)
+                                Text(item.statusTitle).font(Workbench.note).fixedSize()
+                                    .foregroundStyle(item.result.needsAttention ? Workbench.warning :
+                                        (item.result == .verified ? Workbench.verified : Workbench.stone))
                                 if workspace.jobs.contains(where: { $0.id == item.id }) {
                                     Button {
                                         dismiss()
@@ -86,7 +94,7 @@ struct UploadBatchSheet: View {
                                     .help("查看传输详情").accessibilityLabel("查看 \(item.name) 的详情")
                                 }
                             }
-                            .padding(.vertical, 4)
+                            .frame(minHeight: 40).padding(.vertical, 3)
                             .listRowBackground(Color.clear)
                         }
                         .listStyle(.plain).scrollContentBackground(.hidden)
@@ -100,7 +108,7 @@ struct UploadBatchSheet: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 420, idealWidth: 560, maxWidth: 600, minHeight: 330, idealHeight: 450, maxHeight: 600)
+        .frame(minWidth: 490, idealWidth: 560, maxWidth: 600, minHeight: 330, idealHeight: 450, maxHeight: 600)
         .background(Workbench.background)
         .onChange(of: selection) { _, _ in attentionOnly = (current?.needsAttentionCount ?? 0) > 0 }
     }

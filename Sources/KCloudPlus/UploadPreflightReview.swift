@@ -207,7 +207,11 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                                 try plan.validateDestination(forUpdate: row)
                             }
                             await ProviderRecovery.recover(c, authorize: authorize)
-                            try await update.deliver(source: row, credentials: c, validate: authorize, announce: { path in
+                            let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
+                            guard try BrowserSafety.relative(update.root.url, endpoint: c.endpoint).first != rules.reservedDirectory else {
+                                throw CloudFailure("不能覆盖云端恢复区。")
+                            }
+                            try await update.deliver(source: row, credentials: c, rules: rules, validate: authorize, announce: { path in
                                 self.detail = "正在更新 " + row.outputName + "/" + path
                             }, completed: { result in
                                 let folder = self.destination.appendingPathComponent(row.outputName, isDirectory: true)
@@ -216,7 +220,11 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                                 case .directory: self.createdDirectoryCount += 1
                                 case .file(let path, let entry, let proof):
                                     self.updatedCount += 1
-                                    do { try self.workspace.recordFolderUpdate(entry, proof: proof, batch: batch, account: self.account) }
+                                    do {
+                                        let relative = try BrowserSafety.relative(entry.url, endpoint: c.endpoint)
+                                        let checked = update.entries.first(where: { $0.path == path })?.kind == .changed || rules.requiresVerification(relative)
+                                        try self.workspace.recordFolderUpdate(entry, proof: proof, batch: batch, account: self.account, verified: checked)
+                                    }
                                     catch { self.errors.append(path + " 已提交，但保存上传指纹失败。") }
                                 }
                             }, report: { self.errors.append($0) })

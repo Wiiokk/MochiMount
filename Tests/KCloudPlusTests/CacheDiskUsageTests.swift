@@ -32,7 +32,7 @@ struct CacheDiskUsageTests {
         var tally = CacheAllocation()
         tally.add(stat, as: .reclaimable)
         tally.add(try inspect(same), as: .protected)
-        #expect(tally.usage(available: nil) == CacheDiskUsage(protectedBytes: blocks))
+        #expect(tally.usage(available: nil) == CacheDiskUsage(protectedBytes: blocks, protection: ["文件有多个硬链接": blocks]))
         #expect(CacheDiskPressure.available(at: dir.appendingPathComponent("not-created")) != nil)
         #expect(CacheDiskPressure.bytes(0) == 0 && CacheDiskPressure.bytes(13) == 0)
     }

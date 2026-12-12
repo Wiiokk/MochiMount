@@ -3,6 +3,41 @@ import Testing
 @testable import KCloudPlus
 
 struct ConfigurationTests {
+    @MainActor @Test func immediateSettingsRollbackWhenStorageIsUnavailable() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("preferences.json")
+        let model = CloudModel(file: file)
+        model.changeSetting(\.finderCacheHours, to: 72)
+        model.changeSetting(\.mountOnLaunch, to: true)
+        model.changeSetting(\.healthIntervalSeconds, to: 60)
+        let restored = CloudModel(file: file)
+        #expect(restored.mountOnLaunch && restored.finderCacheHours == 72 && restored.healthIntervalSeconds == 60)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        model.changeSetting(\.finderCacheHours, to: 24)
+        #expect(model.settingsFailure != nil && model.savedFinderCacheHours == 72 && model.finderCacheHours == 72)
+        try FileManager.default.removeItem(at: file)
+        model.changeSetting(\.diskReserveGiB, to: 10)
+        #expect(model.settingsFailure == nil && CloudModel(file: file).savedDiskReserveGiB == 10)
+    }
+
+    @MainActor @Test func changingPermissionsDoesNotCancelManualEjectOrReusePreviousProviderMode() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let profile = ConnectionProfile(endpoint: URL(string: "https://example.test/dav")!, username: "test", credentialID: "test")
+        var config = AppConfiguration(profile: profile)
+        config.mount.mountOnLaunch = true
+        config.intentRecord = .init(credentialID: "test", mountPath: config.mount.target.path, readOnly: false, intent: .paused)
+        try JSONEncoder().encode(config).write(to: file)
+        let model = CloudModel(file: file)
+        model.changeSetting(\.readOnly, to: true)
+        let saved = try JSONDecoder().decode(AppConfiguration.self, from: Data(contentsOf: file))
+        #expect(saved.intentRecord?.intent == .paused && saved.intentRecord?.readOnly == true)
+        #expect(saved.pendingFinderConfiguration == "test" && saved.mount.readOnly)
+    }
+
     @Test func accountSpecificEndpointsAndChinesePaths() throws {
         let url = try ConnectionProfile.validatedEndpoint(" https://webdav-123.pd1.123pan.cn/webdav/工作 空间 ")
         #expect(url.host == "webdav-123.pd1.123pan.cn")

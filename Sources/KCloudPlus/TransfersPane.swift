@@ -51,7 +51,7 @@ private enum TransferReadout {
             return job.isUpload ? "正在上传" : "正在下载"
         case .queued: return "等待中"
         case .paused: return "已暂停"
-        case .succeeded: return job.reviewTitle ?? (job.isUpload && job.uploadConfirmation != nil ? "云端已确认" : "已完成")
+        case .succeeded: return job.reviewTitle ?? (job.isFolderTransfer ? "文件夹已处理" : "已完成")
         case .failed: return job.isUpload ? "上传失败" : "下载失败"
         case .cancelled: return "已取消"
         }
@@ -161,7 +161,7 @@ private struct ThroughputHistory: View {
                 Spacer()
                 Text("现在")
             }
-            .font(.caption2.monospacedDigit()).foregroundStyle(InstrumentInk.label)
+            .font(Workbench.meta.monospacedDigit()).foregroundStyle(InstrumentInk.label)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("近 30 秒传输速率")
@@ -207,6 +207,7 @@ private struct TransferInstrument: View {
     let uploads: [Double?]
     let downloads: [Double?]
     let showsChart: Bool
+    let compact: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var flat
@@ -219,13 +220,13 @@ private struct TransferInstrument: View {
             channel(upload: true)
             seam
             channel(upload: false)
-            if showsChart {
+            if showsChart && !compact {
                 seam
                 ThroughputHistory(uploads: uploads, downloads: downloads)
                     .frame(maxWidth: .infinity).frame(height: 51).padding(.horizontal, 15)
             }
         }
-        .padding(.vertical, 11)
+        .padding(.vertical, compact ? 7 : 11)
         .foregroundStyle(Color.white)
         .background {
             if flat {
@@ -250,38 +251,49 @@ private struct TransferInstrument: View {
     }
 
     private var seam: some View {
-        Rectangle().fill(.white.opacity(contrast == .increased ? 0.38 : 0.17)).frame(width: 1, height: 41)
+        Rectangle().fill(.white.opacity(contrast == .increased ? 0.38 : 0.17)).frame(width: 1, height: compact ? 18 : 41)
             .accessibilityHidden(true)
     }
 
-    private func channel(upload: Bool) -> some View {
+    @ViewBuilder private func channel(upload: Bool) -> some View {
         let active = jobs.filter { $0.state == .running && $0.isUpload == upload }
         let samples = active.compactMap(\.speedBytesPerSecond)
         let complete = !active.isEmpty && samples.count == active.count && samples.allSatisfy { $0.isFinite && $0 >= 0 }
         let speed = complete ? TransferReadout.rate(samples.reduce(0, +)) : nil
         let parts = speed?.split(separator: " ", maxSplits: 1)
         let ink = upload ? InstrumentInk.upload : InstrumentInk.download
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Image(systemName: upload ? "arrow.up.right" : "arrow.down.left").font(.caption.bold())
-                Text(upload ? "上传速率" : "下载速率").font(.caption.weight(.semibold))
-                Spacer(minLength: 3)
-                Text(active.isEmpty ? "空闲" : "\(active.count) 项")
-                    .font(.caption2.monospacedDigit()).foregroundStyle(InstrumentInk.label)
+        if compact {
+            HStack(spacing: 8) {
+                Label(upload ? "上传" : "下载", systemImage: upload ? "arrow.up.right" : "arrow.down.left")
+                    .font(Workbench.note.weight(.semibold)).foregroundStyle(ink)
+                Spacer(minLength: 4)
+                Text(speed ?? (active.isEmpty ? "空闲" : "正在计速…"))
+                    .font(Workbench.note.monospacedDigit()).foregroundStyle(InstrumentInk.label)
             }
-            .foregroundStyle(ink)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(verbatim: parts?.first.map(String.init) ?? "—")
-                    .font(.system(size: 27, weight: .medium, design: .monospaced))
-                if let parts, parts.count == 2 {
-                    Text(verbatim: String(parts[1])).font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(ink)
+            .padding(.horizontal, 16).frame(maxWidth: .infinity).accessibilityElement(children: .combine)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: upload ? "arrow.up.right" : "arrow.down.left").font(.caption.bold())
+                    Text(upload ? "上传速率" : "下载速率").font(Workbench.note.weight(.semibold))
+                    Spacer(minLength: 3)
+                    Text(active.isEmpty ? "空闲" : "\(active.count) 项")
+                        .font(Workbench.meta.monospacedDigit()).foregroundStyle(InstrumentInk.label)
                 }
-            }.lineLimit(1).minimumScaleFactor(0.72)
+                .foregroundStyle(ink)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(verbatim: parts?.first.map(String.init) ?? "—")
+                        .font(.system(size: 27, weight: .medium, design: .monospaced))
+                    if let parts, parts.count == 2 {
+                        Text(verbatim: String(parts[1])).font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(ink)
+                    }
+                }.lineLimit(1).minimumScaleFactor(0.72)
+            }
+            .padding(.horizontal, 15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
         }
-        .padding(.horizontal, 15)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -337,7 +349,7 @@ struct TransferMeter: View {
                         if let rate { Text(verbatim: rate) }
                     }
                 }
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 30) { telemetry }
@@ -381,6 +393,8 @@ struct TransferMeter: View {
     @Published var clearingCompleted = false
     @Published var batch: UploadBatch?
     @Published var newName = ""
+    @Published var showingMessage = false
+    @Published var revealSelection: UUID?
 }
 
 @MainActor struct TransfersPane: View {
@@ -396,15 +410,19 @@ struct TransferMeter: View {
     var body: some View {
         GeometryReader { size in
             VStack(alignment: .leading, spacing: 0) {
-                TransferInstrument(jobs: workspace.jobs, uploads: workspace.uploadRateHistory,
-                                   downloads: workspace.downloadRateHistory, showsChart: size.size.width >= 650)
-                    .padding(.horizontal, 12).padding(.top, 10)
+                if workspace.activeTransferCount > 0 {
+                    TransferInstrument(jobs: workspace.jobs, uploads: workspace.uploadRateHistory,
+                                       downloads: workspace.downloadRateHistory, showsChart: size.size.width >= 650,
+                                       compact: size.size.height < 600)
+                        .padding(.horizontal, 16).padding(.top, 12)
+                        .transition(.opacity)
+                }
                 VStack(alignment: .leading, spacing: 0) {
                     if let batch = workspace.uploadBatches.first {
                         HStack(spacing: 10) {
                             Image(systemName: batch.needsAttentionCount > 0 ? "exclamationmark.icloud" : "square.stack.3d.up")
-                                .foregroundStyle(batch.needsAttentionCount > 0 ? Color.orange : Color.secondary)
-                            Text(batch.summary).font(.callout).monospacedDigit().lineLimit(1)
+                                .foregroundStyle(batch.needsAttentionCount > 0 ? Workbench.warning : Workbench.stone)
+                            Text(batch.summary).font(Workbench.note.monospacedDigit()).lineLimit(1).help(batch.summary)
                             Spacer(minLength: 5)
                             Button("上传批次…") { local.batch = batch }.mochiSecondaryControl()
                         }
@@ -434,24 +452,11 @@ struct TransferMeter: View {
                                              detail: workspace.jobs.isEmpty ? "向访达中的“123云盘”拷入文件，或打开尚未下载的云端文件，可在此查看进度。" : "") { EmptyView() }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        List(visible, selection: $local.selectedID) { job in
-                            row(job, spacious: size.size.width > 675)
-                                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                                .tag(job.id)
-                        }.listStyle(.inset)
-                        .scrollContentBackground(.hidden)
-                        .contextMenu(forSelectionType: UUID.self) { ids in
-                            if let id = ids.first, let job = visible.first(where: { $0.id == id }) {
-                                actions(for: job, inMenu: true)
-                            }
-                        }
-                        .onDeleteCommand {
-                            if let selected, selected.canRemoveRecord { local.removal = selected }
-                        }
+                        queueList(spacious: size.size.width > 675)
                         if let selected {
                             Divider().mochiTrayEdge()
-                            details(selected).id(selected.id).transition(.opacity)
-                                .padding(.horizontal, 18).padding(.vertical, 12)
+                            details(selected, compact: size.size.height < 600).id(selected.id).transition(.opacity)
+                                .padding(.horizontal, 16).padding(.vertical, 10)
                                 .background(Workbench.background)
                         }
                     }
@@ -467,13 +472,15 @@ struct TransferMeter: View {
                         }
                         Spacer()
                         Text("\(workspace.jobs.count) 条记录")
-                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }.font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
                         .padding(.horizontal, 18).padding(.vertical, 7)
                 }
                 .mochiCollectionTray()
             }
         }
         .mochiFeedback(local.selectedID)
+        .mochiFeedback(workspace.activeTransferCount > 0)
+        .onChange(of: local.selectedID) { _, _ in local.showingMessage = false }
         .onAppear { focusRequestedTransfer() }
         .onChange(of: workspace.requestedUploadBatchID, initial: true) { _, id in
             guard let id, let batch = workspace.uploadBatches.first(where: { $0.id == id }) else { return }
@@ -519,13 +526,40 @@ struct TransferMeter: View {
         }
     }
 
+    private func queueList(spacious: Bool) -> some View {
+        ScrollViewReader { proxy in
+            List(visible, selection: $local.selectedID) { job in
+                row(job, spacious: spacious)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                    .tag(job.id).id(job.id)
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .onChange(of: local.revealSelection, initial: true) { _, request in
+                guard let request else { return }
+                proxy.scrollTo(request, anchor: .center)
+                local.revealSelection = nil
+            }
+            .contextMenu(forSelectionType: UUID.self) { ids in
+                if let id = ids.first, let job = visible.first(where: { $0.id == id }) {
+                    actions(for: job, inMenu: true)
+                }
+            }
+            .onDeleteCommand {
+                if let selected, selected.canRemoveRecord { local.removal = selected }
+            }
+        }
+    }
+
     private func row(_ job: CloudTransferItem, spacious: Bool) -> some View {
         let fraction = TransferReadout.fraction(job)
         return HStack(spacing: 10) {
             DirectionLabel(upload: job.isUpload).frame(width: 46, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
-                Text(job.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(job.name)
-                Text(job.isFinder ? "访达" : "MochiMount").font(.caption).foregroundStyle(.secondary)
+                Text(job.name).font(Workbench.label).lineLimit(1).truncationMode(.middle).help(job.name)
+                let source = job.isFinder ? "访达" : "MochiMount"
+                Text(source + " · " + WorkspaceFormat.tableDate(job.date))
+                    .font(Workbench.meta.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
             if job.state == .running || job.state == .paused {
@@ -543,21 +577,24 @@ struct TransferMeter: View {
                         }
                         Spacer(minLength: 2)
                         if spacious, job.state == .running, let rate = TransferReadout.rate(job.speedBytesPerSecond) {
-                            Text(verbatim: rate).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(verbatim: rate).font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
                         }
                     }
                     ByteTrack(fraction: fraction, running: job.state == .running,
                               color: TransferReadout.tint(job).opacity(job.state == .paused ? 0.62 : 1))
                 }.frame(width: spacious ? 147 : 70)
             } else {
-                let confirmed = job.isUpload && job.uploadConfirmation != nil
-                let symbol = confirmed ? "checkmark.icloud" : statusSymbol(job.state)
-                let tint: Color = job.state == .failed ? .red : (confirmed ? Workbench.verified : .secondary)
-                Label(TransferReadout.label(job), systemImage: job.needsFileReview ? "exclamationmark.icloud" : symbol)
-                    .font(.caption).foregroundStyle(job.needsFileReview ? Color.orange : tint)
+                let evidence = workspace.uploadStatus(for: job)
+                let warning = job.needsFileReview || evidence?.needsAttention == true
+                let symbol = evidence == nil ? statusSymbol(job.state) : "checkmark.icloud"
+                let tint: Color = job.state == .failed || warning ? Workbench.warning :
+                    (evidence != nil ? Workbench.verified : Workbench.stone)
+                Label(rowTitle(job, evidence: evidence), systemImage: warning ? "exclamationmark.icloud" : symbol)
+                    .font(Workbench.note).foregroundStyle(local.selectedID == job.id ? Color.primary : tint)
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             }
         }
-        .padding(.vertical, 4).contentShape(Rectangle())
+        .padding(.vertical, 3).contentShape(Rectangle())
     }
 
     private func statusSymbol(_ state: CloudTransferState) -> String {
@@ -571,89 +608,92 @@ struct TransferMeter: View {
         }
     }
 
-    private func details(_ job: CloudTransferItem) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+    private func rowTitle(_ job: CloudTransferItem, evidence: UploadStatus?) -> String {
+        if let evidence, evidence.needsAttention { return evidence.title }
+        return job.reviewTitle ?? evidence?.title ?? TransferReadout.label(job)
+    }
+
+    private func details(_ job: CloudTransferItem, compact: Bool) -> some View {
+        let evidence = workspace.uploadStatus(for: job)
+        let note = instruction(for: job)
+        return VStack(alignment: .leading, spacing: compact ? 5 : 7) {
             HStack(spacing: 9) {
-                FileGlyph(name: job.name, directory: false, side: 20)
-                Text(job.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                Spacer()
+                FileGlyph(name: job.name, directory: job.isFolderTransfer, side: 25)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(job.name).font(Workbench.label).lineLimit(1).truncationMode(.middle).help(job.name)
+                    if let evidence {
+                        let text = evidence.title + " · " + WorkspaceFormat.date(evidence.date)
+                        Text(text).font(Workbench.note.monospacedDigit()).lineLimit(1)
+                            .foregroundStyle(evidence.needsAttention ? Workbench.warning : Workbench.verified)
+                            .help(text)
+                    } else if job.state.isTerminal || compact {
+                        let total = job.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? ""
+                        let count = job.state.isTerminal ? (job.totalBytes.map { " · " + WorkspaceFormat.bytes($0) } ?? "")
+                            : (" · " + WorkspaceFormat.bytes(job.bytesDone) + total)
+                        Text(TransferReadout.label(job) + count).font(Workbench.meta.monospacedDigit()).lineLimit(1)
+                            .foregroundStyle(job.state == .failed ? Workbench.warning : Workbench.stone)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if job.canCheckUpload { checkButton(job) }
                 actions(for: job, inMenu: false)
             }
-            TransferMeter(job: job)
-            if job.isUpload { uploadEvidence(job) }
-            if !job.message.isEmpty { Text(job.message).font(.callout).textSelection(.enabled).foregroundStyle(job.state == .failed ? Color.red : .secondary) }
-            if job.isFinder && job.state == .running && !job.canPause && !job.canCancel {
-                Label(job.isUpload ? "这项上传由访达同步。尚未提交时，可将原文件移出云盘位置以停止上传。" : "这项下载由访达管理。", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+            if job.state == .running || job.state == .paused {
+                if compact {
+                    ByteTrack(fraction: TransferReadout.fraction(job), running: job.state == .running, color: TransferReadout.tint(job))
+                        .id(job.id)
+                } else {
+                    TransferMeter(job: job)
+                }
             }
-            if job.state == .failed && !job.canRetry {
-                Text("请从发起传输的位置重试。").font(.caption).foregroundStyle(.secondary)
+            if let evidence {
+                Text(evidence.detail).font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
+                    .textSelection(.enabled).lineLimit(1).help(evidence.detail)
+            } else if job.state == .succeeded && job.canCheckUpload {
+                Text("历史上传记录没有保存回执，可重新读取云端大小。").font(Workbench.meta).foregroundStyle(Workbench.stone)
             }
-        }
-    }
-
-    @ViewBuilder private func uploadEvidence(_ job: CloudTransferItem) -> some View {
-        if job.state == .succeeded {
-            let check = workspace.cloudUploadChecks[job.id]
-            let checking = workspace.checkingUploadIDs.contains(job.id)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    uploadConfirmationSummary(job, check: check).fixedSize(horizontal: true, vertical: false)
+            if !note.isEmpty {
+                HStack(spacing: 8) {
+                    Text(note).font(Workbench.note).lineLimit(compact ? 1 : 2).help(note)
+                        .textSelection(.enabled).foregroundStyle(job.state == .failed ? Workbench.warning : Workbench.stone)
                     Spacer(minLength: 2)
-                    uploadCheckButton(job, checking: checking)
+                    Button { local.showingMessage = true } label: {
+                        Image(systemName: "info.circle").frame(width: 28, height: 24).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help("查看完整说明").accessibilityLabel("查看完整说明")
+                    .popover(isPresented: $local.showingMessage) {
+                        ScrollView { Text(note).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            .frame(width: 310, height: 115).padding(16)
+                    }
                 }
-                VStack(alignment: .leading, spacing: 7) {
-                    uploadConfirmationSummary(job, check: check)
-                    uploadCheckButton(job, checking: checking)
-                }
-            }
-        } else if job.state == .running, let total = job.totalBytes, job.bytesDone >= total {
-            Label("服务端确认中", systemImage: "icloud.and.arrow.up")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-    }
-
-    private func uploadConfirmationSummary(_ job: CloudTransferItem, check: UploadCloudCheck?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let original = job.uploadConfirmation {
-                let subject = job.hasConflictCopy ? "冲突副本已确认" : "云端已确认"
-                Label(subject + " · " + WorkspaceFormat.bytes(original.bytes), systemImage: "checkmark.icloud")
-                    .font(.callout.weight(.semibold)).foregroundStyle(Workbench.verified)
-                    .help("\(original.name) · \(original.bytes.formatted()) 字节")
-                Text(original.confirmedAt.formatted(date: .abbreviated, time: .shortened) + " · " + original.name)
-                    .lineLimit(2).truncationMode(.middle)
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Label("历史完成记录", systemImage: "clock").font(.callout.weight(.medium))
-                Text("本次记录未保存云端核对时间。").font(.caption).foregroundStyle(.secondary)
-            }
-            if let check {
-                Text(checkLabel(check) + " · " + check.checkedAt.formatted(date: .omitted, time: .shortened))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(check.result == .matched || check.result == .sizeOnly ? Workbench.verified : .orange)
-                    .textSelection(.enabled)
             }
         }
     }
 
-    @ViewBuilder private func uploadCheckButton(_ job: CloudTransferItem, checking: Bool) -> some View {
-        if job.canCheckUpload {
-            HStack(spacing: 6) {
-                if checking { ProgressView().controlSize(.small).accessibilityLabel("正在核对云端") }
-                Button { workspace.checkCloudUpload(job.id) } label: { Label("重新核对云端", systemImage: "arrow.clockwise") }
-                    .mochiSecondaryControl().controlSize(.small).disabled(checking)
-                    .help("读取 123 云盘上最终文件的大小和可用版本信息")
-            }
+    private func instruction(for job: CloudTransferItem) -> String {
+        if workspace.cloudUploadChecks[job.id]?.result == .contentMismatch {
+            return "内容与上传原件不同，已保留警告。请在访达中选择「验证云端副本」重新校验 SHA-256。"
         }
+        if job.state == .running || job.state == .paused {
+            if job.isFinder {
+                return job.isUpload ? "由访达同步。提交前移出原文件可停止上传，拷出仍会同步。" : "取消仅停止本次访达下载请求。"
+            }
+            if !job.message.isEmpty && job.state == .running { return job.message }
+            return job.isUpload ? "暂停后继续时会先核对云端，未提交的文件将重新发送。" :
+                "继续时先核对版本与可用断点。版本变化或无法续传时从头下载。"
+        }
+        if !job.message.isEmpty { return job.message }
+        if job.state == .failed && !job.canRetry { return "请从发起传输的位置重试。" }
+        return ""
     }
 
-    private func checkLabel(_ check: UploadCloudCheck) -> String {
-        switch check.result {
-        case .matched: return "复核通过，当前大小与版本信息一致"
-        case .sizeOnly: return "云端文件存在，大小一致"
-        case .changed: return "云端文件与上传记录有差异"
-        case .missing: return "当前云端未找到此文件"
-        case .unavailable: return "暂未能完成云端复核"
+    private func checkButton(_ job: CloudTransferItem) -> some View {
+        let checking = workspace.checkingUploadIDs.contains(job.id)
+        return Button { workspace.checkCloudUpload(job.id) } label: {
+            Label(checking ? "核对中…" : "重新核对云端", systemImage: "arrow.clockwise")
+                .lineLimit(1).fixedSize()
         }
+        .controlSize(.small).disabled(checking)
+        .help("只读取云端文件的大小和版本。核对完整内容请用访达的「验证云端副本」。")
     }
 
     private func focusRequestedTransfer() {
@@ -661,6 +701,7 @@ struct TransferMeter: View {
         workspace.requestedTransferID = nil
         local.filter = .all
         local.selectedID = requested
+        local.revealSelection = requested
     }
 
     @ViewBuilder private func actions(for job: CloudTransferItem, inMenu: Bool) -> some View {
@@ -674,7 +715,7 @@ struct TransferMeter: View {
         }
         if job.canCancel {
             Button(job.isUpload ? "取消上传" : (job.isFinder ? "取消本次下载" : "取消下载")) { workspace.cancel(job.id) }
-                .controlSize(.small)
+                .controlSize(.small).mochiSecondaryControl()
         }
         if job.canRetry {
             if !job.isUpload {
@@ -687,13 +728,23 @@ struct TransferMeter: View {
             }
         }
         if job.canRemoveRecord {
-            if inMenu && job.canRetry { Divider() }
-            Button(role: .destructive) { local.removal = job } label: {
-                Label("删除记录…", systemImage: "trash")
+            if inMenu {
+                if job.canRetry { Divider() }
+                removeButton(job)
+            } else {
+                Menu { removeButton(job) } label: {
+                    Image(systemName: "ellipsis").frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("更多传输操作").help("更多传输操作")
             }
-            .controlSize(.small)
-            .help("从传输队列移除这条记录，保留本地和云端文件")
         }
+    }
+
+    private func removeButton(_ job: CloudTransferItem) -> some View {
+        Button(role: .destructive) { local.removal = job } label: {
+            Label("删除记录…", systemImage: "trash")
+        }.help("移除这条记录，保留本地和云端文件")
     }
 
     @ViewBuilder private func retryCommands(_ job: CloudTransferItem) -> some View {

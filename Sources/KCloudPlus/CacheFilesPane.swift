@@ -207,9 +207,14 @@ struct OfflineFilesPane: View {
             }.mochiListToolbar()
             Divider().mochiTrayEdge()
             if items.isEmpty {
-                WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "尚无本地副本") : "连接账号以查看副本",
+                WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "应用离线库为空") : "连接账号以查看副本",
                                      detail: model.isConfigured ? "在云端文件中选择“保留到应用离线库”，断网后可从这里打开。" : "离线副本按连接账号分开存储。") {
                     if !model.isConfigured { Button("连接管理", action: configure) }
+                    else {
+                        Button { model.pendingPage = "storage" } label: {
+                            Label(workspace.finderDiskUsage.map { "访达下载 " + WorkspaceFormat.bytes($0.totalBytes) + " · 前往管理" } ?? "管理访达下载", systemImage: "externaldrive")
+                        }.mochiSecondaryControl()
+                    }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(items, id: \.entry.url, selection: $state.selected) { file in

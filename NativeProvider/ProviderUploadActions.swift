@@ -48,10 +48,19 @@ extension ProviderService {
                 let index = NativeProviderIndex(account: key)
                 let url = try index.url(for: target.item, endpoint: login.endpoint)
                 let entry = try await DAVFiles.metadata(at: url, credentials: credentials, timeout: 18)
-                let match = UploadCloudCheck.compare(entry, expectedBytes: target.expectedBytes, initial: target.confirmation)
+                var match = UploadCloudCheck.compare(entry, expectedBytes: target.expectedBytes, initial: target.confirmation)
+                if match.result == .unavailable { match.failure = .incomplete }
                 if !Task.isCancelled { reply(try JSONEncoder().encode(match), nil) }
             } catch {
-                if !Task.isCancelled { reply(nil, error.localizedDescription) }
+                guard !Task.isCancelled else { return }
+                let reason: UploadCloudCheck.Failure
+                switch error as? DAVProbeError {
+                case .http(401), .http(403): reason = .authorization
+                case .network, .http(408), .http(425), .http(429), .http(500...599): reason = .transient
+                default: reason = error is URLError ? .transient : .location
+                }
+                let failure = UploadCloudCheck(result: .unavailable, checkedAt: Date(), name: nil, failure: reason)
+                reply(try? JSONEncoder().encode(failure), nil)
             }
         }
         NSXPCConnection.current()?.invalidationHandler = { work.cancel() }
@@ -132,6 +141,10 @@ private enum ProviderUploadCopies {
                     results.append(.init(id: id, state: .available, bytes: bytes))
                 }
             } catch is CancellationError { throw CancellationError() }
+            catch UploadReleaseError.cloudMismatch {
+                let check = UploadCloudCheck(result: .contentMismatch, checkedAt: Date(), name: target.confirmation?.name)
+                results.append(.init(id: id, state: .protected, message: UploadReleaseError.cloudMismatch.localizedDescription, cloudCheck: check))
+            }
             catch { results.append(.init(id: id, state: .protected, message: error.localizedDescription)) }
         }
         return results

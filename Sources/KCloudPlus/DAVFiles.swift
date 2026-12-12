@@ -66,7 +66,7 @@ enum DAVFileError: LocalizedError, Equatable {
         case .locked: return "该项目已被锁定，请结束正在进行的操作后重试。"
         case .denied: return "服务端拒绝本次写入。请核对授权文件夹及其读写权限。"
         case .partialDelete: return "服务端报告部分删除未完成，请刷新目录检查结果。"
-        case .pendingDelete: return "服务端已接受删除请求，尚未确认完成。请稍后刷新目录。"
+        case .pendingDelete: return "删除结果尚未确认。请稍后刷新目录，避免重复删除。"
         case .unsupported(let method): return "此 WebDAV 服务或代理未允许 \(method) 操作。"
         case .unexpected(let code): return "WebDAV 服务返回了非预期的 HTTP \(code)。"
         }
@@ -97,7 +97,14 @@ enum DAVFiles {
         guard try pathComponents(entry.url).count > pathComponents(endpoint).count else { throw DAVFileError.invalidPath }
         var headers: [String: String] = [:]
         if let etag = entry.etag, isStrongETag(etag) { headers["If-Match"] = etag }
-        _ = try await perform("DELETE", endpoint: endpoint, target: entry.url, username: username, password: password, headers: headers)
+        do {
+            _ = try await perform("DELETE", endpoint: endpoint, target: entry.url, username: username, password: password, headers: headers)
+        } catch DAVProbeError.network {
+            // A disconnected client cannot tell whether the server committed the DELETE.
+            throw DAVFileError.pendingDelete
+        } catch DAVProbeError.http(let code) where code == 408 || code == 502 || code == 504 {
+            throw DAVFileError.pendingDelete
+        }
         // A successful DELETE can precede the disappearance of cached metadata at 123. Only observe
         // the resource after this point. A different writer may have reused its name in the meantime.
         let deadline = ProcessInfo.processInfo.systemUptime + 6
@@ -286,10 +293,18 @@ enum DAVFiles {
         }
     }
 
-    private static func responses(_ data: Data) throws -> [XMLElement] {
+    private static func responses(_ data: Data, requireComplete: Bool = false) throws -> [XMLElement] {
         guard let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
               document.dtd == nil, let root = document.rootElement(), root.localName == "multistatus", root.uri == "DAV:" else {
             throw DAVFileError.malformed
+        }
+        if requireComplete {
+            // An unknown or nested result must never turn an incomplete listing into an empty directory.
+            for case let node as XMLElement in root.children ?? [] {
+                guard node.uri == "DAV:", node.localName == "response" || node.localName == "responsedescription" else {
+                    throw DAVFileError.malformed
+                }
+            }
         }
         return root.elements(forLocalName: "response", uri: "DAV:")
     }
@@ -356,7 +371,16 @@ enum DAVFiles {
         var entries: [DAVEntry] = []
         var seen = Set<String>()
         var foundCollection = false
-        for response in try responses(data) {
+        for response in try responses(data, requireComplete: requireComplete) {
+            if requireComplete {
+                let statuses = response.elements(forLocalName: "status", uri: "DAV:")
+                guard response.elements(forLocalName: "href", uri: "DAV:").count == 1,
+                      statuses.isEmpty || (statuses.count == 1 && statusCode(response) != nil),
+                      response.elements(forLocalName: "error", uri: "DAV:").isEmpty,
+                      response.elements(forLocalName: "response", uri: "DAV:").isEmpty else {
+                    throw DAVFileError.malformed
+                }
+            }
             guard let url = resourceURL(response, directory: directory, endpoint: endpoint) else {
                 if requireComplete { throw DAVFileError.malformed }
                 continue
@@ -371,6 +395,7 @@ enum DAVFiles {
             let item = try entry(url: url, name: parts.last ?? "/", properties: successfulProperties(response), dates: dates)
             if isSelf {
                 guard item.isDirectory else { throw DAVProbeError.notDirectory }
+                if requireComplete && foundCollection { throw DAVFileError.malformed }
                 foundCollection = true
                 continue
             }

@@ -42,9 +42,10 @@ private struct FolderToolsView: View {
                     ForEach(model.watches) { watch in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(watch.url.lastPathComponent).font(.headline)
-                                Text(watch.error ?? watch.checked.map { "上次检查 " + $0.formatted() } ?? "正在建立初始记录")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(watch.url.lastPathComponent).font(.headline).lineLimit(1).truncationMode(.middle)
+                                if let error = watch.error { Text(error).font(Workbench.note).foregroundStyle(Workbench.warning) }
+                                Text(watch.checked.map { "上次成功 " + $0.formatted() } ?? "尚无成功记录")
+                                    .font(Workbench.note).foregroundStyle(Workbench.stone)
                             }
                             Spacer()
                             Button("取消关注") { model.removeWatch(watch.id) }
@@ -57,7 +58,7 @@ private struct FolderToolsView: View {
                                     Text(change.kind).foregroundStyle(.secondary)
                                     Text(change.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
                                     Spacer()
-                                    Text(change.date, style: .time).font(.caption)
+                                    Text(change.date.formatted(date: .abbreviated, time: .shortened)).font(Workbench.meta)
                                     Button("定位") { model.reveal(change.kind == "移出" ? change.url.deletingLastPathComponent() : change.url) }
                                 }
                             }
@@ -66,18 +67,33 @@ private struct FolderToolsView: View {
                 }.listStyle(.inset)
             } else {
                 HStack {
-                    Text(model.scanURL?.lastPathComponent ?? "选择一个云端文件夹").font(.headline)
+                    Text(model.scanURL?.lastPathComponent ?? "选择一个云端文件夹").font(.headline).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     if model.scanning { ProgressView().controlSize(.small); Button("停止统计") { model.cancelScan() } }
-                    else if let url = model.scanURL { Button("重新统计") { model.count(url) } }
+                    else if let url = model.scanURL {
+                        if model.scanFinished && model.scan.unreadable > 0 {
+                            Button("重试失败目录") { model.count(url, retryOnly: true) }
+                        }
+                        Button("重新统计") { model.count(url) }.mochiSecondaryControl()
+                    }
                 }
                 Text(model.scanURL == nil ? "在访达右键选「统计云端文件夹大小」。" :
-                     "\(size(model.scan.bytes)) · \(model.scan.fileCount) 个文件 · \(model.scan.directoryCount) 个子文件夹")
+                     "\(size(model.scan.bytes, partial: !model.scanFinished || model.scan.incomplete)) · \(model.scan.fileCount) 个文件 · \(model.scan.directoryCount) 个子文件夹")
                     .foregroundStyle(.secondary).monospacedDigit()
                 List {
                     Section("各子文件夹（含下级）") {
                         ForEach(model.scan.subfolders.sorted { ($0.value, $0.key.path) > ($1.value, $1.key.path) }, id: \.key) { row in
-                            entry(row.key, bytes: row.value)
+                            entry(row.key, bytes: row.value, partial: !model.scanFinished || model.scan.isIncomplete(row.key))
+                        }
+                    }
+                    if !model.scan.denied.isEmpty {
+                        Section("暂不可读") {
+                            ForEach(model.scan.denied.keys.sorted(by: { $0.path < $1.path }), id: \.self) { url in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(url.path).lineLimit(2).truncationMode(.middle)
+                                    Text(model.scan.denied[url]?.reason ?? "").font(Workbench.note).foregroundStyle(Workbench.warning)
+                                }
+                            }
                         }
                     }
                     Section("最大的文件") {
@@ -88,18 +104,19 @@ private struct FolderToolsView: View {
                     Text("\(model.scan.unknownSizes) 项大小未知，\(model.scan.unreadable) 个目录暂不可读").font(.caption)
                 }
             }
-            if !model.message.isEmpty { Text(model.message).font(.caption).foregroundStyle(.secondary) }
-        }.padding(20).background(Workbench.background)
+            if !model.message.isEmpty { Text(model.message).font(Workbench.note).foregroundStyle(Workbench.stone) }
+        }.padding(20).background(Workbench.background).buttonStyle(MochiButtonStyle(paper: true))
     }
-    private func size(_ value: Int64) -> String {
-        let prefix = value == .max && model.scan.exceedsRange ? "≥ " : ""
+    private func size(_ value: Int64, partial: Bool = false) -> String {
+        if partial && value == 0 { return "大小未知" }
+        let prefix = partial ? "至少 " : ""
         return prefix + ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
     }
-    private func entry(_ url: URL, bytes: Int64) -> some View {
+    private func entry(_ url: URL, bytes: Int64, partial: Bool = false) -> some View {
         HStack {
             Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
             Spacer()
-            Text(size(bytes)).monospacedDigit()
+            Text(size(bytes, partial: partial)).monospacedDigit()
             Button("定位") { model.reveal(url) }
         }
     }

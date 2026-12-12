@@ -3,7 +3,7 @@ import Foundation
 struct UploadBatch: Identifiable, Codable, Equatable {
     enum Origin: String, Codable { case app, finder }
     enum Result: String, Codable {
-        case waiting, uploading, verified, completed, failed, review, cancelled, archived
+        case waiting, uploading, verified, completed, failed, review, cancelled, archived, unknown
 
         init(state: CloudTransferState, confirmed: Bool, needsReview: Bool, archived: Bool) {
             if state.isTerminal && (state == .failed || needsReview) && archived {
@@ -19,13 +19,14 @@ struct UploadBatch: Identifiable, Codable, Equatable {
             }
         }
 
-        var needsAttention: Bool { self == .failed || self == .review }
+        var needsAttention: Bool { self == .failed || self == .review || self == .unknown }
         var inProgress: Bool { self == .waiting || self == .uploading }
         var title: String {
             switch self {
             case .waiting: "等待中"
             case .uploading: "进行中"
-            case .verified: "云端已确认"
+            case .verified: "有上传回执"
+            case .unknown: "状态待核实"
             case .completed: "已处理"
             case .failed: "待处理"
             case .review: "待核对"
@@ -40,8 +41,11 @@ struct UploadBatch: Identifiable, Codable, Equatable {
         let name: String
         var result: Result
         let date: Date
-        let detail: String
+        var detail: String
         let folderID: String?
+        var missingSince: Date? = nil
+        var evidenceTitle: String? = nil
+        var statusTitle: String { evidenceTitle ?? result.title }
     }
 
     struct Observation {
@@ -65,16 +69,20 @@ struct UploadBatch: Identifiable, Codable, Equatable {
     var pendingCount: Int { items.count(where: { $0.result.inProgress }) }
     var needsAttentionCount: Int { items.count(where: { $0.result.needsAttention }) }
     var summary: String {
+        let folders = items.count { $0.folderID != nil && $0.result == .completed }
         let counts = items.reduce(into: [Result: Int]()) { $0[$1.result, default: 0] += 1 }
-        let order: [Result] = [.review, .failed, .verified, .waiting, .uploading, .cancelled, .completed, .archived]
-        let parts = order.compactMap { result -> String? in
-            guard let count = counts[result], count > 0 else { return nil }
-            return "\(count) 项\(result.title)"
+        let order: [Result] = [.unknown, .review, .failed, .uploading, .waiting, .verified, .completed, .cancelled, .archived]
+        var parts = order.compactMap { result -> String? in
+            let count = (counts[result] ?? 0) - (result == .completed ? folders : 0)
+            guard count > 0 else { return nil }
+            return "\(count) " + (result == .verified ? "个文件" : "项") + result.title
         }
+        if folders > 0 { parts.append("\(folders) 个文件夹已处理") }
         return parts.joined(separator: " · ")
     }
 
-    static func merging(_ observations: [Observation], into saved: [Self]) -> [Self] {
+    static func merging(_ observations: [Observation], into saved: [Self], at now: Date = Date(),
+                        finderSnapshot: Bool = true, retained: Set<UUID> = []) -> [Self] {
         var batches = saved
         var known = [UUID: Int]()
         var folders = [String: Int]()
@@ -117,11 +125,26 @@ struct UploadBatch: Identifiable, Codable, Equatable {
         // Managed observations contain the complete local queue. A deleted failure
         // keeps its receipt, but no longer has a source that can be retried.
         let managedIDs = Set(observations.lazy.filter { $0.origin == .app }.map { $0.item.id })
+        let finderIDs = Set(observations.lazy.filter { $0.origin == .finder }.map(\.item.id))
         for index in batches.indices {
+            // Reconcile only against a decoded snapshot. A slow or unavailable extension
+            // must never be interpreted as a successful upload or a deleted cloud file.
+            if batches[index].origin == .finder && finderSnapshot {
+                for slot in batches[index].items.indices {
+                    let item = batches[index].items[slot]
+                    guard item.result.inProgress, !finderIDs.contains(item.id) else { continue }
+                    let missing = min(now, item.missingSince ?? now)
+                    batches[index].items[slot].missingSince = missing
+                    if now.timeIntervalSince(missing) >= 45 || now.timeIntervalSince(batches[index].updated) > 300 {
+                        batches[index].items[slot].result = .unknown
+                        batches[index].items[slot].detail = "访达未再返回这项任务。请检查云端副本，再决定是否重传。"
+                    }
+                }
+            }
             if batches[index].origin == .app {
                 for slot in batches[index].items.indices {
                     let item = batches[index].items[slot]
-                    if item.result.needsAttention && !managedIDs.contains(item.id) {
+                    if item.result.needsAttention && item.evidenceTitle == nil && !managedIDs.contains(item.id) {
                         batches[index].items[slot].result = .archived
                     }
                 }
@@ -131,7 +154,7 @@ struct UploadBatch: Identifiable, Codable, Equatable {
         let nonempty = batches.filter { !$0.items.isEmpty }.sorted { $0.updated > $1.updated }
         var receipts = 0
         return nonempty.filter {
-            if $0.pendingCount > 0 || $0.needsAttentionCount > 0 { return true }
+            if retained.contains($0.id) || $0.pendingCount > 0 || $0.needsAttentionCount > 0 { return true }
             receipts += 1
             return receipts <= 40
         }

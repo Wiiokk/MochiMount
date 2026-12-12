@@ -15,9 +15,14 @@ private final class FileBrowserState: ObservableObject {
     @Published var rows: [CloudRemoteEntry] = []
     @Published var folderName = ""
     @Published var isCreatingFolder = false
+    @Published var deletionNotice = ""
+    @Published var checkingDeletion = false
     @Published var pendingDelete: CloudRemoteEntry?
     @Published var info: CloudRemoteEntry?
     @Published var dropTarget = false
+    @Published var pendingFiles: [URL] = []
+    @Published var intendedDirectory: URL?
+    @Published var intendedAccount: String?
     @Published var showingAccountCapacity = false
     @Published var inspectorOverride: Bool?
     @Published var evict: DAVEntry?
@@ -100,20 +105,32 @@ struct RemoteFilesPane: View {
         }
         .sheet(isPresented: $browser.isCreatingFolder) { folderSheet.buttonStyle(MochiButtonStyle()) }
         .sheet(item: $browser.info) { entry in informationSheet(entry).buttonStyle(MochiButtonStyle()) }
-        .alert("删除“\(browser.pendingDelete?.name ?? "")”？",
+        .alert("上传后回读文件核对内容？", isPresented: Binding(
+            get: { !browser.pendingFiles.isEmpty }, set: { if !$0 { browser.pendingFiles = [] } }),
+            presenting: browser.pendingFiles) { files in
+            Button("取消", role: .cancel) {}
+            Button("上传并校验") {
+                guard canWrite, browser.intendedAccount == model.savedConnectionID,
+                      browser.intendedDirectory == workspace.breadcrumbs.last?.url else { return }
+                workspace.upload(files)
+            }
+        } message: { files in
+            Text("访达位置暂不可用，无法读取目录保护规则。这 \(files.count) 个文件提交后会完整下载一次，核对 SHA-256。请留意下载流量。")
+        }
+        .alert("在访达中定位“\(browser.pendingDelete?.name ?? "")”？",
                isPresented: Binding(get: { browser.pendingDelete != nil },
                                     set: { if !$0 { browser.pendingDelete = nil } }),
                presenting: browser.pendingDelete) { entry in
             Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) { workspace.delete(entry) }
+            Button("在访达中定位") { workspace.revealForDeletion(entry) }
         } message: { entry in
-            Text(entry.isDirectory ? "将从云端删除此文件夹及其中的内容。此操作会影响所有设备。" : "将从云端删除此文件。此操作会影响所有设备。")
+            Text(browser.deletionNotice + "\n这里只打开访达。核对项目后按 ⌘⌫ 删除，操作会影响所有设备。")
         }
     }
 
     private var browserContent: some View {
         GeometryReader { geometry in
-            let inspectorVisible = browser.inspectorOverride ?? (geometry.size.width >= 730)
+            let inspectorVisible = browser.inspectorOverride ?? (geometry.size.width >= 860)
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 9) {
                     Button {
@@ -165,7 +182,12 @@ struct RemoteFilesPane: View {
                         .dropDestination(for: URL.self) { urls, _ in
                             let files = urls.filter(\.isFileURL)
                             guard canWrite, !files.isEmpty else { return false }
-                            workspace.upload(files)
+                            if model.nativeFinderEnabled { workspace.upload(files) }
+                            else {
+                                browser.intendedAccount = model.savedConnectionID
+                                browser.intendedDirectory = workspace.breadcrumbs.last?.url
+                                browser.pendingFiles = files
+                            }
                             return true
                         } isTargeted: { browser.dropTarget = $0 }
                     }
@@ -183,11 +205,11 @@ struct RemoteFilesPane: View {
                 CacheOperationBar(cache: cache, workspace: workspace)
                 Divider().mochiTrayEdge()
                 HStack(spacing: 8) {
-                    Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "\(browser.rows.count) / \(workspace.entries.count) 个项目")
+                    Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "匹配 \(browser.rows.count) 项，共 \(workspace.entries.count) 项")
                     if model.savedReadOnly { Label("只读", systemImage: "lock") }
                     Spacer()
-                    Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.controlSize(.small)
-                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 7)
+                    Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.mochiSecondaryControl().controlSize(.small)
+                }.font(Workbench.meta).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 7)
             }
             .mochiCollectionTray()
         }
@@ -208,7 +230,16 @@ struct RemoteFilesPane: View {
         }
         Button("显示简介") { browser.info = entry }
         Divider()
-        Button("删除云端项目…", role: .destructive) { browser.pendingDelete = entry }.disabled(!canWrite)
+        Button("前往访达删除…") {
+            browser.checkingDeletion = true
+            Task {
+                defer { browser.checkingDeletion = false }
+                if let notice = await workspace.prepareFinderDeletion(entry) {
+                    browser.deletionNotice = notice
+                    browser.pendingDelete = entry
+                }
+            }
+        }.disabled(!canWrite || browser.checkingDeletion)
     }
 
     private var inspector: some View {
@@ -250,6 +281,10 @@ struct RemoteFilesPane: View {
                 }
                 Divider()
                 WorkbenchHeading(text: "存储空间")
+                if let checked = workspace.lastQuota {
+                    Text("WebDAV · " + checked.formatted(date: .abbreviated, time: .shortened))
+                        .font(Workbench.meta).foregroundStyle(Workbench.stone)
+                }
                 if workspace.usedBytes == nil && workspace.availableBytes == nil {
                     Text("服务端未提供容量").font(.callout).foregroundStyle(.secondary)
                 } else {
@@ -259,7 +294,7 @@ struct RemoteFilesPane: View {
                     WorkbenchDatum(title: "已用 / 总计", value: WorkspaceFormat.bytes(workspace.usedBytes) + " / " + WorkspaceFormat.bytes(totalQuota))
                     WorkbenchDatum(title: "可用", value: WorkspaceFormat.bytes(workspace.availableBytes))
                 }
-                Button("查询 123 账号容量…") { browser.showingAccountCapacity = true }.controlSize(.small)
+                Button("查询 123 账号容量…") { browser.showingAccountCapacity = true }.mochiSecondaryControl().controlSize(.small)
             }.padding(.horizontal, 15).padding(.vertical, 14).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxHeight: .infinity)
     }
@@ -348,7 +383,7 @@ struct RemoteFilesPane: View {
             ProgressView("正在读取目录…").padding(.top)
         } else if !browser.filter.isEmpty {
             WorkspacePlaceholder(symbol: "magnifyingglass", title: "没有匹配的项目", detail: "试试其他文件名。") {
-                Button("清除筛选") { browser.filter = "" }
+                Button("清除筛选") { browser.filter = "" }.mochiSecondaryControl()
             }
         } else if workspace.listingMessage.isEmpty {
             WorkspacePlaceholder(symbol: "folder", title: "此目录为空", detail: model.savedReadOnly ? "此目录中没有可浏览的项目。" : "在这里新建文件夹，或从访达拖入文件上传。") { EmptyView() }
@@ -368,6 +403,7 @@ struct RemoteFilesPane: View {
     private func chooseUploads() {
         let panel = NSOpenPanel()
         panel.title = "选择要上传的文件"
+        panel.message = model.nativeFinderEnabled ? "开启增强校验的目录会回读上传内容，额外消耗同等下载流量。" : "访达未启用，将回读上传的文件核对内容，额外消耗同等下载流量。"
         panel.prompt = "上传"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -463,6 +499,7 @@ struct WorkspacePlaceholder<Action: View>: View {
     let title: String
     let detail: String
     var isSuccess = false
+    var animateSuccess = true
     @ViewBuilder let action: () -> Action
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var showsSuccess = false
@@ -474,10 +511,10 @@ struct WorkspacePlaceholder<Action: View>: View {
                     .overlay { Circle().strokeBorder(Workbench.border, lineWidth: 1) }
                 if isSuccess {
                     Circle().inset(by: 4).fill(Workbench.verified.opacity(0.10))
-                        .scaleEffect(showsSuccess || reduceMotion ? 1 : 0.75)
-                        .opacity(showsSuccess || reduceMotion ? 1 : 0)
+                        .scaleEffect(showsSuccess || reduceMotion || !animateSuccess ? 1 : 0.75)
+                        .opacity(showsSuccess || reduceMotion || !animateSuccess ? 1 : 0)
                 }
-                if !isSuccess || reduceMotion { glyph }
+                if !isSuccess || reduceMotion || !animateSuccess { glyph }
                 else if showsSuccess {
                     if #available(macOS 26.0, *) {
                         glyph.transition(.symbolEffect(.drawOn, options: .speed(0.9)))
@@ -499,7 +536,7 @@ struct WorkspacePlaceholder<Action: View>: View {
         }
         .padding(20)
         .task {
-            guard isSuccess, !reduceMotion else { return }
+            guard isSuccess, animateSuccess, !reduceMotion else { return }
             await Task.yield()
             guard !Task.isCancelled else { return }
             withAnimation(.smooth(duration: 0.48)) { showsSuccess = true }

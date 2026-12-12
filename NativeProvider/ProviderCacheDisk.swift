@@ -117,7 +117,11 @@ enum ProviderCacheDisk {
                             || item.isUploading == true || item.isUploaded == false || (item.uploadingError ?? nil) != nil {
                     group = .protected
                 } else { group = .reclaimable }
-                allocation.add(info, as: group)
+                let reason: String
+                if incompletePending || chain == nil { reason = "访达尚未确认同步状态" }
+                else if (item.uploadingError ?? nil) != nil { reason = "上传异常，保留本地文件" }
+                else { reason = "上传中或有待同步更改" }
+                allocation.add(info, as: group, reason: group == .protected ? reason : nil)
                 if pressure, group == .reclaimable, info.st_nlink == 1, info.st_blocks > 0 {
                     candidates.append(store.pressureFile(item.itemIdentifier, info: info))
                 }

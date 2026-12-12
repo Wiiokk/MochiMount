@@ -236,3 +236,44 @@ struct TransferTelemetryTests {
         #expect(decisions == [true, false, true, true])
     }
 }
+
+extension TransferTelemetryTests {
+    @MainActor @Test func uploadEvidenceSurvivesCleanupRestartAndRejectsForeignAccount() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = try makeCloud(in: root)
+        let history = root.appendingPathComponent("uploads.json")
+        let id = UUID(), batch = UUID()
+        let instant = Date().addingTimeInterval(-2)
+        let time = instant.timeIntervalSinceReferenceDate
+        let file: [String: Any] = ["id": id.uuidString, "account": "test", "name": "file",
+            "bytesDone": 7, "totalBytes": 7, "state": "succeeded", "message": "", "date": time, "isFinder": false,
+            "direction": "upload", "directory": "https://example.test/dav", "uploadBatchID": batch.uuidString,
+            "uploadConfirmation": ["name": "file", "bytes": 7, "confirmedAt": time]]
+        try JSONSerialization.data(withJSONObject: [file]).write(to: history)
+        let work = WorkspaceModel(cloud: cloud, historyFile: history)
+        let job = try #require(work.jobs.first)
+        let recent = try #require(work.recentUploads.first)
+        #expect(work.uploadStatus(for: job) == work.uploadStatus(for: recent))
+        let original = UploadFingerprint(bytes: 7, sha256: Data(repeating: 1, count: 32))
+        let replaced = UploadFingerprint(bytes: 7, sha256: Data(repeating: 2, count: 32))
+        let baseline = UploadBaseline(fingerprint: original, uploadedAt: recent.date)
+        let target = FinderVerificationTarget(remote: URL(string: "https://example.test/dav/file")!,
+            baseline: nil, previousPath: nil, firstMovedAt: nil, lastMovedAt: nil)
+        work.recordContentCheck(target: target, account: "other", baseline: baseline, readback: replaced)
+        #expect(work.cloudUploadChecks.isEmpty)
+        work.recordContentCheck(target: target, account: "test", baseline: baseline, readback: replaced)
+        #expect(work.uploadStatus(for: job)?.needsAttention == true)
+        #expect(work.uploadBatches.first?.needsAttentionCount == 1)
+        #expect(work.uploadBatches.first?.items.first?.statusTitle == work.uploadStatus(for: recent)?.title)
+        work.clearCompletedTransfers()
+        let restored = WorkspaceModel(cloud: cloud, historyFile: history)
+        let item = try #require(restored.recentUploads.first)
+        #expect(restored.jobs.isEmpty)
+        #expect(restored.uploadStatus(for: item)?.needsAttention == true)
+        restored.recordContentCheck(target: target, account: "test", baseline: baseline, readback: original)
+        #expect(restored.uploadStatus(for: item)?.title == "内容已验证")
+        #expect(restored.uploadBatches.first?.items.first?.statusTitle == "内容已验证")
+        #expect(restored.uploadBatches.first?.needsAttentionCount == 0)
+    }
+}

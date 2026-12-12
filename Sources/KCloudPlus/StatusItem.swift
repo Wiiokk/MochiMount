@@ -40,7 +40,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 continue
             }
             guard let ticket = FinderVerificationTarget.ticket(from: url), verificationWindows[ticket] == nil else { continue }
-            verificationWindows[ticket] = FinderVerificationWindow(cloud: cloud, ticket: ticket) { [weak self] in
+            verificationWindows[ticket] = FinderVerificationWindow(cloud: cloud, workspace: workspace, ticket: ticket) { [weak self] in
                 self?.verificationWindows.removeValue(forKey: ticket)
             }
         }
@@ -347,7 +347,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             let detail: String
             switch job.state {
             case .running: detail = job.isUpload ? "已发送" : "已接收"
-            case .succeeded: detail = job.reviewTitle ?? (operation + "完成")
+            case .succeeded: detail = job.reviewTitle ?? workspace.uploadStatus(for: job)?.title ?? (operation + "完成")
             case .failed: detail = operation + "失败"
             case .cancelled: detail = operation + "已取消"
             case .queued: detail = "等待" + operation

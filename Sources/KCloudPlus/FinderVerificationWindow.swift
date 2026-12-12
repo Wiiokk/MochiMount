@@ -8,7 +8,7 @@ final class FinderVerificationWindow: NSObject, NSWindowDelegate {
     private var work: Task<Void, Never>?
     private let onClose: () -> Void
 
-    init(cloud: CloudModel, ticket: UUID, onClose: @escaping () -> Void) {
+    init(cloud: CloudModel, workspace: WorkspaceModel, ticket: UUID, onClose: @escaping () -> Void) {
         self.onClose = onClose
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 310),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
@@ -20,7 +20,7 @@ final class FinderVerificationWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        work = Task { await model.run(cloud: cloud, ticket: ticket) }
+        work = Task { await model.run(cloud: cloud, workspace: workspace, ticket: ticket) }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -52,7 +52,7 @@ private final class VerificationModel: ObservableObject {
         }
     }
 
-    func run(cloud: CloudModel, ticket: UUID) async {
+    func run(cloud: CloudModel, workspace: WorkspaceModel, ticket: UUID) async {
         do {
             guard let account = cloud.savedConnectionID else { throw CloudFailure("请先连接这个文件所属的账号。") }
             let target = try await NativeProviderHost.verificationTarget(account: account, ticket: ticket)
@@ -77,7 +77,11 @@ private final class VerificationModel: ObservableObject {
             try Task.checkCancellation()
             readback = proof
             checkedAt = Date()
+            guard cloud.savedConnectionID == account else { throw CloudFailure("连接已切换，请重新检查。") }
             status = baseline.map { $0.fingerprint == proof ? .matched : .changed } ?? .missingBaseline
+            if let baseline {
+                workspace.recordContentCheck(target: target, account: account, baseline: baseline, readback: proof)
+            }
         } catch {
             guard !Task.isCancelled else { return }
             self.error = error.localizedDescription
@@ -97,28 +101,28 @@ private struct VerificationView: View {
                 Label(model.name, systemImage: "doc").font(.headline).lineLimit(1).truncationMode(.middle)
             }
             Text(model.title).font(.title3.weight(.semibold))
-                .foregroundStyle(model.status == .changed || model.status == .failed ? Color.orange : .primary)
+                .foregroundStyle(model.status == .changed || model.status == .failed ? Workbench.warning : .primary)
             if model.active {
                 if let value = model.fraction { ProgressView(value: value) } else { ProgressView().controlSize(.small) }
             } else if model.status == .failed {
                 Text(model.error).foregroundStyle(.secondary)
             } else if let proof = model.readback {
                 Text("云端 SHA-256 · " + ByteCountFormatter.string(fromByteCount: proof.bytes, countStyle: .file))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Workbench.meta).foregroundStyle(.secondary)
                 digest(proof)
                 if let baseline = model.baseline {
-                    Text("原件上传于 " + baseline.uploadedAt.formatted(date: .numeric, time: .standard)).font(.caption)
+                    Text("原件上传于 " + baseline.uploadedAt.formatted(date: .numeric, time: .standard)).font(Workbench.meta)
                     if model.status == .changed { digest(baseline.fingerprint) }
                 } else {
                     Text("此文件可能由较早版本或其他设备上传。可以复制上方 SHA-256 与原件核对。")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(Workbench.note).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 4)
             HStack {
                 if let date = model.checkedAt {
                     Text("校验时间 " + date.formatted(date: .numeric, time: .standard))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(Workbench.meta).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(model.active ? "取消" : "完成", action: dismiss).keyboardShortcut(.defaultAction)

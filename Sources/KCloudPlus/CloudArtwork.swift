@@ -6,6 +6,13 @@ import UniformTypeIdentifiers
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 enum Workbench {
+    // Desktop type ramp shared by the workbench, inspectors and preferences.
+    static let title = Font.system(size: 17, weight: .semibold)
+    static let section = Font.system(size: 14, weight: .semibold)
+    static let label = Font.system(size: 13, weight: .medium)
+    static let note = Font.system(size: 12)
+    static let meta = Font.system(size: 11)
+
     private static func tone(_ day: (CGFloat, CGFloat, CGFloat), _ night: (CGFloat, CGFloat, CGFloat)) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let c = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? night : day
@@ -18,13 +25,14 @@ enum Workbench {
     static let inset = tone((0.999, 0.995, 0.982), (0.157, 0.148, 0.136))
     static let binder = tone((0.944, 0.930, 0.905), (0.143, 0.137, 0.126))
     static let sand = tone((0.930, 0.897, 0.819), (0.255, 0.231, 0.190))
-    static let stone = tone((0.425, 0.403, 0.355), (0.72, 0.70, 0.635))
+    static let stone = tone((0.392, 0.373, 0.349), (0.811, 0.792, 0.752))
+    static let warning = tone((0.576, 0.275, 0.0), (1, 0.741, 0.444))
     static let ink = tone((0.185, 0.158, 0.124), (0.944, 0.916, 0.847))
     static let border = tone((0.835, 0.814, 0.760), (0.315, 0.296, 0.264))
     static let verified = tone((0.165, 0.390, 0.315), (0.504, 0.781, 0.675))
-    static let storageHeld = tone((0.465, 0.398, 0.293), (0.752, 0.638, 0.459))
-    static let storageFreeable = tone((0.321, 0.524, 0.497), (0.446, 0.686, 0.643))
-    static let storageProtected = tone((0.562, 0.593, 0.626), (0.600, 0.654, 0.719))
+    static let storageHeld = tone((0.449, 0.342, 0.219), (0.957, 0.815, 0.615))
+    static let storageFreeable = tone((0.267, 0.538, 0.500), (0.372, 0.703, 0.641))
+    static let storageProtected = tone((0.61, 0.648, 0.681), (0.49, 0.53, 0.58))
 }
 
 struct MochiGlassControls<Content: View>: View {
@@ -55,7 +63,7 @@ extension View {
     func mochiCollectionTray() -> some View {
         clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .mochiPaper(cornerRadius: 11)
-            .padding(.horizontal, 12).padding(.vertical, 10)
+            .padding(.horizontal, 16).padding(.vertical, 12)
     }
 }
 
@@ -76,12 +84,12 @@ struct CollectionSearchField: View {
                     text = ""
                     focused = true
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
+                    Image(systemName: "xmark.circle.fill").frame(width: 24, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(Workbench.stone)
                     .accessibilityLabel("清除筛选").help("清除筛选")
             }
         }
-        .padding(.horizontal, 8).frame(minHeight: 26)
+        .padding(.leading, 9).padding(.trailing, 5).frame(minHeight: 28)
         .background { Capsule().fill(Workbench.inset) }
         .overlay {
             Capsule().strokeBorder(focused ? Color.accentColor : Workbench.border,
@@ -185,21 +193,22 @@ private struct MochiButtonFace: ViewModifier {
         let small = size == .small || size == .mini
         let radius: CGFloat = large ? 9 : 6
         let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let lightRim = Color.white.opacity(contrast == .increased ? 0.9 : (scheme == .dark ? 0.42 : 0.18))
+        let lightRim = Color.white.opacity(contrast == .increased ? 0.9 : (scheme == .dark ? 0.58 : 0.18))
         let border = paper ? (contrast == .increased ? Workbench.stone : Workbench.border) : lightRim
         let face = paper ? (pressed ? Workbench.sand : Workbench.inset) : Color.black
         let lettering = paper ? Workbench.ink : Color.white.opacity(pressed ? 0.75 : 1)
         return content
             .foregroundStyle(enabled ? lettering : Workbench.stone)
             .padding(.horizontal, large ? 14 : (small ? 7 : 10))
-            .frame(minHeight: large ? 34 : (small ? 22 : 26))
+            .frame(minWidth: 28, minHeight: large ? 34 : (small ? 24 : 28))
             .background {
                 outline.fill(enabled ? face : Workbench.background)
                     .overlay { outline.strokeBorder(enabled ? border : Workbench.border, lineWidth: 1) }
                     .shadow(color: enabled && !pressed ? .black.opacity(scheme == .dark ? 0.28 : 0.14) : .clear,
                             radius: 1, y: 1)
             }
-            .contentShape(outline)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
     }
 }
 
@@ -276,8 +285,7 @@ struct CloudBrandMark: View {
                             CubicKeyframe(0, duration: 0.28)
                         }
                     }
-                    .task { animationCount += 1 }
-                    .onHover { if $0 { animationCount += 1 } }
+                    .task { if animationCount == 0 { animationCount += 1 } }
             }
         }.accessibilityHidden(true)
     }
@@ -323,7 +331,7 @@ private extension FileGlyph {
 struct WorkbenchHeading: View {
     let text: String
     var body: some View {
-        Text(text).font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+        Text(text).font(Workbench.section).foregroundStyle(Workbench.ink)
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -334,8 +342,8 @@ struct WorkbenchDatum: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.callout).lineLimit(3).truncationMode(.middle).textSelection(.enabled).help(value)
+            Text(title).font(Workbench.note).foregroundStyle(Workbench.stone)
+            Text(value).font(.body).lineLimit(3).truncationMode(.middle).textSelection(.enabled).help(value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -348,6 +356,8 @@ struct FinderEntryControl: View {
 
     private var needsApproval: Bool { model.nativeFinderRegistered && !model.nativeFinderEnabled }
     private var title: String {
+        if model.authorizationFailureDate != nil { return "重新验证授权" }
+        if model.finderNeedsRepair { return "重试访达连接" }
         if needsApproval { return "前往访达启用" }
         return model.isMounted ? "在访达中打开" : "启用访达位置"
     }
@@ -355,7 +365,9 @@ struct FinderEntryControl: View {
 
     var body: some View {
         Button {
-            if needsApproval { model.openNativeFinder() }
+            if model.authorizationFailureDate != nil { model.pendingPage = "connection" }
+            else if model.finderNeedsRepair { model.retryNow() }
+            else if needsApproval { model.openNativeFinder() }
             else if model.isMounted { model.openVolume() }
             else { model.mount() }
         } label: {

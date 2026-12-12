@@ -8,7 +8,16 @@ struct FolderUpdateReview: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("更新“" + (row.existingFolderName ?? row.name) + "”").font(.headline)
             if let update = row.update {
-                Text(summary(update)).font(.caption).foregroundStyle(.secondary)
+                Text(summary(update)).font(Workbench.note).foregroundStyle(Workbench.stone)
+                let pending = update.entries.filter { $0.canVerify && $0.remoteProof == nil }
+                if !pending.isEmpty {
+                    let volume = pending.reduce(Int64(0)) { partial, entry in
+                        let sum = partial.addingReportingOverflow(max(0, entry.remote?.size ?? 0))
+                        return sum.overflow ? Int64.max : sum.partialValue
+                    }
+                    Text("核对全部待确认文件需下载" + (pending.contains { $0.remote?.size == nil } ? "至少 " : "约 ") + WorkspaceFormat.bytes(volume) + "。仅云端项目会保留，替换与增强校验会额外回读。")
+                        .font(Workbench.note).foregroundStyle(Workbench.stone)
+                }
                 Divider()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {

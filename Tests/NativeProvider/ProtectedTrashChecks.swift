@@ -62,6 +62,22 @@ extension DAVWriteChecks {
         try await store.routeDelete(file, key: "item", recursive: false, lookup: { _ in nil }) { routedOrdinary = true }
         try expect(routedOrdinary, "default opt out")
         try await store.protect(protected, item: "folder-id")
+        let initialRule = try await store.snapshot(rulesOnly: true).folders.first!
+        try expect(initialRule.enhancedVerification != true, "hashing defaults off")
+        try await store.setVerification(initialRule.id, enabled: true)
+        try await store.protect(protected, item: "folder-id")
+        let checking = ProtectedTrash(c, base: work)
+        try expect(try await checking.needsVerification(at: file.url, lookup: { _ in nil }),
+                   "important folder inherited and preserved on repeat protect and restart")
+        let external = c.endpoint.appendingPathComponent("课程项目2/另一个文件")
+        try expect(try await !checking.needsVerification(at: external, lookup: { _ in nil }), "sibling excluded")
+        try expect(try await checking.needsVerification(at: external, from: file.url, lookup: { _ in nil }),
+                   "moving from protected folder still verifies")
+        try await checking.setVerification(initialRule.id, enabled: false)
+        try expect(try await !checking.needsVerification(at: file.url, lookup: { _ in nil }), "verification disabled")
+        let rules = try await checking.snapshot(rulesOnly: true)
+        try expect(rules.protects(["课程项目", "报告", "test.txt"], directory: false), "delete protection still active")
+        print("Folder SHA-256 policy isolation, opt-in, nested lookup, persistence and opt-out verified")
         let foreign = DAVAccessCredentials(endpoint: c.endpoint, username: c.username, password: c.password, connectionID: "another-domain")
         try expect(try await ProtectedTrash(foreign, base: work).snapshot().folders.isEmpty, "domain isolation")
         let sibling = try await folder("课程项目2", in: c.endpoint)
@@ -133,9 +149,15 @@ extension DAVWriteChecks {
         let visible = try await store.visible(rootEntries, url: { $0.url })
         try expect(visible.contains(where: { $0.name == lookalike.name }), "lookalike user folder stays visible")
         let vault = rootEntries.first { !visible.contains($0) }!
+        let rulesOnly = try await store.snapshot(rulesOnly: true)
+        try expect(rulesOnly.items.isEmpty && rulesOnly.reservedDirectory == vault.name, "reserved vault propagated to app")
         do { try await remove(vault, "vault", recursive: true); throw Check.mismatch("vault mutable from Finder") }
         catch ProtectedTrash.Failure.reserved {}
         let foreignFile = try await upload("keep", name: "foreign", parent: vault.url)
+        try await store.prune(at: pastExpiry, maxItems: 0)
+        try expect(try await store.snapshot().items.count == 1, "bounded expiry")
+        try await denied.prune(at: pastExpiry)
+        try expect(try await store.snapshot(at: pastExpiry).items.first?.detail?.contains("上次清理") == true, "failed cleanup visible")
         try await store.prune(at: pastExpiry)
         try expect(try await store.snapshot().items.isEmpty, "expired receipt cleaned")
         try expect(try await ProviderDAVWrites.require(foreignFile.url, c).size == 4, "foreign recovery objects preserved")

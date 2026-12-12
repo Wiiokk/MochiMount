@@ -344,16 +344,16 @@ actor LocalFileCache {
                     let incoming = name.hasPrefix("incoming-") && UUID(uuidString: String(name.dropFirst(9))) != nil
                     if incoming || (member.pathExtension == "part" && DownloadCheckpoint.transferID(for: member) != nil),
                        let status = fileStat(member) {
-                        allocation.add(status, as: .protected)
+                        allocation.add(status, as: .protected, reason: "下载中或保留的断点")
                     } else if name.hasPrefix("version-"), UUID(uuidString: String(name.dropFirst(8))) != nil, existingDirectory(member) {
                         for payload in try fm.contentsOfDirectory(at: member, includingPropertiesForKeys: nil) {
                             guard let info = fileStat(payload) else { allocation.partial = true; continue }
                             if let record = current, name == "version-" + record.generation.uuidString, payload.lastPathComponent == record.localName {
                                 let clean = access != nil && Identity(info) == record.file && (info.st_flags & UInt32(SF_DATALESS)) == 0
                                 let kind: CacheAllocation.Kind = record.pinned ? .held : (clean ? .reclaimable : .protected)
-                                allocation.add(info, as: kind)
+                                allocation.add(info, as: kind, reason: kind == .protected ? (access == nil ? "副本正在使用" : "副本有本地更改") : nil)
                             } else {
-                                allocation.add(info, as: .protected)
+                                allocation.add(info, as: .protected, reason: "保留的旧版本或索引异常")
                             }
                         }
                     }

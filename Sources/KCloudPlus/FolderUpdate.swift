@@ -105,7 +105,7 @@ struct FolderUpdate {
 
     /// Creates only the missing ancestors of selected leaves. An intervening MKCOL
     /// by another client is a collision. Existing cloud-only branches are never visited.
-    func deliver(source: DropReviewItem, credentials c: DAVAccessCredentials,
+    func deliver(source: DropReviewItem, credentials c: DAVAccessCredentials, rules: FinderTrashSnapshot? = nil,
                  validate: @escaping @Sendable () async throws -> Void,
                  announce: @MainActor (String) -> Void,
                  completed: @MainActor (Completion) -> Void,
@@ -178,6 +178,12 @@ struct FolderUpdate {
                         reviewedFingerprint: approved, beforeUpload: guardCommit, beforeCommit: guardCommit, warning: { message in
                             await report(entry.path + " · " + message)
                         }, progress: { _, _ in })
+                }
+                if entry.kind == .added, let rules,
+                   rules.requiresVerification(try BrowserSafety.relative(final.url, endpoint: c.endpoint)) {
+                    guard try await ManagedUpload.matches(final, proof: proof, credentials: c) else {
+                        throw CloudFailure("已上传，但内容未通过校验。请保留本机原件。")
+                    }
                 }
                 await completed(.file(entry.path, final, proof))
             } catch is CancellationError { throw CancellationError() }

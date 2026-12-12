@@ -23,7 +23,8 @@ struct BatchCompletionNotice: Codable, Equatable {
     let body: String
 
     init(batch: UploadBatch, results: [UploadBatch.Result]?) {
-        title = "上传批次结束 · " + batch.targetName
+        let unknown = results?.contains(.unknown) ?? true
+        title = (unknown ? "上传批次待核实 · " : "上传批次结束 · ") + batch.targetName
         if let results {
             let counts = Dictionary(grouping: results, by: { $0 }).map { "\($0.value.count) 项\($0.key.title)" }.sorted()
             body = counts.joined(separator: " · ")
@@ -71,6 +72,8 @@ final class BatchAlerts: ObservableObject {
         rules = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([String: [UUID: BatchAlertRule]].self, from: $0) } ?? [:]
     }
     func rule(_ account: String?, _ id: UUID) -> BatchAlertRule? { account.flatMap { rules[$0]?[id] } }
+    func retainedBatchIDs(_ account: String) -> Set<UUID> { Set((rules[account] ?? [:]).keys) }
+
     func configure(_ batch: UploadBatch, account: String?, notify: Bool, awake: Bool) {
         guard let account else { return }
         var rule = self.rule(account, batch.id) ?? BatchAlertRule(batchID: batch.id, members: Set(batch.items.map(\.id)), notify: false, awake: false)
@@ -108,7 +111,8 @@ final class BatchAlerts: ObservableObject {
             }
             guard let batch = batches.first(where: { $0.id == id }) else { continue }
             let results = rule.results(in: batch)
-            let replaced = batch.pendingCount == 0 && !rule.members.isSubset(of: Set(batch.items.map(\.id)))
+            let remaining = batch.items.filter { rule.members.contains($0.id) }
+            let replaced = remaining.count != rule.members.count && !remaining.contains { $0.result.inProgress }
             if results != nil || replaced {
                 if rule.notify {
                     let completion = BatchCompletionNotice(batch: batch, results: results)
@@ -198,14 +202,16 @@ struct BatchAlertControls: View {
     var body: some View {
         let rule = alerts.rule(account, batch.id)
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 14) {
-                Toggle("完成时提醒", isOn: Binding(get: { rule?.notify == true }, set: {
-                    alerts.configure(batch, account: account, notify: $0, awake: rule?.awake == true)
-                }))
-                Toggle("接电传输时保持唤醒", isOn: Binding(get: { rule?.awake == true }, set: {
-                    alerts.configure(batch, account: account, notify: rule?.notify == true, awake: $0)
-                }))
-            }.toggleStyle(.checkbox).disabled(batch.pendingCount == 0 && rule == nil)
+            if batch.pendingCount > 0 {
+                HStack(spacing: 14) {
+                    Toggle("完成时提醒", isOn: Binding(get: { rule?.notify == true }, set: {
+                        alerts.configure(batch, account: account, notify: $0, awake: rule?.awake == true)
+                    }))
+                    Toggle("接电传输时保持唤醒", isOn: Binding(get: { rule?.awake == true }, set: {
+                        alerts.configure(batch, account: account, notify: rule?.notify == true, awake: $0)
+                    }))
+                }.toggleStyle(.checkbox)
+            }
             if rule != nil, batch.origin == .finder {
                 Text("仅跟踪开启时的 \(rule?.members.count ?? 0) 个访达项目。").font(.caption).foregroundStyle(.secondary)
             }

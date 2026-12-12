@@ -113,8 +113,10 @@ extension ProviderService {
     }
     func maintainRetention(maxAgeHours: Int, reserveGiB: Int, reply: @escaping (String?) -> Void) {
         let connection = NSXPCConnection.current()
+        // Cloud readback can outlive this short local-maintenance XPC request. Its worker
+        // uses a separate cross-process lease, persists each step and rechecks credentials.
+        Task(priority: .background) { try? await expireTrash() }
         let work = Task {
-            try? await expireTrash()
             await NativeRetention.prune(domain: domain, maxAgeHours: maxAgeHours)
             do {
                 if !Task.isCancelled, CacheDiskPressure.validated(reserveGiB) > 0,

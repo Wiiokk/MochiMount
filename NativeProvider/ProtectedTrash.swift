@@ -21,7 +21,7 @@ struct ProtectedTrash {
             }
         }
     }
-    private enum Phase: String, Codable { case moving, saved, restoring, purging, changed }
+    private enum Phase: String, Codable { case moving, saved, restoring, purging, awaitingDeletion, changed }
     private struct Receipt: Codable {
         var id = UUID()
         let key: String
@@ -30,6 +30,8 @@ struct ProtectedTrash {
         let proof: Data
         let deleted: Date
         var phase = Phase.moving
+        var lastCleanupError: String?
+        var lastCleanupAttempt: Date?
         var expires: Date { deleted.addingTimeInterval(TimeInterval(FinderTrashSnapshot.days) * 86400) }
         var slot: String {
             var leaf = source.name
@@ -43,6 +45,9 @@ struct ProtectedTrash {
         var owned = false
         var folders: [FinderTrashFolder] = []
         var receipts: [Receipt] = []
+        var rules: FinderTrashSnapshot {
+            .init(folders: folders, items: [], reservedDirectory: owned ? vault : nil)
+        }
     }
     let credentials: DAVAccessCredentials
     private let directory: URL
@@ -123,10 +128,32 @@ struct ProtectedTrash {
         try await locked { journal in
             if journal.owned && path.first == journal.vault { throw Failure.reserved }
             try authorize()
-            let id = journal.folders.first { ($0.item == item && $0.anchorSuffix == nil) || $0.path == path }?.id ?? UUID()
+            let previous = journal.folders.filter { ($0.item == item && $0.anchorSuffix == nil) || $0.path == path }
+            let id = previous.first?.id ?? UUID()
             journal.folders.removeAll { ($0.item == item && $0.anchorSuffix == nil) || $0.path == path }
-            journal.folders.append(FinderTrashFolder(id: id, item: item, path: path))
+            journal.folders.append(FinderTrashFolder(id: id, item: item, path: path,
+                enhancedVerification: previous.contains { $0.enhancedVerification == true }))
             try save(journal)
+        }
+    }
+
+    func setVerification(_ id: UUID, enabled: Bool) async throws {
+        try await locked { journal in
+            try authorize()
+            guard let i = journal.folders.firstIndex(where: { $0.id == id }) else { throw Failure.noEntry }
+            journal.folders[i].enhancedVerification = enabled
+            try save(journal)
+        }
+    }
+
+    func needsVerification(at destination: URL, from original: URL? = nil, lookup: Lookup) async throws -> Bool {
+        // Do not pay the locking cost on accounts without any enabled rule.
+        guard try saved()?.folders.contains(where: { $0.enhancedVerification == true }) == true else { return false }
+        let destinationPath = try Self.path(destination, under: credentials.endpoint)
+        let originalPath = try original.map { try Self.path($0, under: credentials.endpoint) }
+        return try await locked { journal in
+            try refreshPaths(&journal, lookup: lookup)
+            return journal.rules.requiresVerification(destinationPath) || (originalPath.map(journal.rules.requiresVerification) ?? false)
         }
     }
 
@@ -211,8 +238,7 @@ struct ProtectedTrash {
     private func proof(_ entry: DAVEntry) async throws -> Data {
         if !entry.isDirectory { return try await ProviderDAVWrites.fingerprint(entry, credentials) }
         var digest = SHA256()
-        let children = try await DAVFiles.list(endpoint: credentials.endpoint, username: credentials.username, password: credentials.password,
-                                              directory: entry.url, requireComplete: true)
+        let children = try await ProviderDAVWrites.childrenForMutation(entry, credentials)
         for child in children.sorted(by: { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }) {
             try Task.checkCancellation()
             digest.update(data: Data(child.name.utf8))
@@ -246,9 +272,7 @@ struct ProtectedTrash {
             try refreshPaths(&journal, lookup: lookup)
             if journal.owned && path.first == journal.vault { throw Failure.reserved }
             let prior = journal.receipts.firstIndex { $0.key == key && $0.path == path }
-            guard prior != nil || journal.folders.contains(where: { rule in
-                path.starts(with: rule.path) || (entry.isDirectory && rule.path.starts(with: path))
-            }) else { return false }
+            guard prior != nil || journal.rules.protects(path, directory: entry.isDirectory) else { return false }
             if let prior, journal.receipts[prior].phase != .moving { return true }
             if prior == nil && entry.isDirectory && !recursive { try await requireEmpty(entry) }
             try await ensureVault(&journal)
@@ -264,10 +288,9 @@ struct ProtectedTrash {
             }
             let receipt = journal.receipts[i]
             let target = try slot(receipt, in: journal)
-            if try await DAVFiles.metadata(at: target, credentials: credentials) == nil {
-                if entry.isDirectory && !recursive {
-                    try await requireEmpty(entry)
-                }
+            let movingNow = try await DAVFiles.metadata(at: target, credentials: credentials) == nil
+            if movingNow {
+                if entry.isDirectory && !recursive { try await requireEmpty(entry) }
                 let current = try await ProviderDAVWrites.require(entry.url, credentials)
                 try await validateSource(current, original: receipt.source, proof: receipt.proof)
                 try Task.checkCancellation()
@@ -275,24 +298,18 @@ struct ProtectedTrash {
                 try await DAVFiles.move(current, to: target, credentials: credentials)
             }
             let archived = try await ProviderDAVWrites.require(target, credentials)
-            guard try await matches(archived, receipt) else {
-                // Something changed between verification and MOVE. Put the exact remote item
-                // back if the original name is still available; a concurrent writer is never replaced.
+            do {
+                guard try await matches(archived, receipt) else { throw ProviderWriteError.versionChanged }
+                if archived.isDirectory && !recursive { try await requireEmpty(archived) }
+            } catch {
+                // Only roll back a MOVE we just performed. Never substitute an unknown object
+                // from a previously interrupted operation, or overwrite a concurrent writer.
+                guard movingNow else { throw error }
                 try authorize()
                 try await DAVFiles.move(archived, to: entry.url, credentials: credentials)
                 journal.receipts.remove(at: i)
                 try save(journal)
-                throw ProviderWriteError.versionChanged
-            }
-            if archived.isDirectory && !recursive {
-                do { try await requireEmpty(archived) }
-                catch {
-                    try authorize()
-                    try await DAVFiles.move(archived, to: entry.url, credentials: credentials)
-                    journal.receipts.remove(at: i)
-                    try save(journal)
-                    throw error
-                }
+                throw error
             }
             guard try await DAVFiles.metadata(at: entry.url, credentials: credentials) == nil else { throw Failure.retry }
             journal.receipts[i].phase = .saved
@@ -303,8 +320,7 @@ struct ProtectedTrash {
     }
 
     private func requireEmpty(_ entry: DAVEntry) async throws {
-        let children = try await DAVFiles.list(endpoint: credentials.endpoint, username: credentials.username, password: credentials.password,
-                                              directory: entry.url, requireComplete: true)
+        let children = try await ProviderDAVWrites.childrenForMutation(entry, credentials)
         guard children.isEmpty else { throw ProviderWriteError.directoryNotEmpty }
     }
 
@@ -312,10 +328,6 @@ struct ProtectedTrash {
     private func reconcile(_ receipt: inout Receipt, journal: Journal) async throws -> Bool {
         guard try await hasMarker(journal) else { throw Failure.displaced }
         let archived = try await DAVFiles.metadata(at: slot(receipt, in: journal), credentials: credentials)
-        if receipt.phase == .purging {
-            if archived != nil { return true }
-            return try await DAVFiles.metadata(at: expirySlot(receipt, journal), credentials: credentials) != nil
-        }
         if let archived {
             guard try await matches(archived, receipt) else { throw Failure.changed }
             receipt.phase = .saved
@@ -337,14 +349,15 @@ struct ProtectedTrash {
         }
     }
 
-    func snapshot(lookup: Lookup = { _ in nil }, at now: Date = Date()) async throws -> FinderTrashSnapshot {
+    func snapshot(rulesOnly: Bool = false, lookup: Lookup = { _ in nil }, at now: Date = Date()) async throws -> FinderTrashSnapshot {
         try await locked { journal in
             try refreshPaths(&journal, lookup: lookup)
+            if rulesOnly { return journal.rules }
             var items: [FinderTrashItem] = []
             for var r in journal.receipts {
                 var detail: String?
                 if r.phase == .changed { detail = Failure.changed.localizedDescription }
-                else if r.phase != .saved {
+                else if r.phase == .moving || r.phase == .restoring {
                     var retained: Bool?
                     do { retained = try await reconcile(&r, journal: journal) }
                     catch { detail = error.localizedDescription }
@@ -356,12 +369,16 @@ struct ProtectedTrash {
                     }
                 }
                 if detail != nil { detail = (detail ?? "") + " 云端目录：" + journal.vault }
-                if r.expires <= now, detail == nil { detail = "已到期，等待云端清理。" }
+                if r.expires <= now, detail == nil {
+                    if r.phase == .awaitingDeletion { detail = "已请求清理，正在等待云端确认。不会重复删除。" }
+                    else if let error = r.lastCleanupError { detail = "上次清理未完成。\(error) 将在后续维护时重试。" }
+                    else { detail = "已到期，等待云端清理。" }
+                }
                 items.append(.init(id: r.id, path: r.path, directory: r.source.isDirectory, deleted: r.deleted, expires: r.expires,
-                                   ready: r.phase == .saved && r.expires > now, detail: detail))
+                                   ready: r.phase == .saved && r.expires > now, detail: detail, bytes: r.source.size))
             }
             return FinderTrashSnapshot(folders: journal.folders.sorted { $0.path.joined(separator: "/") < $1.path.joined(separator: "/") },
-                                       items: items.sorted { $0.deleted > $1.deleted })
+                                       items: items.sorted { $0.deleted > $1.deleted }, reservedDirectory: journal.owned ? journal.vault : nil)
         }
     }
 
@@ -369,7 +386,7 @@ struct ProtectedTrash {
         try await locked { journal in
             guard let i = journal.receipts.firstIndex(where: { $0.id == id }) else { throw Failure.noEntry }
             let r = journal.receipts[i]
-            guard r.expires > now else { throw Failure.expired }
+            guard r.expires > now, r.phase == .saved || r.phase == .restoring else { throw Failure.expired }
             guard try await hasMarker(journal) else { throw Failure.displaced }
             try guardUserPath(r.source.url)
             let target = try slot(r, in: journal)
@@ -405,48 +422,97 @@ struct ProtectedTrash {
         try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: vault(journal), name: "expiry-" + r.id.uuidString.lowercased())
     }
 
-    // Move to a second unique slot before expiry. Recheck exactly what the server moved,
-    // including nested contents, before issuing DELETE. Journal both names across interruptions.
-    func prune(at now: Date = Date()) async throws {
-        try await locked { journal in
-            let expired = journal.receipts.filter { $0.expires <= now && ($0.phase == .saved || $0.phase == .purging) }
-            guard !expired.isEmpty else { return }
-            guard try await hasMarker(journal) else { throw Failure.displaced }
-            for r in expired {
-                try Task.checkCancellation()
-                guard let i = journal.receipts.firstIndex(where: { $0.id == r.id }) else { continue }
-                let source = try slot(r, in: journal)
-                let target = try expirySlot(r, journal)
-                let archived = try await DAVFiles.metadata(at: source, credentials: credentials)
-                var parked = try await DAVFiles.metadata(at: target, credentials: credentials)
-                if let archived {
-                    guard parked == nil, try await matches(archived, r) else {
-                        journal.receipts[i].phase = .changed
-                        try save(journal)
-                        continue
-                    }
-                    journal.receipts[i].phase = .purging
-                    try save(journal)
-                    try authorize()
-                    try await DAVFiles.move(archived, to: target, credentials: credentials)
-                    parked = try await ProviderDAVWrites.require(target, credentials)
-                } else if parked != nil && r.phase != .purging {
-                    journal.receipts[i].phase = .changed
-                    try save(journal)
-                    continue
-                }
-                if let parked {
-                    guard try await matches(parked, r) else {
-                        journal.receipts[i].phase = .changed
-                        try save(journal)
-                        continue
-                    }
-                    try authorize()
-                    try await DAVFiles.delete(endpoint: credentials.endpoint, username: credentials.username, password: credentials.password, entry: parked)
-                }
-                journal.receipts.remove(at: i)
-                try save(journal)
+    // Expiry has its own single worker. Hold the shared journal lock only for short state
+    // transitions, never for reading the file tree or waiting for a network request.
+    func prune(at now: Date = Date(), maxItems: Int = 24) async throws {
+        guard maxItems > 0, let journal = try saved(), journal.owned else { return }
+        let fd = open(directory.appendingPathComponent("prune.lock").path,
+                      O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw Failure.storage }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { return }
+            throw Failure.storage
+        }
+        let expired = journal.receipts.filter {
+            $0.expires <= now && ($0.phase == .saved || $0.phase == .purging || $0.phase == .awaitingDeletion)
+        }.sorted { ($0.lastCleanupAttempt ?? .distantPast) < ($1.lastCleanupAttempt ?? .distantPast) }
+        for item in expired.prefix(maxItems) {
+            try Task.checkCancellation()
+            // Read again inside the lock. A restore could have completed after the initial scan.
+            let candidate: Receipt? = try await locked { current in
+                guard current.marker == journal.marker, current.vault == journal.vault, current.owned,
+                      let i = current.receipts.firstIndex(where: { $0.id == item.id }),
+                      current.receipts[i].phase == item.phase else { return nil }
+                current.receipts[i].lastCleanupAttempt = now
+                current.receipts[i].lastCleanupError = nil
+                try save(current)
+                return current.receipts[i]
             }
+            guard let candidate else { continue }
+            do {
+                try await expire(candidate, journal)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try await updateExpiry(candidate) {
+                    if case Failure.changed = error { $0.phase = .changed }
+                    else { $0.lastCleanupError = String(error.localizedDescription.prefix(256)) }
+                }
+            }
+        }
+    }
+
+    private func updateExpiry(_ r: Receipt, _ change: (inout Receipt) -> Void) async throws {
+        try await locked { journal in
+            guard let i = journal.receipts.firstIndex(where: { $0.id == r.id }) else { throw Failure.noEntry }
+            change(&journal.receipts[i])
+            try save(journal)
+        }
+    }
+
+    private func expire(_ r: Receipt, _ journal: Journal) async throws {
+        guard try await hasMarker(journal) else { throw Failure.displaced }
+        let source = try slot(r, in: journal)
+        let target = try expirySlot(r, journal)
+        let archived = try await DAVFiles.metadata(at: source, credentials: credentials)
+        var parked = try await DAVFiles.metadata(at: target, credentials: credentials)
+        if r.phase == .awaitingDeletion {
+            // The last DELETE may have succeeded even if the connection was lost.
+            // A new object at the same address must never be deleted on a retry.
+            guard archived == nil, parked == nil else { return }
+        } else if let archived {
+            guard parked == nil, try await matches(archived, r) else { throw Failure.changed }
+            try await updateExpiry(r) { $0.phase = .purging }
+            try Task.checkCancellation()
+            try authorize()
+            try await DAVFiles.move(archived, to: target, credentials: credentials)
+            parked = try await ProviderDAVWrites.require(target, credentials)
+        } else if parked != nil && r.phase != .purging { throw Failure.changed }
+        if let parked {
+            guard try await matches(parked, r) else { throw Failure.changed }
+            try Task.checkCancellation()
+            guard try await hasMarker(journal) else { throw Failure.displaced }
+            try authorize()
+            try await updateExpiry(r) { $0.phase = .awaitingDeletion }
+            do {
+                try authorize()
+                try await DAVFiles.delete(endpoint: credentials.endpoint, username: credentials.username,
+                                          password: credentials.password, entry: parked)
+            } catch DAVFileError.pendingDelete {
+                return
+            } catch DAVProbeError.network {
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try await updateExpiry(r) { $0.phase = .purging }
+                throw error
+            }
+        }
+        try await locked { current in
+            current.receipts.removeAll { $0.id == r.id }
+            try save(current)
         }
     }
 }

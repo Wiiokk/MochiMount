@@ -110,6 +110,8 @@ class Handler(BaseHTTPRequestHandler):
             if source.endswith("/park-race.bin") and target.rpartition("/")[2].startswith("MochiMount-Recovery-"):
                 objects[source] = b"x" * len(objects[source])
             objects[target] = objects.pop(source)
+            if target == "/enhanced-corrupt/report" and "/.kcloud-edit-" in source:
+                objects[target] = b"x" * len(objects[target])
         if source.startswith("/lost-commit/"):
             return self.reply(504)
         self.reply(201)

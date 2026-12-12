@@ -3,17 +3,21 @@ import SwiftUI
 
 struct CloudEvent: Identifiable, Equatable, Sendable {
     enum Level: Equatable, Sendable { case info, success, warning, error }
+    enum Scope: Equatable, Sendable { case action, connection, finder }
     let id = UUID()
     let date: Date
     let title: String
     let detail: String
     let level: Level
+    let scope: Scope
+    var resolvedAt: Date?
 
-    init(_ title: String, detail: String = "", level: Level = .info, date: Date = Date()) {
+    init(_ title: String, detail: String = "", level: Level = .info, date: Date = Date(), scope: Scope = .action) {
         self.title = title
         self.detail = detail
         self.level = level
         self.date = date
+        self.scope = scope
     }
 }
 
@@ -23,7 +27,7 @@ private enum CloudPage: String, Identifiable {
     var name: String {
         switch self {
         case .files: "应用文件浏览器"
-        case .offline: "应用离线副本"
+        case .offline: "应用离线库"
         case .transfers: "传输队列"
         case .trash: "最近删除"
         case .issues: "同步问题"
@@ -55,6 +59,7 @@ private enum CloudPage: String, Identifiable {
     @Published var revealPassword = false
     @Published var confirmForget = false
     @Published var confirmDisableFinder = false
+    @Published var confirmReadOnly = false
     @Published var justCopied = false
 }
 
@@ -108,7 +113,7 @@ private enum CloudPage: String, Identifiable {
         .onChange(of: model.pendingPage) { _, value in handleNavigation(value) }
         .onChange(of: navigation.page) { _, _ in navigation.revealPassword = false }
         .onChange(of: model.savedConnectionID) { _, _ in
-            if !model.isConfigured || navigation.page == .connection { navigation.page = .overview }
+            if !model.isConfigured { navigation.page = .overview }
         }
         .onChange(of: activeState) { _, state in
             if state == .key && navigation.page == .advanced {
@@ -124,6 +129,20 @@ private enum CloudPage: String, Identifiable {
             Button("取消", role: .cancel) {}
             Button("移除连接", role: .destructive) { model.forgetConnection() }
         } message: { Text("MochiMount 将移除本机保存的账号和钥匙串凭证。云盘文件会保留。") }
+        .alert(model.readOnly ? "允许写入云盘？" : "切换为只读模式？", isPresented: $navigation.confirmReadOnly) {
+            Button("取消", role: .cancel) {}
+            Button(model.readOnly ? "允许写入" : "切换为只读") {
+                model.changeSetting(\.readOnly, to: !model.readOnly)
+            }
+        } message: {
+            Text(model.readOnly
+                 ? "应用将按 123 云盘授权范围允许上传、改名和删除。下次启用访达位置时同步应用。"
+                 : "应用将限制上传、改名和删除。下次启用访达位置时同步应用。")
+        }
+        .alert("偏好设置未保存", isPresented: Binding(get: { model.settingsFailure != nil },
+                                                set: { if !$0 { model.dismissSettingsFailure() } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text("已恢复原来的选项。\(model.settingsFailure ?? "")") }
     }
 
     @ViewBuilder private var detail: some View {
@@ -190,6 +209,18 @@ private enum CloudPage: String, Identifiable {
     }
 
     private var sidebar: some View {
+        GeometryReader { bounds in
+            sidebarContents(compact: bounds.size.height < 570)
+        }
+    }
+
+    @ViewBuilder private var managementEntries: some View {
+        sidebarItem(.connection)
+        sidebarItem(.advanced)
+        sidebarItem(.diagnostics)
+    }
+
+    private func sidebarContents(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 CloudBrandMark(side: 29)
@@ -201,25 +232,26 @@ private enum CloudPage: String, Identifiable {
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .mochiPaper(cornerRadius: 9)
-            .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 10)
+            .padding(.horizontal, 10).padding(.top, compact ? 2 : 5).padding(.bottom, compact ? 3 : 10)
             List(selection: Binding<CloudPage?>(get: { navigation.page }, set: { if let p = $0 { navigation.page = p } })) {
                 Section {
                     sidebarItem(.overview)
                     sidebarItem(.transfers)
                     sidebarItem(.issues)
-                    sidebarItem(.connection)
-                    sidebarItem(.advanced)
+                    sidebarItem(.storage)
+                    sidebarItem(.trash)
                 } header: { sidebarHeading("工作区") }
+                if !compact {
+                    Section { managementEntries } header: { sidebarHeading("管理") }
+                }
                 Section {
+                    if compact { managementEntries }
                     sidebarItem(.files)
                     sidebarItem(.offline)
-                    sidebarItem(.trash)
-                    sidebarItem(.storage)
-                    sidebarItem(.diagnostics)
-                } header: { sidebarHeading("辅助工具") }
+                } header: { sidebarHeading(compact ? "管理与工具" : "辅助工具") }
             }
             .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, 30)
+            .environment(\.defaultMinListRowHeight, 28)
             .scrollContentBackground(.hidden)
             .tint(Workbench.accent)
             Divider().mochiTrayEdge().padding(.horizontal, 13)
@@ -233,10 +265,10 @@ private enum CloudPage: String, Identifiable {
         let health = model.connectionHealth
         let configured = model.isConfigured
         let title = configured ? (health == .idle ? "已保存连接" : health.title) : "尚未设置连接"
-        let destination: CloudPage = !configured || health == .needsAttention ? .connection : .diagnostics
+        let destination: CloudPage = !configured || model.authorizationFailureDate != nil ? .connection : .diagnostics
         let light: Color = switch health {
         case .healthy: Workbench.verified
-        case .offline, .recovering, .needsAttention: .orange
+        case .offline, .recovering, .needsAttention: Workbench.warning
         case .checking: .blue
         case .idle: Workbench.stone
         }
@@ -247,42 +279,83 @@ private enum CloudPage: String, Identifiable {
                     .overlay { Circle().strokeBorder(Workbench.border) }
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.caption.weight(.semibold)).foregroundStyle(Workbench.ink)
+                    Text(title).font(Workbench.note.weight(.semibold)).foregroundStyle(Workbench.ink)
                     if configured {
-                        Text(model.nativeFinderEnabled ? "访达位置已启用" : "访达位置未启用")
-                            .font(.caption2).foregroundStyle(Workbench.stone)
+                        Text(model.finderNeedsRepair ? "访达位置未就绪" : model.nativeFinderEnabled ? "访达位置已启用" :
+                                model.nativeFinderRegistered ? "等待访达授权" : "访达位置未启用")
+                            .font(Workbench.meta).foregroundStyle(Workbench.stone)
                     }
                 }
                 Spacer(minLength: 2)
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Workbench.stone)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).help(destination == .connection ? "打开连接管理" : "查看连接诊断")
     }
 
     private func sidebarHeading(_ title: LocalizedStringKey) -> some View {
-        Text(title).font(.caption.weight(.semibold)).foregroundStyle(Workbench.stone)
+        Text(title).font(Workbench.meta.weight(.semibold)).foregroundStyle(Workbench.stone)
     }
 
     private func sidebarItem(_ page: CloudPage) -> some View {
         let selected = navigation.page == page
-        let highlighted = selected && activeState == .key
+        // Let the system match the foreground to the actual row emphasis.
+        // A key window can contain an unfocused, pale inactive sidebar.
         return Label {
-            Text(page.name).foregroundStyle(highlighted ? Color(nsColor: .alternateSelectedControlTextColor) : Workbench.ink)
+            let text = Text(page.name).font(.body.weight(selected ? .semibold : .regular))
+            if selected && activeState == .key { text }
+            else { text.foregroundStyle(Workbench.ink) }
         } icon: {
-            Image(systemName: page.symbol)
-                .foregroundStyle(highlighted ? Color(nsColor: .alternateSelectedControlTextColor) : Workbench.stone)
-                .symbolEffectsRemoved(reduceMotion || !selected)
-                .symbolEffect(.bounce, options: .speed(1.25), value: selected)
+            Group {
+                if selected && activeState == .key { Image(systemName: page.symbol) }
+                else { Image(systemName: page.symbol).foregroundStyle(Workbench.stone) }
+            }
+            .symbolEffectsRemoved(reduceMotion || !selected)
+            .symbolEffect(.bounce, options: .speed(1.25), value: selected)
         }
         .badge(page == .transfers ? workspace.activeTransferCount : (page == .issues ? workspace.syncIssues.count : 0))
         .tag(page)
     }
 
+    private var canUseSavedProfile: Bool {
+        guard let url = try? ConnectionProfile.validatedEndpoint(model.endpoint) else { return false }
+        return model.savedProfile?.matches(endpoint: url, username: model.username.trimmingCharacters(in: .whitespacesAndNewlines)) == true &&
+            model.password.isEmpty
+    }
+
+    private func connectionStep(_ name: String, number: Int, done: Bool, active: Bool) -> some View {
+        HStack(spacing: 7) {
+            if done {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 17)).foregroundStyle(Workbench.verified)
+            } else {
+                Text(verbatim: String(number)).font(Workbench.meta.weight(.semibold).monospacedDigit())
+                    .frame(width: 19, height: 19)
+                    .foregroundStyle(active ? Color.white : Workbench.stone)
+                    .background(active ? Color.black : Workbench.sand, in: Circle())
+            }
+            Text(name).font(Workbench.note.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? Workbench.ink : Workbench.stone)
+        }
+        .accessibilityElement(children: .ignore).accessibilityLabel(name)
+        .accessibilityValue(done ? "已完成" : active ? "当前步骤" : "未完成")
+    }
+
     @ViewBuilder private var connection: some View {
+        let authorized = canUseSavedProfile && model.authorizationFailureDate == nil
+        let entered = authorized || !model.username.isEmpty && !model.password.isEmpty
+        if !model.nativeFinderEnabled || model.authorizationFailureDate != nil {
+            HStack(spacing: 12) {
+                connectionStep("填写应用密码", number: 1, done: entered, active: !entered)
+                settingRule.frame(maxWidth: 54)
+                connectionStep("验证授权目录", number: 2, done: authorized, active: entered && !authorized)
+                settingRule.frame(maxWidth: 54)
+                connectionStep("启用访达", number: 3, done: authorized && model.nativeFinderEnabled,
+                               active: authorized && !model.nativeFinderEnabled)
+            }.frame(maxWidth: .infinity).padding(.top, 4)
+        }
         settingsSection("123云盘 WebDAV", symbol: "network") {
             field("服务器地址") {
                 TextField("https://webdav.123pan.cn/webdav", text: $model.endpoint)
@@ -309,9 +382,9 @@ private enum CloudPage: String, Identifiable {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("WebDAV 应用密码")
                     Button { navigation.revealPassword.toggle() } label: {
-                        Image(systemName: navigation.revealPassword ? "eye.slash" : "eye").frame(width: 17)
+                        Image(systemName: navigation.revealPassword ? "eye.slash" : "eye").frame(width: 28, height: 28).contentShape(Rectangle())
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.plain).foregroundStyle(Workbench.stone)
                     .help(navigation.revealPassword ? "隐藏密码" : "显示密码")
                     .accessibilityLabel(navigation.revealPassword ? "隐藏密码" : "显示密码")
                 }
@@ -319,70 +392,78 @@ private enum CloudPage: String, Identifiable {
             settingRule
             HStack {
                 if let portal = URL(string: "https://www.123pan.com/thirdPartyMount/?source_page=tool") {
-                    Link(destination: portal) { Label("获取应用密码", systemImage: "arrow.up.right.square") }
-                        .font(.callout).foregroundStyle(Workbench.accent)
+                    Link(destination: portal) { Label("获取应用密码", systemImage: "arrow.up.right.square").frame(minHeight: 28) }
+                        .buttonStyle(.plain).font(Workbench.note.weight(.medium)).foregroundStyle(Workbench.accent)
                 }
                 Spacer()
                 Button(model.authorizationFailureDate == nil ? "测试并保存" : "重新验证并连接") { navigation.revealPassword = false; model.saveAndTest() }
-                    .buttonStyle(MochiButtonStyle())
+                    .buttonStyle(MochiButtonStyle(paper: authorized && !model.nativeFinderEnabled))
             }
             .padding(.vertical, 12)
         }
         .disabled(model.isBusy || model.nativeFinderBusy)
-        if model.isMounted {
-            Label("可以直接更新应用密码。切换账号或服务器前，请先停用访达位置。", systemImage: "info.circle")
-                .font(.callout).foregroundStyle(.secondary)
-        }
         if !model.statusMessage.isEmpty { statusLine }
-        if model.isConfigured && !model.isMounted {
-            HStack(spacing: 12) {
-                FinderEntryControl(model: model).buttonStyle(MochiButtonStyle())
-                Button("返回我的云盘") { navigation.page = .overview }
-                    .controlSize(.small).disabled(model.isBusy)
-            }
+        if model.isConfigured && !model.nativeFinderEnabled && authorized {
+            HStack(spacing: 16) {
+                Text(model.nativeFinderSummary)
+                    .font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                FinderEntryControl(model: model)
+            }.padding(16).mochiPaper()
+        }
+        if model.isMounted {
+            Label("可直接更新应用密码。切换账号或服务器前，请先停用访达位置。", systemImage: "info.circle")
+                .font(Workbench.note).foregroundStyle(Workbench.stone)
         }
         HStack {
             Label("凭证保存在 macOS 钥匙串中", systemImage: "lock")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(Workbench.meta).foregroundStyle(Workbench.stone)
             Spacer()
             if model.isConfigured {
                 Button("移除已保存的连接…") { navigation.confirmForget = true }
-                    .controlSize(.small)
-                    .foregroundStyle(.secondary)
-                    .disabled(model.isMounted || model.isBusy)
+                    .controlSize(.small).mochiSecondaryControl()
+                    .disabled(model.isMounted || model.isBusy || model.nativeFinderBusy)
             }
         }
     }
 
+    private func preference<Value: Equatable>(_ key: ReferenceWritableKeyPath<CloudModel, Value>) -> Binding<Value> {
+        Binding(get: { model[keyPath: key] }, set: { model.changeSetting(key, to: $0) })
+    }
+
+    private var accessHint: LocalizedStringKey {
+        if model.finderNeedsRepair { return "请先在诊断记录中检查访达位置，再切换读写模式。" }
+        if model.isMounted { return "请先在「我的云盘」停用访达位置，再切换读写模式。" }
+        if model.canCancelRecovery { return "请先停止恢复，再切换读写模式。" }
+        return "限制访达和应用内的云端写入。关闭后按云盘授权读写。"
+    }
+
     @ViewBuilder private var advanced: some View {
-        settingsSection("启动与通知", symbol: "power") {
+        settingsSection("启动与通知", symbol: "power", accessory: {
+            Label("更改自动保存", systemImage: "checkmark.circle")
+                .font(Workbench.meta).foregroundStyle(Workbench.stone)
+        }) {
             switchRow("登录 Mac 时启动 MochiMount", hint: LocalizedStringKey(model.loginItemSummary),
-                      binding: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItemEnabled($0) }))
-            Button { model.openLoginItemSettings() } label: {
-                HStack(spacing: 4) {
-                    Text("打开系统登录项设置")
-                    Image(systemName: "arrow.up.right").font(.caption2).accessibilityHidden(true)
-                }
-            }
-            .buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(Workbench.accent)
-            .padding(.bottom, 10)
+                      binding: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItemEnabled($0) }),
+                      showLoginSettings: true)
             settingRule
             switchRow("登录时隐藏主窗口", hint: "登录后仅显示菜单栏图标，可从菜单栏或程序坞打开主窗口。", binding: $hideMainWindowAtLogin)
             settingRule
-            switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: $model.mountOnLaunch)
+            switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: preference(\.mountOnLaunch)).disabled(model.isBusy)
             settingRule
-            switchRow("同步失败或出现冲突时通知我", hint: LocalizedStringKey("更改立即生效。" + workspace.notificationStatusText),
+            switchRow("同步失败或出现冲突时通知我", hint: LocalizedStringKey(workspace.notificationStatusText),
                       binding: Binding(get: { workspace.failureNotificationsEnabled }, set: { workspace.setFailureNotificationsEnabled($0) }))
         }
         .onAppear { model.refreshLoginItem(); workspace.refreshNotificationStatus() }
         settingsSection("访问与恢复", symbol: "arrow.triangle.2.circlepath") {
-            switchRow("只读模式", hint: "限制访达和应用内的云端写入。关闭后实际权限由云盘授权决定。", binding: $model.readOnly)
-                .disabled(model.isMounted)
+            switchRow("只读模式", hint: accessHint, binding: Binding(
+                get: { model.readOnly }, set: { _ in navigation.confirmReadOnly = true }),
+                locked: model.isMounted || model.nativeFinderBusy || model.finderNeedsRepair || model.canCancelRecovery)
             settingRule
-            switchRow("中断后自动恢复", hint: "网络恢复或 Mac 唤醒后检查云盘服务，并刷新访达位置。", binding: $model.reconnectAfterInterruption)
+            switchRow("中断后自动恢复", hint: "网络恢复或 Mac 唤醒后检查云盘服务，并刷新访达位置。", binding: preference(\.reconnectAfterInterruption))
             settingRule
             preferencePicker("服务检查间隔", help: "访达位置启用时定期检查 WebDAV 服务。") {
-                Picker("服务检查间隔", selection: $model.healthIntervalSeconds) {
+                Picker("服务检查间隔", selection: preference(\.healthIntervalSeconds)) {
                     ForEach(MountPreferences.healthIntervalChoices, id: \.self) { value in
                         Text("\(value / 60) 分钟").tag(value)
                     }
@@ -392,7 +473,7 @@ private enum CloudPage: String, Identifiable {
         .disabled(model.isBusy)
         settingsSection("下载与磁盘", symbol: "externaldrive") {
             preferencePicker("临时下载保留时间", help: "闲置的临时下载到期后可释放；标记为“长期保留”的文件继续保存在本机。") {
-                Picker("临时下载保留时间", selection: $model.finderCacheHours) {
+                Picker("临时下载保留时间", selection: preference(\.finderCacheHours)) {
                     ForEach(MountPreferences.finderCacheHourChoices, id: \.self) { value in
                         if value == 24 { Text("24 小时").tag(value) }
                         else { Text("\(value / 24) 天").tag(value) }
@@ -401,7 +482,7 @@ private enum CloudPage: String, Identifiable {
             }
             settingRule
             preferencePicker("磁盘可用空间阈值", help: "可用空间低于阈值时，访达与应用会优先释放最久未使用的未固定副本。长期保留和待同步项目会保留。") {
-                Picker("磁盘可用空间阈值", selection: $model.diskReserveGiB) {
+                Picker("磁盘可用空间阈值", selection: preference(\.diskReserveGiB)) {
                     ForEach(CacheDiskPressure.supportedGiB, id: \.self) { size in
                         if size == 0 { Text("关闭").tag(size) }
                         else { Text(verbatim: "\(size) GiB").tag(size) }
@@ -409,74 +490,82 @@ private enum CloudPage: String, Identifiable {
                 }.labelsHidden()
             }
         }.disabled(model.isBusy)
-        HStack {
-            Text(model.isMounted ? "请先停用访达位置，再切换读写模式。" : "访问与恢复选项保存后生效。")
-                .font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            Button("保存选项") { model.saveSettings() }
-                .buttonStyle(MochiButtonStyle()).disabled(model.isBusy)
-        }
-        if !model.statusMessage.isEmpty { statusLine }
     }
 
     private var healthColor: Color {
         switch model.connectionHealth {
-        case .healthy: .green
-        case .offline, .needsAttention: .orange
-        case .checking, .recovering: .blue
-        case .idle: .secondary
+        case .healthy: Workbench.verified
+        case .offline, .needsAttention: Workbench.warning
+        case .checking, .recovering: .accentColor
+        case .idle: Workbench.stone
         }
     }
 
+    private func diagnosticRow(_ title: String, _ summary: String, warning: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(title).font(Workbench.label).frame(width: 92, alignment: .leading)
+            Text(summary).font(Workbench.note).foregroundStyle(warning ? Workbench.warning : Workbench.stone)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 10)
+    }
+
     @ViewBuilder private var diagnostics: some View {
-        settingsSection("连接健康", symbol: "waveform.path.ecg") {
-            HStack(alignment: .top, spacing: 12) {
-                Circle().fill(healthColor).frame(width: 8, height: 8).padding(.top, 5).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(model.connectionHealth.title).font(.headline)
-                    if !model.healthMessage.isEmpty { Text(model.healthMessage).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
-                    if let next = model.nextRecoveryAt {
-                        Text("下次重试 \(next.formatted(date: .omitted, time: .standard))")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                if model.canCancelRecovery { Button("停止恢复") { model.cancelRecovery() } }
-            }.padding(.vertical, 12)
-            settingRule
+        let needsLogin = !model.isConfigured || model.authorizationFailureDate != nil
+        let ready = model.connectionHealth == .healthy
+        settingsSection("连接与同步", symbol: "waveform.path.ecg") {
             HStack(alignment: .center, spacing: 12) {
+                Circle().fill(healthColor).frame(width: 8, height: 8).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("测试 WebDAV 连接").font(.body.weight(.medium))
-                    if let last = model.lastCheck {
+                    Text(model.connectionHealth.title).font(Workbench.title)
+                    if let next = model.nextRecoveryAt {
+                        HStack(spacing: 4) {
+                            Text("自动重试倒计时")
+                            let now = Date()
+                            Text(timerInterval: now...max(now, next), countsDown: true).monospacedDigit()
+                        }.font(Workbench.note).foregroundStyle(Workbench.stone)
+                    } else if let last = model.lastCheck {
                         Text("上次检查 \(last.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text(model.isConfigured ? "检查已保存连接的账号验证和目录读取。" : "请先在连接设置中验证并保存账号。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(Workbench.note).foregroundStyle(Workbench.stone)
                     }
                 }
                 Spacer(minLength: 8)
-                Button(model.isConfigured ? "运行检查" : "设置连接") {
-                    if model.isConfigured { model.testConnection() } else { navigation.page = .connection }
+                if model.canCancelRecovery { Button("停止恢复") { model.cancelRecovery() }.mochiSecondaryControl() }
+                Button(needsLogin ? "设置连接" : model.nextRecoveryAt != nil || model.finderNeedsRepair ? "立即重试" : "运行检查") {
+                    if needsLogin { navigation.page = .connection } else { model.retryNow() }
                 }
-                .disabled(model.isBusy)
-            }.padding(.vertical, 12)
+                .disabled(model.isBusy || model.nativeFinderBusy)
+            }.padding(.vertical, 14)
+            settingRule
+            diagnosticRow("WebDAV 授权", !model.isConfigured ? "请先设置连接" : model.directorySummary,
+                          warning: model.authorizationFailureDate != nil)
+            settingRule
+            diagnosticRow("访达位置", model.nativeFinderSummary, warning: model.finderNeedsRepair)
+            settingRule
+            diagnosticRow("同步任务", "\(workspace.activeTransferCount) 项传输中 · \(workspace.syncIssues.count) 项问题待处理",
+                          warning: !workspace.syncIssues.isEmpty)
+            if !ready && !model.finderNeedsRepair && !model.healthMessage.isEmpty {
+                settingRule
+                Text(model.healthMessage).font(Workbench.note).foregroundStyle(healthColor)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.vertical, 11)
+            }
         }
-        if !model.statusMessage.isEmpty { statusLine }
         settingsSection("诊断摘要", symbol: "doc.text.magnifyingglass") {
             VStack(alignment: .leading, spacing: 10) {
                 Text("导出用于反馈问题的摘要，自动省略账号、文件名和路径。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button("版本自检…") { BuildInfoPanel.show(model: model) }
-                    Button("导出摘要…") { model.exportDiagnostics() }
+                    Button("版本自检…") { BuildInfoPanel.show(model: model) }.mochiSecondaryControl()
+                    Button("导出摘要…") { model.exportDiagnostics() }.mochiSecondaryControl()
                 }.controlSize(.small)
             }.padding(.vertical, 12)
         }
         settingsSection("本次运行记录", symbol: "clock", accessory: {
             Button {
                 let report = model.events.map { event in
-                    [event.date.formatted(date: .numeric, time: .standard), event.title, event.detail]
+                    [event.date.formatted(date: .numeric, time: .standard), event.title, event.detail,
+                     event.resolvedAt.map { "已恢复 \($0.formatted(date: .numeric, time: .standard))" } ?? ""]
                         .filter { !$0.isEmpty }.joined(separator: "  ")
                 }.joined(separator: "\n")
                 let pasteboard = NSPasteboard.general
@@ -485,7 +574,7 @@ private enum CloudPage: String, Identifiable {
             } label: {
                 Label(navigation.justCopied ? "已复制" : "复制记录", systemImage: navigation.justCopied ? "checkmark" : "doc.on.doc")
             }
-            .controlSize(.small).disabled(model.events.isEmpty)
+            .controlSize(.small).mochiSecondaryControl().disabled(model.events.isEmpty)
         }) {
             eventList(model.events)
         }
@@ -514,19 +603,23 @@ private enum CloudPage: String, Identifiable {
             } else {
                 ForEach(events) { event in
                     HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: event.level.symbol)
-                            .foregroundStyle(event.level.color)
+                        Image(systemName: event.resolvedAt == nil ? event.level.symbol : "checkmark.circle")
+                            .foregroundStyle(event.resolvedAt == nil ? event.level.color : Workbench.verified)
                             .frame(width: 16)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(event.title).font(.callout.weight(.medium))
+                            Text(event.title).font(Workbench.label)
+                            if let time = event.resolvedAt {
+                                Text("已恢复 · \(time.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(Workbench.note).foregroundStyle(Workbench.verified)
+                            }
                             if !event.detail.isEmpty {
-                                Text(event.detail).foregroundStyle(.secondary).font(.caption)
+                                Text(event.detail).foregroundStyle(Workbench.stone).font(Workbench.note)
                                     .textSelection(.enabled)
                             }
                         }
                         Spacer(minLength: 5)
-                        Text(event.date, style: .time)
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(event.date.formatted(date: .abbreviated, time: .shortened))
+                            .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone).fixedSize()
                     }
                     .padding(.vertical, 11)
                     if event.id != events.last?.id { settingRule.padding(.leading, 26) }
@@ -549,7 +642,8 @@ private enum CloudPage: String, Identifiable {
                     .background(Workbench.sand, in: RoundedRectangle(cornerRadius: 5))
                     .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Workbench.border, lineWidth: 0.7) }
                     .accessibilityHidden(true)
-                Text(title).font(.callout.weight(.semibold)).foregroundStyle(Workbench.ink)
+                Text(title).font(Workbench.section).foregroundStyle(Workbench.ink)
+                    .frame(minHeight: 20)
                     .accessibilityAddTraits(.isHeader)
                 settingRule
                 accessory()
@@ -563,44 +657,60 @@ private enum CloudPage: String, Identifiable {
     }
 
     private var settingRule: some View {
-        Rectangle().fill(Workbench.border.opacity(0.8)).frame(height: 0.75).accessibilityHidden(true)
+        Divider().mochiTrayEdge()
     }
 
     private func field<Content: View>(_ title: LocalizedStringKey, hint: String? = nil, @ViewBuilder control: () -> Content) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
-            Text(title).font(.body.weight(.medium)).frame(width: 76, alignment: .leading)
+            Text(title).font(Workbench.label).frame(width: 76, alignment: .leading)
             VStack(alignment: .leading, spacing: 5) {
-                control()
-                if let hint { Text(hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                control().frame(minHeight: 28)
+                if let hint { Text(hint).font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 12)
     }
 
-    private func preferencePicker<Control: View>(_ title: LocalizedStringKey, help: LocalizedStringKey, @ViewBuilder control: () -> Control) -> some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.body.weight(.medium))
-                Text(help).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 6)
-            control().pickerStyle(.menu).fixedSize()
-        }.padding(.vertical, 12)
+    private func settingLabel(_ title: LocalizedStringKey, _ hint: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(Workbench.label).foregroundStyle(Workbench.ink).frame(minHeight: 18)
+            Text(hint).font(Workbench.note).foregroundStyle(Workbench.stone)
+                .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 17)
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func switchRow(_ title: LocalizedStringKey, hint: LocalizedStringKey, binding: Binding<Bool>) -> some View {
-        Toggle(isOn: binding) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.body.weight(.medium))
-                Text(hint).font(.caption).foregroundStyle(.secondary)
+    private func preferencePicker<Control: View>(_ title: LocalizedStringKey, help: LocalizedStringKey, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 16) {
+            settingLabel(title, help)
+            control().pickerStyle(.menu).fixedSize().accessibilityLabel(title).accessibilityHint(help)
+        }.padding(.vertical, 11)
+    }
+
+    private func switchRow(_ title: LocalizedStringKey, hint: LocalizedStringKey, binding: Binding<Bool>,
+                           locked: Bool = false, showLoginSettings: Bool = false) -> some View {
+        HStack(spacing: 16) {
+            settingLabel(title, hint).accessibilityHidden(true)
+                .contentShape(Rectangle())
+                .onTapGesture { if !locked { binding.wrappedValue.toggle() } }
+            if showLoginSettings {
+                Button { model.openLoginItemSettings() } label: {
+                    HStack(spacing: 4) {
+                        Text("系统登录项")
+                        Image(systemName: "arrow.up.right").font(Workbench.meta).accessibilityHidden(true)
+                    }.frame(minHeight: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).font(Workbench.note.weight(.medium)).foregroundStyle(Workbench.accent)
+                .accessibilityLabel("打开系统登录项设置").help("打开系统登录项设置")
+                .fixedSize()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle(title, isOn: binding).labelsHidden().toggleStyle(.switch)
+                .accessibilityLabel(title).accessibilityHint(hint)
+                .disabled(locked)
         }
-        .toggleStyle(.switch)
-        .accessibilityLabel(title)
-        .accessibilityHint(hint)
         .padding(.vertical, 11)
     }
+
 }
 
 private extension CloudEvent.Level {
@@ -614,9 +724,9 @@ private extension CloudEvent.Level {
     }
     var color: Color {
         switch self {
-        case .info: .secondary
-        case .success: .green
-        case .warning: .orange
+        case .info: Workbench.stone
+        case .success: Workbench.verified
+        case .warning: Workbench.warning
         case .error: .red
         }
     }

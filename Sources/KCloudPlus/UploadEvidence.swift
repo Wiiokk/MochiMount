@@ -8,6 +8,8 @@ struct UploadConfirmation: Codable, Equatable, Sendable {
     let etag: String?
     let modifiedAt: Date?
     var fingerprint: UploadFingerprint? = nil
+    /// Set only after reading the published content back from the service.
+    var contentVerifiedAt: Date? = nil
 }
 
 struct UploadFingerprint: Codable, Equatable, Sendable {
@@ -31,10 +33,12 @@ struct InterruptedUpload: Codable, Equatable, Sendable {
 }
 
 struct UploadCloudCheck: Codable, Equatable, Sendable {
-    enum Result: String, Codable, Sendable { case matched, sizeOnly, changed, missing, unavailable }
+    enum Result: String, Codable, Sendable { case matched, sizeOnly, changed, missing, unavailable, contentMatched, contentMismatch }
+    enum Failure: String, Codable, Sendable { case transient, authorization, location, incomplete, unknown }
     let result: Result
     let checkedAt: Date
     let name: String?
+    var failure: Failure? = nil
 }
 
 struct UploadCopyResult: Codable, Equatable, Sendable {
@@ -44,6 +48,7 @@ struct UploadCopyResult: Codable, Equatable, Sendable {
     let state: State
     var bytes: Int64 = 0
     var message: String? = nil
+    var cloudCheck: UploadCloudCheck? = nil
 }
 
 struct UploadBaseline: Codable, Equatable, Sendable {
@@ -59,6 +64,7 @@ struct FinderVerificationTarget: Codable, Sendable {
     let firstMovedAt: Date?
     let lastMovedAt: Date?
     var purpose: String? = nil
+    var itemID: String? = nil
 
     static func launchURL(ticket: UUID, purpose: String = "verify") -> URL {
         URL(string: "mochimount://" + purpose + "/" + ticket.uuidString)!

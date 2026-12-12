@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 enum ProviderWriteError: LocalizedError {
-    case versionChanged, missingValidation, directoryNotEmpty, readOnly, missingContents, fileType
+    case versionChanged, missingValidation, directoryNotEmpty, incompleteDirectory, readOnly, missingContents, fileType, contentMismatch
     case recovery(String, String)
     case cleanup(String)
     var errorDescription: String? {
@@ -11,6 +11,8 @@ enum ProviderWriteError: LocalizedError {
         case .missingValidation: return "云端未提供可用于安全替换的版本信息，本地更改已保留。"
         case .readOnly: return "此连接当前为只读。"
         case .directoryNotEmpty: return "文件夹内仍有项目。"
+        case .incompleteDirectory: return "无法完整读取文件夹内容，已停止操作。请检查子项权限并刷新目录后再试。"
+        case .contentMismatch: return "云端内容未通过 SHA-256 校验。本机原件已保留，请核对云端文件。"
         case .missingContents: return "当前没有可上传的文件内容。"
         case .fileType: return "此云盘支持普通文件和文件夹。"
         case .recovery(let name, let detail): return "未能确认操作完成。原件可能保存在同目录的“\(name)”，请核对后恢复。\(detail)"
@@ -40,7 +42,7 @@ enum ProviderDAVWrites {
     /// Keep an independent fingerprint before we move an original into a recovery slot.
     static func fingerprint(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws -> Data {
         if entry.isDirectory {
-            let children = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: entry.url)
+            let children = try await childrenForMutation(entry, c)
             struct Child: Codable {
                 let name: String
                 let folder: Bool
@@ -61,6 +63,20 @@ enum ProviderDAVWrites {
         return try hash(file: tmp)
     }
 
+    static func childrenForMutation(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws -> [DAVEntry] {
+        do {
+            return try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password,
+                                           directory: entry.url, requireComplete: true)
+        } catch {
+            // A child-specific 404 must not be mapped to Finder's noSuchItem for its parent.
+            switch error {
+            case DAVProbeError.http(403), DAVProbeError.http(404), DAVProbeError.http(410), DAVFileError.malformed:
+                throw ProviderWriteError.incompleteDirectory
+            default: throw error
+            }
+        }
+    }
+
     private static func hash(file: URL) throws -> Data {
         let f = try FileHandle(forReadingFrom: file)
         defer { try? f.close() }
@@ -75,6 +91,7 @@ enum ProviderDAVWrites {
     /// A deterministic name makes a replay after an extension restart idempotent. Check the bytes
     /// if it already exists, since another app could have written a similarly named document.
     static func saveConflict(file: URL, preferred: String, parent: URL, c: DAVAccessCredentials,
+                             verifyContents: Bool = false,
                              record: (DAVEntry, UploadFingerprint) throws -> Void = { _, _ in },
                              beforeCommit: @Sendable () throws -> Void = {},
                              progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> DAVEntry {
@@ -94,6 +111,11 @@ enum ProviderDAVWrites {
             guard !prior.isDirectory, try await fingerprint(prior, c) == bytes else { throw DAVFileError.exists }
             try beforeCommit()
             saved = (prior, proof)
+        }
+        if verifyContents {
+            guard try await ManagedUpload.matches(saved.entry, proof: saved.proof, credentials: c) else {
+                throw ProviderWriteError.contentMismatch
+            }
         }
         try record(saved.entry, saved.proof)
         return saved.entry
@@ -158,7 +180,7 @@ enum ProviderDAVWrites {
     }
 
     static func replace(_ original: DAVEntry, to destination: URL, contents: URL, _ c: DAVAccessCredentials,
-                        reviewedFingerprint: UploadFingerprint? = nil,
+                        reviewedFingerprint: UploadFingerprint? = nil, verifyContents: Bool = false,
                         record: (DAVEntry, UploadFingerprint) throws -> Void = { _, _ in },
                         recovery: @escaping @Sendable (String) -> Void = { _ in },
                         beforeUpload: @escaping @Sendable () async throws -> Void = {},
@@ -185,7 +207,8 @@ enum ProviderDAVWrites {
                 let journal = try ProviderRecovery(original.url, backup: slot, to: destination, deleting: false, credentials: c, backupSHA256: baseline)
                 defer { withExtendedLifetime(journal) {} }
                 recovery("若同步中断，原目录内的“" + slot.lastPathComponent + "”是本次操作的备份名。")
-                let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: reviewedFingerprint != nil, c)
+                let verify = verifyContents || reviewedFingerprint != nil
+                let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: verify, c)
                 do { try await DAVFiles.move(staged, to: destination, credentials: c) }
                 catch { try await restore(parked, original.url, c, failure: error) }
                 let new: DAVEntry
@@ -194,7 +217,7 @@ enum ProviderDAVWrites {
                 guard !new.isDirectory, new.size == staged.size else {
                     throw ProviderWriteError.recovery(parked.name, "云端未确认新文件字节数。")
                 }
-                if reviewedFingerprint != nil {
+                if verify {
                     do {
                         guard try await ManagedUpload.matches(new, proof: uploaded.proof, credentials: c) else {
                             throw ProviderWriteError.versionChanged
@@ -214,9 +237,12 @@ enum ProviderDAVWrites {
         return committed
     }
 
-    private static func removeUnchanged(_ entry: DAVEntry, _ c: DAVAccessCredentials) async throws {
+    private static func removeUnchanged(_ entry: DAVEntry, _ c: DAVAccessCredentials,
+                                        requireEmpty: Bool = false, beforeDelete: () throws -> Void = {}) async throws {
         guard let now = try await DAVFiles.metadata(at: entry.url, credentials: c) else { return }
         guard sameVersion(now, entry) else { throw ProviderWriteError.versionChanged }
+        if requireEmpty, !(try await childrenForMutation(now, c)).isEmpty { throw ProviderWriteError.directoryNotEmpty }
+        try beforeDelete()
         try await DAVFiles.delete(endpoint: c.endpoint, username: c.username, password: c.password, entry: now)
     }
 
@@ -226,25 +252,22 @@ enum ProviderDAVWrites {
         // Park first, then inspect the uniquely named original before authorizing that DELETE.
         let slot = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: original.url.deletingLastPathComponent(), name: parkedName())
         if original.isDirectory, !recursive {
-            let existing = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: original.url)
+            let existing = try await childrenForMutation(original, c)
             guard existing.isEmpty else { throw ProviderWriteError.directoryNotEmpty }
         }
         let baseline = try await verifiedFingerprint(original, c)
         try Task.checkCancellation()
         try await Task.detached {
-            let journal = try ProviderRecovery(original.url, backup: slot, to: nil, deleting: true, credentials: c)
+            let journal = try ProviderRecovery(original.url, backup: slot, to: nil, deleting: true, credentials: c, backupSHA256: baseline)
             defer { withExtendedLifetime(journal) {} }
             recovery("若删除中断，请在原目录检查“" + slot.lastPathComponent + "”。")
             let parked = try await park(original, at: slot, baseline: baseline, c)
             do {
-                if parked.isDirectory, !recursive {
-                    let children = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password, directory: parked.url)
-                    guard children.isEmpty else { throw ProviderWriteError.directoryNotEmpty }
-                }
-                try await removeUnchanged(parked, c)
+                try await removeUnchanged(parked, c, requireEmpty: parked.isDirectory && !recursive,
+                                          beforeDelete: journal.armDeletion)
                 journal.resolved()
             } catch DAVFileError.pendingDelete {
-                // DELETE has been acknowledged. Repeating it or moving the pending object is unsafe.
+                // DELETE might have committed. Repeating it or moving the pending object is unsafe.
                 throw ProviderWriteError.recovery(parked.name, DAVFileError.pendingDelete.localizedDescription)
             } catch { try await restore(parked, original.url, c, failure: error) }
         }.value

@@ -286,7 +286,7 @@ final class NativeProviderIndex: @unchecked Sendable {
         try database { db in
             try verificationTables(db)
             guard let row = try rows(db, """
-                SELECT n.path,u.baseline,u.originalPath,u.firstMove,u.lastMove,coalesce(p.purpose,'verify') FROM verifyTickets t
+                SELECT n.path,u.baseline,u.originalPath,u.firstMove,u.lastMove,coalesce(p.purpose,'verify'),t.nodeID FROM verifyTickets t
                 LEFT JOIN folderTicketPurpose p ON t.token=p.token
                 JOIN nodes n ON n.id=t.nodeID LEFT JOIN uploadIdentity u ON u.nodeID=n.id
                 WHERE t.token=? AND t.issued>=?
@@ -296,7 +296,7 @@ final class NativeProviderIndex: @unchecked Sendable {
                 baseline: row[1].isEmpty ? nil : JSONDecoder().decode(UploadBaseline.self, from: Data(row[1].utf8)),
                 previousPath: row[2].isEmpty ? nil : remote(row[2], endpoint: endpoint),
                 firstMovedAt: Double(row[3]).map(Date.init(timeIntervalSince1970:)),
-                lastMovedAt: Double(row[4]).map(Date.init(timeIntervalSince1970:)), purpose: row[5])
+                lastMovedAt: Double(row[4]).map(Date.init(timeIntervalSince1970:)), purpose: row[5], itemID: row[6])
         }
     }
 

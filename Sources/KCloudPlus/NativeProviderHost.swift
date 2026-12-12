@@ -70,6 +70,15 @@ import Foundation
         }
         return result
     }
+    static func enhancedVerification(account: String, endpoint: URL, remote: URL) async throws -> Bool {
+        try DAVFiles.validateTarget(remote, under: endpoint)
+        let path = Array(remote.pathComponents.dropFirst(endpoint.pathComponents.count))
+        let rules = try await protectedTrash(account: account, .init(action: .rules))
+        if let vault = rules.reservedDirectory, path.first == vault {
+            throw CloudFailure("无法写入 MochiMount 恢复目录。请选用其他位置。")
+        }
+        return rules.requiresVerification(path)
+    }
     static func runtimeBuild(account: String) async throws -> MochiBuild? {
         try await send(.init(operation: .runtimeBuild, account: account)).runtimeBuild
     }

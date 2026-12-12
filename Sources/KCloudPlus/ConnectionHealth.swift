@@ -62,6 +62,28 @@ struct ConnectionRecoveryPolicy {
         return onLaunch || (record == .recovering && reconnect)
     }
 
+    /// A failed status query is not evidence that the domain went missing.
+    /// Only re-create a location the user explicitly asked us to bring back.
+    enum FinderRecovery: Equatable {
+        case stop, inspect, reconnect
+
+        init(record: MountIntent?, mounted: Bool, onLaunch: Bool, reconnect: Bool, starting: Bool) {
+            guard record != .paused, reconnect else { self = .stop; return }
+            if mounted || record == .recovering || (starting && onLaunch) {
+                self = .reconnect
+            } else {
+                self = .inspect
+            }
+        }
+    }
+
+    static func needsAuthorization(_ error: Error) -> Bool {
+        switch error as? DAVProbeError {
+        case .invalidCredentials, .http(401), .http(403): true
+        default: false
+        }
+    }
+
     static func afterDisappearance(previous: MountIntent?, ejectAnnounced: Bool, reconnect: Bool) -> MountIntent {
         previous == .recovering && !ejectAnnounced && reconnect ? .recovering : .paused
     }
