@@ -602,7 +602,7 @@ struct TransferMeter: View {
                             Text(verbatim: "\(Int((fraction * 100).rounded(.down)))%")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                         } else if job.state == .running {
-                            Text("传输中").font(.caption)
+                            Text(job.stage).font(.caption).lineLimit(1).minimumScaleFactor(0.8)
                         }
                         Spacer(minLength: 2)
                         if spacious, job.state == .running, let rate = TransferReadout.rate(job.speedBytesPerSecond) {
@@ -613,33 +613,14 @@ struct TransferMeter: View {
                               color: TransferReadout.tint(job).opacity(job.state == .paused ? 0.62 : 1))
                 }.frame(width: spacious ? 147 : 70)
             } else {
-                let evidence = workspace.uploadStatus(for: job)
-                let warning = job.needsFileReview || evidence?.needsAttention == true
-                let symbol = evidence == nil ? statusSymbol(job.state) : "checkmark.icloud"
-                let tint: Color = job.state == .failed || warning ? Workbench.warning :
-                    (evidence != nil ? Workbench.verified : Workbench.stone)
-                Label(rowTitle(job, evidence: evidence), systemImage: warning ? "exclamationmark.icloud" : symbol)
+                let status = TransferPresentation(job: job, status: workspace.uploadStatus(for: job))
+                let tint = status.warning ? Workbench.warning : (status.verified ? Workbench.verified : Workbench.stone)
+                Label(status.title, systemImage: status.symbol)
                     .font(Workbench.note).foregroundStyle(local.selectedID == job.id ? Color.primary : tint)
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.vertical, 3).contentShape(Rectangle())
-    }
-
-    private func statusSymbol(_ state: CloudTransferState) -> String {
-        switch state {
-        case .succeeded: "checkmark"
-        case .failed: "exclamationmark.circle"
-        case .queued: "clock"
-        case .paused: "pause.fill"
-        case .cancelled: "xmark"
-        case .running: "arrow.left.arrow.right"
-        }
-    }
-
-    private func rowTitle(_ job: CloudTransferItem, evidence: UploadStatus?) -> String {
-        if let evidence, evidence.needsAttention { return evidence.title }
-        return job.reviewTitle ?? evidence?.title ?? TransferReadout.label(job)
     }
 
     private func details(_ job: CloudTransferItem, compact: Bool) -> some View {
@@ -651,9 +632,10 @@ struct TransferMeter: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(job.name).font(Workbench.label).lineLimit(1).truncationMode(.middle).help(job.name)
                     if let evidence {
-                        let text = evidence.title + " · " + WorkspaceFormat.date(evidence.date)
+                        let status = TransferPresentation(job: job, status: evidence)
+                        let text = status.title + " · " + WorkspaceFormat.date(evidence.date)
                         Text(text).font(Workbench.note.monospacedDigit()).lineLimit(1)
-                            .foregroundStyle(evidence.needsAttention ? Workbench.warning : Workbench.verified)
+                            .foregroundStyle(status.warning ? Workbench.warning : (status.verified ? Workbench.verified : Workbench.stone))
                             .help(text)
                     } else if job.state.isTerminal || compact {
                         let total = job.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? ""
@@ -706,7 +688,7 @@ struct TransferMeter: View {
             if job.isFinder {
                 return job.isUpload ? "由访达同步。提交前移出原文件可停止上传，拷出仍会同步。" : "取消仅停止本次访达下载请求。"
             }
-            if !job.message.isEmpty && job.state == .running { return job.message }
+            if !job.message.isEmpty && (job.state == .running || job.isUpload) { return job.message }
             return job.isUpload ? "暂停后继续时会先核对云端，未提交的文件将重新发送。" :
                 "继续时先核对版本与可用断点。版本变化或无法续传时从头下载。"
         }

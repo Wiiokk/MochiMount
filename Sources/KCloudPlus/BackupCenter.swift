@@ -87,22 +87,17 @@ struct BackupRule: Codable, Identifiable {
     private var attached = Set<UUID>()
     private var quitting = false
     private var mounted: AnyCancellable?
-    private var config: URL { directory.appendingPathComponent("plans.json") }
+    private var store: BackupPlanStore { BackupPlanStore(directory: directory) }
     private func journal(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString, isDirectory: true) }
 
     private init() {
         directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("KCloud+/BackupPlans", isDirectory: true)
         do {
-            if FileManager.default.fileExists(atPath: config.path) {
-                let loaded = try JSONDecoder().decode([BackupRule].self, from: Data(contentsOf: config))
-                guard Set(loaded.map(\.id)).count == loaded.count,
-                      loaded.allSatisfy({ !$0.account.isEmpty && !$0.bookmark.isEmpty && (0...23).contains($0.hour)
-                        && $0.target.allSatisfy(DropDestinations.validComponent) && !BrowserSafety.possibleVault($0.target) })
-                else { throw DAVFileError.invalidPath }
-                rules = loaded
-            }
-        } catch { storageIssue = "备份计划无法读取，已保留原始记录并停止任务。请检查本机磁盘。" }
+            let loaded = try store.load()
+            rules = loaded.rules
+            notice = loaded.notice
+        } catch { storageIssue = "备份计划无法安全读取或保存，已暂停任务。请检查本机磁盘空间与文件权限。" }
         mounted = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)
             .receive(on: RunLoop.main).sink { [weak self] note in
                 guard let self, let volume = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
@@ -131,8 +126,11 @@ struct BackupRule: Codable, Identifiable {
     }
     private func persist(_ next: [BackupRule]) throws {
         guard storageIssue.isEmpty else { throw CloudFailure(storageIssue) }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(next).write(to: config, options: .atomic)
+        do { try store.save(next) }
+        catch {
+            storageIssue = "备份计划保存失败，已暂停任务。请检查本机磁盘空间与权限后重新打开应用。"
+            throw CloudFailure(storageIssue)
+        }
         rules = next
     }
     func update(_ rule: BackupRule, account: String?) throws {
@@ -146,7 +144,7 @@ struct BackupRule: Codable, Identifiable {
             next[i] = rule
             next[i].latest = old.latest
             next[i].lastAttempt = old.lastAttempt
-            next[i].failure = old.failure
+            next[i].failure = rule.enabled && old.failure == BackupPlanStore.review ? nil : old.failure
             if old.schedule != rule.schedule { attached.remove(rule.id) }
         } else { next.append(rule) }
         try persist(next)

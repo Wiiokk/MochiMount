@@ -77,6 +77,9 @@ private enum CloudPage: String, Identifiable {
     @ObservedObject private var cache: CacheShelf
     @ObservedObject private var policy = NetworkPolicy.shared
     @AppStorage(LoginWindowPreference.key) private var hideMainWindowAtLogin = LoginWindowPreference.defaultValue
+    @AppStorage("mm.queue.small") private var smallFirst = false
+    @AppStorage("mm.queue.night") private var largeAtNight = false
+    @AppStorage("mm.queue.cap") private var dailyLimit = 0
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -101,6 +104,14 @@ private enum CloudPage: String, Identifiable {
                 .toolbarBackground(Workbench.background, for: .windowToolbar)
                 .toolbarBackground(.visible, for: .windowToolbar)
                 .toolbar {
+                    if model.isConfigured && navigation.page == .overview {
+                        ToolbarItemGroup(placement: .automatic) {
+                            Button { DeliveryDesk.show(workspace: workspace) } label: { Image(systemName: "checklist") }
+                                .buttonStyle(.automatic).help("整包核对").accessibilityLabel("整包核对")
+                            Button { model.pendingPage = "versions" } label: { Image(systemName: "clock.arrow.circlepath") }
+                                .buttonStyle(.automatic).help("历史版本").accessibilityLabel("历史版本")
+                        }
+                    }
                     if model.isConfigured {
                         ToolbarItem(placement: .automatic) {
                             Button { SearchWindow.show(model) } label: { Image(systemName:"magnifyingglass") }
@@ -275,10 +286,37 @@ private enum CloudPage: String, Identifiable {
             .scrollContentBackground(.hidden)
             .tint(Workbench.accent)
             Divider().mochiTrayEdge().padding(.horizontal, 13)
-            connectionIndicator
+            if navigation.page == .overview && model.nativeFinderEnabled && model.connectionHealth == .healthy &&
+                model.authorizationFailureDate == nil && !model.finderNeedsRepair {
+                cachePolicy
+            } else {
+                connectionIndicator
+            }
         }
         .background { MochiBinder().ignoresSafeArea(.container, edges: .top) }
         .accessibilityElement(children: .contain).accessibilityLabel("工作区导航")
+    }
+
+    private var cachePolicy: some View {
+        let hours = model.savedFinderCacheHours
+        let duration = hours == 24 ? "24 小时" : "\(hours / 24) 天"
+        return Button {
+            navigation.settingsFilter = ""
+            navigation.settingsScope = 2
+            navigation.page = .advanced
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "clock").font(.system(size: 14)).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("临时下载").font(Workbench.note.weight(.medium)).foregroundStyle(Workbench.ink)
+                    Text("闲置保留 " + duration).font(Workbench.meta)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+            }
+            .foregroundStyle(Workbench.stone).padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 52).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("在偏好设置中调整临时下载保留时间")
     }
 
     private var connectionIndicator: some View {
@@ -462,7 +500,7 @@ private enum CloudPage: String, Identifiable {
         let catalog = ["启动与通知 mac 登录 启动 隐藏主窗口 打开 访达位置 开机 自动挂载 同步失败 冲突 通知",
                        "访问与恢复 只读模式 允许写入 网络 自动恢复 中断 断网 检查间隔",
                        "下载与磁盘 临时下载保留时间 缓存 磁盘可用空间阈值 智能 文档 视频 压缩包 高频 常用",
-                       "网络与传输 上传 下载 策略 流量 低电量 限速 热点 自动识别 优先 排队 小文件 大文件 夜间 每日 阈值",
+                       "网络与传输 上传 下载 策略 流量 低电量 限速 热点 自动识别 优先 排队 小文件 大文件 夜间 1 GB 队列 每日 阈值",
                        "快捷键与隐私 菜单栏 文件名 隐藏 投屏 快速搜索 组合键",
                        "迁移与索引 导入 导出 设置 备份 保护规则 常用目录 清除 搜索索引"]
         let words = navigation.settingsFilter.split(separator: " ")
@@ -596,7 +634,17 @@ private enum CloudPage: String, Identifiable {
             settingRule
             limitPicker("下载限速", $policy.download)
             settingRule
-            QueuePolicyControls()
+            switchRow("优先上传小文件", hint: "同一优先级内，应用上传队列会先处理较小的文件。", binding: $smallFirst)
+            settingRule
+            switchRow("大文件仅在夜间开始上传", hint: "1 GB 及以上或大小未知的文件会等到 23:00 至次日 07:00 再开始。", binding: $largeAtNight)
+            settingRule
+            preferencePicker("每日流量阈值", help: "达到已记录的流量阈值后，应用会推迟后续上传。当前文件和访达同步不受影响。") {
+                Picker("每日流量阈值", selection: $dailyLimit) {
+                    ForEach([0, 1, 2, 5, 10, 20, 50, 100], id: \.self) { n in
+                        Text(n == 0 ? "不限制" : "\(n) GB").tag(n)
+                    }
+                }.labelsHidden()
+            }
         }
     }
     private func limitPicker(_ title: LocalizedStringKey, _ value: Binding<Int>) -> some View {

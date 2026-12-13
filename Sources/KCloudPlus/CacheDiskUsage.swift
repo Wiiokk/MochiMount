@@ -15,11 +15,45 @@ struct CacheDiskUsage: Codable, Equatable, Sendable {
     var omittedCount: Int?
     var protectedGroups: [(reason: String, bytes: Int64)] {
         var groups = protection ?? [:]
-        let rest = protectedBytes - groups.values.reduce(0,+)
-        if rest > 0 { groups["尚未确定副本状态"] = rest }
+        var rest = max(0, protectedBytes)
+        for value in groups.values {
+            guard value >= 0, value <= rest else { return [("尚未确定副本状态", max(0, protectedBytes))] }
+            rest -= value
+        }
+        if rest > 0 { groups["尚未确定副本状态", default: 0] += rest }
         return groups.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
     }
-    var totalBytes: Int64 { heldBytes + reclaimableBytes + protectedBytes }
+
+    private var measuredBytes: Int64? {
+        guard heldBytes >= 0, protectedBytes >= 0, reclaimableBytes >= 0,
+              heldBytes <= Int64.max - protectedBytes,
+              reclaimableBytes <= Int64.max - protectedBytes - heldBytes else { return nil }
+        return heldBytes + reclaimableBytes + protectedBytes
+    }
+
+    var totalBytes: Int64 { measuredBytes ?? 0 }
+
+    /// Finder and the app return independent measurements. A failed scan is not a zero.
+    static func combined(app: Self?, finder: Self?, finderEnabled: Bool) -> Self? {
+        var sum = Self()
+        var measured = false
+        for sample in finderEnabled ? [app, finder] : [app] {
+            guard let sample, let bytes = sample.measuredBytes, bytes <= Int64.max - sum.totalBytes else {
+                sum.isPartial = true
+                continue
+            }
+            measured = true
+            sum.isPartial = sum.isPartial || sample.isPartial
+            sum.heldBytes += sample.heldBytes
+            sum.protectedBytes += sample.protectedBytes
+            sum.reclaimableBytes += sample.reclaimableBytes
+            for (reason, value) in sample.protectedGroups where value > 0 {
+                if sum.protection == nil { sum.protection = [:] }
+                sum.protection?[reason, default: 0] += value
+            }
+        }
+        return measured ? sum : nil
+    }
 }
 
 enum CacheDiskPressure {

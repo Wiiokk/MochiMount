@@ -6,6 +6,7 @@ struct UploadStatus: Equatable {
     let title: String
     let date: Date
     let needsAttention: Bool
+    let contentVerified: Bool
     private let receipt: UploadConfirmation?
     var detail: String {
         guard let receipt else { return "历史记录未保存上传回执。" }
@@ -19,6 +20,7 @@ struct UploadStatus: Equatable {
         let last = max(receipt?.confirmedAt ?? .distantPast, receipt?.contentVerifiedAt ?? .distantPast)
         if let check, check.checkedAt >= last {
             date = check.checkedAt
+            contentVerified = check.result == .contentMatched
             switch check.result {
             case .contentMatched: title = "内容已验证"; needsAttention = false
             case .contentMismatch: title = "云端内容不一致"; needsAttention = true
@@ -40,6 +42,7 @@ struct UploadStatus: Equatable {
             title = receipt.contentVerifiedAt == nil ? "上传时大小一致" : "内容已验证"
             needsAttention = false
             date = last
+            contentVerified = receipt.contentVerifiedAt != nil
         } else { return nil }
         self.receipt = receipt
     }

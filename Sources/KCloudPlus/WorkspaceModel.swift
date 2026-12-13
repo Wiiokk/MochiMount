@@ -64,6 +64,7 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     fileprivate var sourceWithdrawn: Bool?
     fileprivate var interruptedUpload: InterruptedUpload?
     fileprivate var recoveryCount: Int?
+    var validRetryCount: Bool { (0...4).contains(recoveryCount ?? 0) }
     fileprivate var retryAfter: Date?
     fileprivate var uploadBatchID: UUID?
     fileprivate var account: String
@@ -287,15 +288,7 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var cacheUsageBusy = false
     @Published private(set) var cacheUsageMessage = ""
     var combinedCacheUsage: CacheDiskUsage? {
-        let snapshots = [finderDiskUsage, appDiskUsage].compactMap { $0 }
-        guard !snapshots.isEmpty else { return nil }
-        return CacheDiskUsage(heldBytes: snapshots.reduce(0) { $0 + $1.heldBytes },
-                              reclaimableBytes: snapshots.reduce(0) { $0 + $1.reclaimableBytes },
-                              protectedBytes: snapshots.reduce(0) { $0 + $1.protectedBytes },
-                              isPartial: snapshots.contains(where: \.isPartial) || (cloud.nativeFinderEnabled && snapshots.count < 2),
-                              protection: snapshots.reduce(into: [String: Int64]()) { result, usage in
-                                  result.merge(usage.protection ?? [:], uniquingKeysWith: +)
-                              })
+        CacheDiskUsage.combined(app: appDiskUsage, finder: finderDiskUsage, finderEnabled: cloud.nativeFinderEnabled)
     }
     @Published private(set) var recentUploads: [RecentUpload] = []
     @Published private(set) var uploadCopyStatus: [UUID: UploadCopyResult] = [:]
@@ -321,7 +314,7 @@ final class WorkspaceModel: ObservableObject {
             managed[index].message = "退出前已取消。"
         }
         let current = runner
-        uploadStop = keepingUploads ? .keepForRestart : .cancel
+        uploadStop = Stop.onQuit(existing: uploadStop, keepingUploads: keepingUploads)
         current?.cancel()
         let pendingDownloads = Array(downloads.keys)
         for key in pendingDownloads { requestDownloadStop(key, as: keepingUploads ? .pause : .cancel) }
@@ -390,7 +383,7 @@ final class WorkspaceModel: ObservableObject {
     private let cloud: CloudModel
     @Published private(set) var recoveryNotice = ""
     @Published private(set) var persistenceProblem = ""
-    private var ledgerLocked = false
+    private(set) var ledgerLocked = false
     private let historyFile: URL
     private let hiddenFinderFile: URL
     private let archivedIssueFile: URL
@@ -459,6 +452,13 @@ final class WorkspaceModel: ObservableObject {
     private let notifications = SyncIssueNotifications()
     private var issueAction: Task<Void, Never>?
     private var cacheUsageTask: Task<Void, Never>?
+    private var cacheUsageDate: Date?
+    private var rescanAfterCurrent = false
+    var cacheNeedsRefresh: Bool {
+        guard let cacheUsageDate else { return true }
+        let age = Date().timeIntervalSince(cacheUsageDate)
+        return age < 0 || age >= 180
+    }
     private var uploadCopiesRun = UUID()
     private var uploadCopiesTask: Task<Void, Never>?
     private var notificationSettingsTask: Task<Void, Never>?
@@ -468,7 +468,34 @@ final class WorkspaceModel: ObservableObject {
     private var finder: [CloudTransferItem] = []
     private var runner: Task<Void, Never>?
     private var runningID: UUID?
-    private enum Stop { case pause, cancel, keepForRestart }
+    enum Stop {
+        case pause, cancel, keepForRestart
+
+        static func onQuit(existing: Self?, keepingUploads: Bool) -> Self {
+            // Keeping the remaining queue must not undo a prior explicit stop.
+            keepingUploads ? (existing ?? .keepForRestart) : .cancel
+        }
+
+        static func resolution(for error: Error, requested: Self?) -> Self? {
+            if requested == .pause || requested == .cancel { return requested }
+            return ManagedUpload.cause(error) is CancellationError ? (requested ?? .cancel) : nil
+        }
+
+        // Do not mark the live row terminal until the upload finishes cleanup.
+        // Every save, including a late journal checkpoint, must honor the stop
+        // if the process dies before cleanup completes. Never mask a confirmed MOVE.
+        func checkpoint(_ rows: [CloudTransferItem], runningID: UUID?) -> [CloudTransferItem] {
+            guard self != .keepForRestart, let runningID,
+                  let index = rows.firstIndex(where: { $0.id == runningID }),
+                  rows[index].state == .running, rows[index].isUpload else { return rows }
+            var saved = rows
+            saved[index].state = self == .pause ? .paused : .cancelled
+            saved[index].message = self == .pause
+                ? "已暂停。继续时会先核对云端。"
+                : "已取消本次上传。上次退出时尚在清理，请核对云端结果。"
+            return saved
+        }
+    }
     private var uploadStop: Stop?
     private var preparingForQuit = false
     private struct DownloadKey: Hashable {
@@ -587,6 +614,8 @@ final class WorkspaceModel: ObservableObject {
         issueAction = nil
         cacheUsageTask?.cancel()
         cacheUsageTask = nil
+        cacheUsageDate = nil
+        rescanAfterCurrent = false
         uploadCopiesRun = UUID()
         uploadCopiesTask?.cancel()
         uploadCopiesTask = nil
@@ -1065,17 +1094,23 @@ final class WorkspaceModel: ObservableObject {
                 if UserDefaults.standard.integer(forKey: "mm.queue.cap") > 0 { await checkSafety() }
                 if dir == breadcrumbs.last?.url && !isMutating && cloud.savedConnectionID == c.connectionID { lastQuota = nil; refresh() }
             } catch {
+                let stop = Stop.resolution(for: error, requested: uploadStop)
                 let blocked = ReconnectReason.recognizes(ManagedUpload.cause(error))
                 if blocked { cloud.requireReauthorization(account: job.account) }
                 update(job.id) { item in
-                    if ManagedUpload.cause(error) is CancellationError {
-                        switch uploadStop {
+                    if let stop {
+                        switch stop {
                         case .keepForRestart:
                             item.state = .queued; item.message = "已保留任务，下次启动后继续。"
                         case .pause:
                             item.state = .paused; item.message = "已暂停。继续时会先核对云端。"
-                        case .cancel, nil:
+                        case .cancel:
                             item.state = .cancelled; item.message = "上传已取消。"
+                        }
+                        if case ManagedUploadError.cleanup = error {
+                            item.message += " " + error.localizedDescription
+                        } else if !(ManagedUpload.cause(error) is CancellationError) {
+                            item.message += " " + error.localizedDescription + " 请核对云端结果。"
                         }
                     } else if case ManagedUploadError.sourceRemoved = ManagedUpload.cause(error) {
                         item.state = .cancelled; item.message = error.localizedDescription
@@ -1086,7 +1121,7 @@ final class WorkspaceModel: ObservableObject {
                         item.message = "等待重新验证应用密码。"
                     } else if ManagedUpload.canRecover(error), (item.recoveryCount ?? 0) < 4 {
                         let delays: [TimeInterval] = [4, 15, 45, 120]
-                        let retries = item.recoveryCount ?? 0
+                        let retries = max(0, item.recoveryCount ?? 0)
                         item.state = .queued
                         item.retryAfter = Date().addingTimeInterval(delays[retries])
                         item.recoveryCount = retries + 1
@@ -1263,7 +1298,8 @@ final class WorkspaceModel: ObservableObject {
     }
     private func persistLedger() throws {
         guard !ledgerLocked else { throw CloudFailure(persistenceProblem) }
-        do { try TransferLedger.write(managed, to: historyFile); persistenceProblem = "" }
+        let snapshot = uploadStop?.checkpoint(managed, runningID: runningID) ?? managed
+        do { try TransferLedger.write(snapshot, to: historyFile); persistenceProblem = "" }
         catch {
             persistenceProblem = "未能保存传输队列，已暂停启动后续任务。请检查磁盘空间和写入权限。"
             throw error
@@ -1624,7 +1660,14 @@ extension WorkspaceModel {
 
     func refreshCacheUsage() {
         synchronizeAccount()
-        guard let profile = cloud.savedProfile, profile.credentialID == account, cacheUsageTask == nil else { return }
+        guard let profile = cloud.savedProfile, profile.credentialID == account else { return }
+        // A pin or transfer may finish while Finder is enumerating. Coalesce a
+        // burst of invalidations instead of dropping the last one or scanning in parallel.
+        if cacheUsageTask != nil {
+            rescanAfterCurrent = true
+            return
+        }
+        rescanAfterCurrent = false
         let key = profile.credentialID
         let finderAvailable = cloud.nativeFinderEnabled
         cacheUsageBusy = true
@@ -1636,9 +1679,15 @@ extension WorkspaceModel {
             catch { local = nil }
             let native = await finder
             guard !Task.isCancelled, key == account else { return }
+            cacheUsageTask = nil
+            guard finderAvailable == cloud.nativeFinderEnabled, !rescanAfterCurrent else {
+                cacheUsageBusy = false
+                refreshCacheUsage()
+                return
+            }
+            cacheUsageDate = Date()
             finderDiskUsage = native
             appDiskUsage = local
-            cacheUsageTask = nil
             cacheUsageBusy = false
             if local == nil || (finderAvailable && native == nil) { cacheUsageMessage = "部分用量暂不可读。可稍后刷新。" }
         }

@@ -5,7 +5,7 @@ struct MochiScene: View {
     var online: Bool
     var busy: Bool
     @Environment(\.accessibilityReduceMotion) private var reduce
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.controlActiveState) private var window
     @ViewState private var floating = false
     @ViewState private var hover = false
     var body: some View {
@@ -101,35 +101,72 @@ struct MochiScene: View {
         }
         .animation(reduce ? nil : .spring(duration:0.38,bounce:0.28),value:hover)
         .onHover { hover = $0 }
-        .onChange(of:busy, initial:true) { _, active in
-            if active && !reduce { withAnimation(.easeInOut(duration:1.35).repeatForever(autoreverses:true)) { floating = true } }
-            else { floating = false }
+        .onChange(of: busy && !reduce && window == .key, initial: true) { _, active in
+            withAnimation(active ? .easeInOut(duration: 1.35).repeatForever(autoreverses: true) : nil) {
+                floating = active
+            }
         }
         .accessibilityHidden(true)
     }
 }
 
-struct DeskBackdrop: View {
+/// A small paper-cut landscape behind the drive. It fades into the window
+/// instead of drawing another frame around the primary action.
+struct MochiSky: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
     var body: some View {
         let dark = scheme == .dark
-        ZStack {
-            LinearGradient(colors: dark ? [Color(red:0.18,green:0.168,blue:0.15),Color(red:0.27,green:0.221,blue:0.178)] :
-                                [Color(red:1,green:0.994,blue:0.97),Color(red:0.958,green:0.892,blue:0.767)],
-                           startPoint:.topLeading,endPoint:.bottomTrailing)
-            Canvas { g, s in
-                let x = s.width * 0.79
-                for i in 0..<6 {
-                    let r = CGFloat(66+i*19)
-                    g.stroke(Path(ellipseIn:CGRect(x:x-r,y:s.height*0.52-r,width:r*2,height:r*2)),
-                             with:.color(Workbench.accent.opacity(0.095)),lineWidth:0.75)
-                }
-                for x in stride(from:s.width-10,through:s.width*0.44,by:-10) {
-                    for y in stride(from:8,through:s.height,by:10) {
-                        g.fill(Path(ellipseIn:CGRect(x:x,y:y,width:1.3,height:1.3)),with:.color(Workbench.accent.opacity(0.14)))
-                    }
-                }
-            }.mask(LinearGradient(colors:[.clear,.clear,.white],startPoint:.leading,endPoint:.trailing))
-        }.accessibilityHidden(true)
+        Canvas { context, size in
+            guard !reduceTransparency, contrast != .increased else { return }
+            let scale = min(size.width / 380, size.height / 182)
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.scaleBy(x: scale, y: scale)
+            let gold = Color(red: 0.94, green: 0.66, blue: 0.30)
+            var glow = context
+            glow.scaleBy(x: 1, y: 0.51)
+            let halo = Path(ellipseIn: CGRect(x: -177, y: -177, width: 354, height: 354))
+            glow.fill(halo, with: .radialGradient(
+                Gradient(colors: [gold.opacity(dark ? 0.23 : 0.38), .clear]), center: .zero, startRadius: 30, endRadius: 177
+            ))
+            for radius in [70.0, 78.0] {
+                let disc = Path(ellipseIn: CGRect(x: -radius, y: -radius - 3, width: radius * 2, height: radius * 2))
+                if radius == 70 { context.fill(disc, with: .color(gold.opacity(dark ? 0.08 : 0.16))) }
+                context.stroke(disc, with: .color(Workbench.accent.opacity(0.19)), lineWidth: 0.65)
+            }
+            func cloud(_ x: CGFloat, _ y: CGFloat, _ scale: CGFloat) {
+                var g = context
+                g.translateBy(x: x, y: y)
+                g.scaleBy(x: scale, y: scale)
+                var shape = Path()
+                shape.move(to: CGPoint(x: -32, y: 0))
+                shape.addCurve(to: CGPoint(x: -16, y: -12), control1: CGPoint(x: -33, y: -8), control2: CGPoint(x: -25, y: -15))
+                shape.addCurve(to: CGPoint(x: 16, y: -8), control1: CGPoint(x: -9, y: -32), control2: CGPoint(x: 14, y: -29))
+                shape.addQuadCurve(to: CGPoint(x: 30, y: 0), control: CGPoint(x: 27, y: -11))
+                shape.closeSubpath()
+                g.fill(shape, with: .linearGradient(Gradient(colors: [.white.opacity(dark ? 0.22 : 0.99),
+                                                                    Workbench.inset.opacity(0.45)]),
+                                                    startPoint: CGPoint(x: 0, y: -22), endPoint: .zero))
+                g.stroke(shape, with: .color(Workbench.accent.opacity(0.23)), lineWidth: 0.75)
+            }
+            cloud(-114, -11, 0.80)
+            cloud(117, 8, 0.96)
+            cloud(112, -39, 0.49)
+            for index in 0..<4 {
+                let delta = CGFloat(index) * 6
+                var ridge = Path()
+                ridge.move(to: CGPoint(x: -189, y: 59 + delta))
+                ridge.addCurve(to: CGPoint(x: -29, y: 45 + delta), control1: CGPoint(x: -129, y: -3 + delta),
+                               control2: CGPoint(x: -99, y: 8 + delta))
+                ridge.addCurve(to: CGPoint(x: 188, y: 40 + delta), control1: CGPoint(x: 63, y: 92 + delta),
+                               control2: CGPoint(x: 112, y: -23 + delta))
+                context.stroke(ridge, with: .linearGradient(Gradient(colors: [.clear, Workbench.accent.opacity(0.23), .clear]),
+                                                            startPoint: CGPoint(x: -189, y: 0), endPoint: CGPoint(x: 188, y: 0)),
+                               lineWidth: 0.8)
+            }
+        }
+        .accessibilityHidden(true).allowsHitTesting(false)
     }
 }

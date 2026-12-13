@@ -10,7 +10,7 @@ enum QueuePlanning {
     static func ready(bytes: Int64?, used: Int64, cap: Int, night: Bool, now: Date, calendar: Calendar = .current) -> String? {
         let hour = calendar.component(.hour, from: now)
         if night, (bytes ?? .max) >= 1_000_000_000, (7..<23).contains(hour) { return "大文件等待 23:00" }
-        if cap > 0, used >= Int64(cap) * 1_000_000_000 { return "已达到今日流量提醒值" }
+        if cap > 0, used / 1_000_000_000 >= Int64(cap) { return "已达到今日流量提醒值" }
         return nil
     }
     static func estimate(_ bytes: Int64, speed: Double?) -> String? {
@@ -64,27 +64,6 @@ enum QueueSnapshot {
     }
 }
 
-struct QueuePolicyControls: View {
-    @AppStorage("mm.queue.small") private var small = false
-    @AppStorage("mm.queue.night") private var night = false
-    @AppStorage("mm.queue.cap") private var cap = 0
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Toggle("优先发送小文件", isOn: $small)
-            Toggle("1 GB 及以上的文件只在 23:00 至 07:00 开始上传", isOn: $night)
-            HStack {
-                Text("每日流量提醒与排队阈值")
-                Spacer()
-                Picker("每日流量", selection: $cap) {
-                    ForEach([0,1,2,5,10,20,50,100], id: \.self) { n in Text(n == 0 ? "不限制" : "\(n) GB").tag(n) }
-                }.labelsHidden().frame(width: 116)
-            }
-            Text("仅影响应用上传队列。按已记录的文件流量估算，达到阈值后推迟后续任务。不会打断当前文件或访达同步。")
-                .font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
-        }.toggleStyle(.switch).font(Workbench.label).padding(.vertical, 14)
-    }
-}
-
 struct QueueMessage: View {
     @ObservedObject var workspace: WorkspaceModel
     var body: some View {
@@ -95,8 +74,11 @@ struct QueueMessage: View {
                 Image(systemName: critical ? "exclamationmark.triangle.fill" : "info.circle")
                 Text(message).font(Workbench.note).fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                if critical { Button("重试保存") { workspace.attemptSave() }.mochiSecondaryControl() }
-                else { Button("知道了") { workspace.acknowledgeQueueRepair() }.mochiSecondaryControl() }
+                if !critical {
+                    Button("知道了") { workspace.acknowledgeQueueRepair() }.mochiSecondaryControl()
+                } else if !workspace.ledgerLocked {
+                    Button("重试保存") { workspace.attemptSave() }.mochiSecondaryControl()
+                }
             }.foregroundStyle(Workbench.warning).padding(12).background(Workbench.warning.opacity(0.08))
         }
     }
