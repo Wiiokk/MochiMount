@@ -14,6 +14,8 @@ enum ManagedUploadError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .stage("发送文件数据", .http(400)):
+            return "云端拒绝了文件数据（HTTP 400）。请保留本地文件，检查网络后重试。"
         case .stage(let name, let failure): return "在“\(name)”阶段，\(failure.localizedDescription)"
         case .rename(let reason): return "\(reason) 可在传输中心选择“更名后重试…”，本地文件名会保留。"
         case .localFile: return "无法读取选中的本地文件。"
@@ -26,6 +28,41 @@ enum ManagedUploadError: LocalizedError {
         case .cleanup(let failure, let temporaryName):
             let reason = failure is CancellationError ? "上传已取消。" : failure.localizedDescription
             return "\(reason) 未能确认暂存文件已清理，可在当前云盘目录检查 \(temporaryName)。"
+        }
+    }
+}
+
+/// One extension can receive dozens of create callbacks simultaneously. Never block
+/// a Swift worker thread while competing for an upload connection.
+actor UploadSlots {
+    static let shared = UploadSlots(limit: 2)
+    private var free: Int
+    private var queue: [(UUID, CheckedContinuation<Void, Error>)] = []
+    init(limit: Int) { free = max(1, limit) }
+
+    func withSlot<T>(_ operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        if free > 0 {
+            free -= 1
+        } else {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+                    queue.append((id, waiter))
+                }
+            } onCancel: { Task { await self.cancel(id) } }
+        }
+        defer {
+            if queue.isEmpty { free += 1 }
+            else { queue.removeFirst().1.resume() }
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private func cancel(_ id: UUID) {
+        if let i = queue.firstIndex(where: { $0.0 == id }) {
+            queue.remove(at: i).1.resume(throwing: CancellationError())
         }
     }
 }
@@ -79,6 +116,38 @@ enum ManagedUpload {
                              beforeCommit: @Sendable () async throws -> Void = {},
                              checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
                              progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> (entry: DAVEntry, proof: UploadFingerprint) {
+        let original = try localMetadata(file)
+        return try await UploadSlots.shared.withSlot {
+            // Only a cleanly discarded, uncommitted PUT may be retried here.
+            // The journal keeps its attempt identity. Each pass rechecks both paths.
+            for pass in 0...1 {
+                try Task.checkCancellation()
+                guard try localMetadata(file) == original else { throw ManagedUploadError.changed }
+                do {
+                    return try await sendOnce(file: file, name: name, directory: directory, credentials: credentials,
+                                              attempt: attempt, beforeUpload: beforeUpload, beforeCommit: beforeCommit,
+                                              checkpoint: checkpoint, progress: progress)
+                } catch let error as ManagedUploadError {
+                    guard pass == 0, retryableStagingFailure(error) else { throw error }
+                    try await Task.sleep(for: .milliseconds(900))
+                }
+            }
+            throw ManagedUploadError.verification
+        }
+    }
+
+    static func retryableStagingFailure(_ error: ManagedUploadError) -> Bool {
+        switch error {
+        case .stage("发送文件数据", .http(400)), .verification: return true
+        default: return false
+        }
+    }
+
+    private static func sendOnce(file: URL, name: String, directory: URL, credentials: DAVAccessCredentials, attempt: UUID = UUID(),
+                             beforeUpload: @Sendable () async throws -> Void = {},
+                             beforeCommit: @Sendable () async throws -> Void = {},
+                             checkpoint: (@Sendable (InterruptedUpload) async throws -> Void)? = nil,
+                             progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> (entry: DAVEntry, proof: UploadFingerprint) {
         let destination: URL
         do { destination = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: name) }
         catch let error as Pan123WebDAV.NameError { throw ManagedUploadError.rename(error.localizedDescription) }
@@ -121,8 +190,16 @@ enum ManagedUpload {
             phase = "核对暂存文件"
             let latest = try localMetadata(file)
             guard latest.size == expected, latest.modified == original.modified else { throw ManagedUploadError.changed }
-            guard let staged = try await DAVFiles.metadata(at: temporary, credentials: credentials),
-                  !staged.isDirectory, staged.size == expected else { throw ManagedUploadError.verification }
+            var observed: DAVEntry?
+            for delay in [0, 350, 1000, 2000] {
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                try Task.checkCancellation()
+                observed = try await DAVFiles.metadata(at: temporary, credentials: credentials)
+                if let observed, !observed.isDirectory, observed.size == expected { break }
+            }
+            guard let staged = observed, !staged.isDirectory, staged.size == expected else {
+                throw ManagedUploadError.verification
+            }
             stagedTag = staged.etag
             // Catch name conflicts early for servers such as 123 which report an unhelpful 500 from MOVE.
             phase = "复核目标名称"

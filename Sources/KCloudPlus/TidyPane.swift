@@ -109,7 +109,7 @@ import SwiftUI
                     let rules = try await NativeProviderHost.protectedTrash(account:key,.init(action:.rules))
                     let src = reversing ? change.after : change.before
                     let dst = reversing ? change.before : change.after
-                    guard rules.safetyHold == nil, src.first != rules.reservedDirectory, dst.first != rules.reservedDirectory,
+                    guard rules.globalWriteHold == nil, src.first != rules.reservedDirectory, dst.first != rules.reservedDirectory,
                           !cloud.savedReadOnly, workspace.unsettled.isEmpty else { throw CloudFailure("请先完成传输并确认目录允许写入。") }
                     let remote = try src.reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint:c.endpoint,directory:$0,name:$1) }
                     let target = try dst.reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint:c.endpoint,directory:$0,name:$1) }

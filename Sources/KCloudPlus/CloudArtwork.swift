@@ -211,7 +211,6 @@ private struct MochiButtonFace: ViewModifier {
                             radius: raised ? 3 : 1, y: raised ? 2 : 1)
             }
             .overlay { if raised { outline.strokeBorder(paper ? Workbench.accent.opacity(0.55) : Color.white.opacity(0.5), lineWidth: 1) } }
-            .offset(y: raised && !reduceMotion ? -0.75 : 0)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: raised)
             .onHover { hovered = $0 }
             .frame(minHeight: 28)
@@ -226,7 +225,7 @@ struct MochiButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .modifier(MochiButtonFace(pressed: configuration.isPressed, paper: paper))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.976 : 1)
+            .opacity(configuration.isPressed ? 0.86 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
     }
 }

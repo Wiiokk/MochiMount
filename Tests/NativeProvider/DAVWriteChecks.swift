@@ -56,6 +56,7 @@ import Foundation
             if CommandLine.arguments.contains("--trash-smoke") {
                 try await smokeTrash(c, work)
             } else {
+                try await interruptedFolder(c, work)
                 try await exercise(c, work)
                 try await checkTrash(c, work)
             }
@@ -65,6 +66,51 @@ import Foundation
         print("Private test directory removed")
         if let issue { throw issue }
     }
+    static func interruptedFolder(_ c: DAVAccessCredentials, _ work: URL) async throws {
+        let source = work.appendingPathComponent("local-copy")
+        let data = Data("same input".utf8)
+        try data.write(to: source)
+        let scope = "interrupted"
+        let folder = c.endpoint.appendingPathComponent(scope)
+        try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
+                                        directory: c.endpoint, name: scope)
+        let uploaded = try await ManagedUpload.sendRecorded(file: source, name: "one", directory: folder,
+                                                             credentials: c, progress: { _, _ in })
+        let current = try await ProviderDAVWrites.require(folder, c)
+        let registry = FolderImports()
+        let key = FolderImports.Path(account: "test", parts: [scope])
+        registry.created(key, entry: current, proof: nil)
+        registry.created(.init(account: "test", parts: [scope, "one"]), entry: uploaded.entry, proof: uploaded.proof)
+        try expect(try await registry.interrupt(key) == nil, "completed folder must not trigger import cleanup")
+        let origin = ProviderUploadOrigin()
+        try registry.begin(.init(account: "test", parts: [scope, "two"]), origin: origin)
+        origin.attach { registry.finish(origin); origin.finish() }
+        guard let proof = try await registry.interrupt(key) else { throw Check.mismatch("active folder not recognized") }
+        defer { registry.end(key, removed: true) }
+        do {
+            try registry.begin(.init(account: "test", parts: [scope, "late"]), origin: ProviderUploadOrigin())
+            throw Check.mismatch("late upload admitted")
+        } catch is CancellationError {}
+        try await proof.verify(current, parked: false, login: c)
+        let foreign = DAVEntry(url: folder.appendingPathComponent("foreign"), name: "foreign", isDirectory: false,
+                               size: 8, createdAt: nil, modifiedAt: nil, etag: nil)
+        do {
+            try await proof.verify(current, parked: true, list: { _ in [uploaded.entry, foreign] },
+                                   hash: { _ in uploaded.proof.sha256 })
+            throw Check.mismatch("foreign child admitted")
+        } catch ProviderWriteError.versionChanged {}
+        do {
+            try await proof.verify(current, parked: true, list: { _ in [uploaded.entry] }, hash: { _ in Data([0]) })
+            throw Check.mismatch("changed file admitted")
+        } catch ProviderWriteError.contentMismatch {}
+        try await ProviderDAVWrites.delete(current, recursive: true, c, validateParked: {
+            try await proof.verify($0, parked: true, login: c)
+        })
+        try expect(try await DAVFiles.metadata(at: folder, credentials: c) == nil, "remote partial folder removed")
+        try expect(try Data(contentsOf: source) == data, "local original untouched")
+        print("Interrupted folder cleanup verified, local copy intact, foreign or modified children rejected")
+    }
+
     static func exercise(_ c: DAVAccessCredentials, _ work: URL) async throws {
         let a = work.appendingPathComponent("initial")
         let b = work.appendingPathComponent("edited")

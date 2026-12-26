@@ -17,7 +17,14 @@ struct ProviderLocalMetadata: Codable {
         guard let typeCode, let creatorCode else { return nil }
         return NSFileProviderTypeAndCreator(type: typeCode, creator: creatorCode)
     }
+    private static let emptyDigest = ProviderLocalMetadata().encodedDigest
     var digest: Data {
+        if tagData == nil && extendedAttributes.isEmpty && creationDate == nil &&
+            contentModificationDate == nil && lastUsedDate == nil && flags == nil &&
+            typeCode == nil && creatorCode == nil { return Self.emptyDigest }
+        return encodedDigest
+    }
+    private var encodedDigest: Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return Data(SHA256.hash(data: (try? encoder.encode(self)) ?? Data()))
@@ -67,8 +74,15 @@ struct ProviderLocalMetadata: Codable {
 }
 
 enum ProviderStorage {
+    private static let hex = Array("0123456789abcdef".utf8)
     static func key(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in SHA256.hash(data: Data(value.utf8)) {
+            bytes.append(hex[Int(byte >> 4)])
+            bytes.append(hex[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
     static func directory(_ domain: NSFileProviderDomain) throws -> URL {
         let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -129,7 +143,10 @@ final class ProviderActivity: @unchecked Sendable {
     private let notificationName: Notification.Name
     private let directory: (NSFileProviderDomain) throws -> URL
     private let lock = NSLock()
-    private var domains: [String: [Row]] = [:]
+    private var domains: [String: [Row]] = [:] {
+        didSet { snapshots.removeAll(keepingCapacity: true) }
+    }
+    private var snapshots: [String: Data] = [:]
     private var lastWrite: [String: TimeInterval] = [:]
     private var downloads: [String: [UUID: Progress]] = [:]
 
@@ -154,14 +171,57 @@ final class ProviderActivity: @unchecked Sendable {
             rows[i].retryKind = rows[i].direction == "download" && rows[i].itemID != nil ? "download" : nil
             rows[i].message = "扩展重新启动，请在访达核对同步结果。" + rows[i].message
         }
-        if !interrupted.isEmpty { try JSONEncoder().encode(rows).write(to: file, options: .atomic) }
+        // Preserve the resolution before routine successful transfers roll off
+        // the 60-entry history. Older releases only resolved these in the UI.
+        var repaired = false
+        let successes = rows.filter { $0.operation == "createFolder" && $0.state == "succeeded" }
+        for success in successes {
+            if Self.resolveRetries(of: success, in: &rows) { repaired = true }
+        }
+        if !interrupted.isEmpty || repaired { try JSONEncoder().encode(rows).write(to: file, options: .atomic) }
         domains[key] = rows
         return rows
     }
+    func hasRunningWork(_ domain: NSFileProviderDomain) -> Bool {
+        lock.withLock {
+            let key = domain.identifier.rawValue
+            // Only live jobs count. A recovered log is not a running task.
+            return downloads[key]?.isEmpty == false || domains[key]?.contains { $0.state == "running" } == true
+        }
+    }
+
+    /// Only this provider knows the identities of the original events. Do not
+    /// hold the activity lock during index I/O, nor change the on-disk log.
+    func inactiveNotes(_ domain: NSFileProviderDomain, ids: Set<UUID>,
+                       excludes: (String?, String, String) throws -> Bool) throws -> Set<UUID> {
+        let rows = try lock.withLock { try load(domain) }
+        var inactive = Set<UUID>()
+        for row in rows where ids.contains(row.id) {
+            try Task.checkCancellation()
+            guard row.state == "failed", row.done == 0, (row.total ?? 0) == 0,
+                  row.uploadConfirmation == nil, row.sourceUploadID == nil, row.conflictItemID == nil,
+                  row.retryKind == nil, row.resolvedBy == nil, row.recoveryOnly != true,
+                  row.issueKind == nil || row.issueKind == "failed" || row.issueKind == "authorization",
+                  let parent = row.parentID, !parent.isEmpty else { continue }
+            if row.operation == "createFolder" {
+                guard row.message.hasPrefix("目标文件夹中已有同名项目") else { continue }
+            } else {
+                guard row.itemID != nil, row.operation == "metadata" || row.operation == "rename" else { continue }
+            }
+            if (try? excludes(row.itemID, parent, row.name)) == true { inactive.insert(row.id) }
+        }
+        return inactive
+    }
+
     func snapshot(_ domain: NSFileProviderDomain) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
-        return try JSONEncoder().encode(load(domain).filter { $0.recoveryOnly != true || $0.state == "failed" })
+        let key = domain.identifier.rawValue
+        if let cached = snapshots[key] { return cached }
+        let rows = try load(domain)
+        let data = try JSONEncoder().encode(rows.filter { $0.recoveryOnly != true || $0.state == "failed" })
+        snapshots[key] = data
+        return data
     }
 
     func conflictItems(_ domain: NSFileProviderDomain, id: UUID) throws -> (original: NSFileProviderItemIdentifier, copy: NSFileProviderItemIdentifier)? {
@@ -213,6 +273,76 @@ final class ProviderActivity: @unchecked Sendable {
         return true
     }
 
+    /// Older extensions surfaced a refused delete as a transient error. File
+    /// Provider can redeliver it days later, including after another guard is
+    /// reviewed. Identify that old request by stable ID, never by filename.
+    func hasRejectedDeletion(_ domain: NSFileProviderDomain, item: String,
+                             ancestors: () throws -> [String]) throws -> Bool {
+        let blocked = try lock.withLock {
+            Set(try load(domain).compactMap { row -> String? in
+                guard row.operation == "delete", row.recoveryOnly == true, row.state == "failed",
+                      row.resolvedBy == nil, let key = row.itemID, !key.isEmpty,
+                      row.issueKind == "deletionRefused" ||
+                      row.message == "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。"
+                else { return nil }
+                return key
+            })
+        }
+        if blocked.isEmpty { return false }
+        if blocked.contains(item) { return true }
+        return try !blocked.isDisjoint(with: ancestors())
+    }
+
+    /// A terminal rejection restored the server version. Earlier retries for
+    /// this exact item no longer require a user action. Keep them in history.
+    func rejectedDeletion(_ domain: NSFileProviderDomain, context: ProviderIssueContext) {
+        guard let item = context.itemID else { return }
+        lock.withLock {
+            guard var rows = try? load(domain) else { return }
+            var changed = false
+            for i in rows.indices where rows[i].itemID == item && rows[i].operation == "delete"
+                && rows[i].state == "failed" && rows[i].recoveryOnly == true {
+                guard !rows[i].message.contains("MochiMount-Recovery-") else { continue }
+                rows[i].state = "cancelled"
+                rows[i].message = "已保留云端原件。"
+                rows[i].issueKind = nil
+                changed = true
+            }
+            guard changed, let data = try? JSONEncoder().encode(rows), let dir = try? directory(domain),
+                  (try? data.write(to: dir.appendingPathComponent("activity.json"), options: .atomic)) != nil else { return }
+            domains[domain.identifier.rawValue] = rows
+            DistributedNotificationCenter.default().postNotificationName(notificationName, object: nil,
+                                                                          userInfo: nil, deliverImmediately: true)
+        }
+    }
+
+    @discardableResult
+    private static func resolveRetries(of row: Row, in rows: inout [Row]) -> Bool {
+        guard row.state == "succeeded", row.recoveryOnly != true, row.issueKind == nil,
+              row.conflictItemID == nil, let item = row.itemID, !item.isEmpty else { return false }
+        var changed = false
+        for index in rows.indices {
+            let previous = rows[index]
+            guard previous.state == "failed", previous.resolvedBy == nil,
+                  previous.direction == row.direction, previous.operation == row.operation,
+                  previous.started <= row.started, previous.conflictItemID == nil,
+                  previous.issueKind != "warning", previous.issueKind != "conflictCopy",
+                  previous.recoveryOnly != true else { continue }
+            let retriedContents = previous.retryKind != nil && previous.itemID == item
+            let sameRequest = previous.sourceUploadID != nil && previous.sourceUploadID == row.sourceUploadID
+            // A folder creation carries no payload. For legacy rows only, the
+            // same confirmed folder in the same parent satisfies that request.
+            let legacyFolder = row.operation == "createFolder" && previous.sourceUploadID == nil && previous.itemID == nil
+            let retriedCreate = (sameRequest || legacyFolder) && previous.parentID != nil
+                && previous.parentID == row.parentID && previous.name == row.name
+            guard retriedContents || retriedCreate else { continue }
+            rows[index].resolvedBy = row.id
+            rows[index].retryKind = nil
+            changed = true
+        }
+        return changed
+    }
+
     func record(domain: NSFileProviderDomain, id: UUID, name: String, direction: ProviderTransferDirection = .upload,
                 done: Int64? = nil, total: Int64? = nil,
                 state: String = "running", message: String? = nil, recoveryOnly: Bool = false,
@@ -250,18 +380,7 @@ final class ProviderActivity: @unchecked Sendable {
             guard let i else { return }
             rows.remove(at: i)
         } else if let i { rows[i] = row } else { rows.insert(row, at: 0) }
-        if state == "succeeded", !recoveryOnly, issueKind == nil, let item = row.itemID {
-            for index in rows.indices where rows[index].state == "failed" && rows[index].resolvedBy == nil &&
-                rows[index].direction == row.direction && rows[index].started <= row.started {
-                let previous = rows[index]
-                let retriedContents = previous.retryKind != nil && previous.itemID == item
-                let retriedCreate = previous.sourceUploadID != nil && previous.sourceUploadID == row.sourceUploadID
-                    && previous.parentID == row.parentID && previous.name == row.name
-                guard retriedContents || retriedCreate else { continue }
-                rows[index].resolvedBy = row.id
-                rows[index].retryKind = nil
-            }
-        }
+        if state == "succeeded", !recoveryOnly { Self.resolveRetries(of: row, in: &rows) }
         if state != "running" {
             // A busy transfer queue must not immediately push unresolved failures out of the issue center.
             var issues = 0, transfers = 0, uploads = 0

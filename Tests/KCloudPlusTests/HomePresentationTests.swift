@@ -25,6 +25,27 @@ struct HomePresentationTests {
         #expect(!state(.healthy).needsAttention)
     }
 
+    @Test func finderChangesDoNotMasqueradeAsFileUploads() throws {
+        let object: [String: Any] = ["id": UUID().uuidString, "name": "项目", "state": "failed", "account": "test",
+            "isFinder": true, "direction": "upload", "bytesDone": 0, "totalBytes": 0, "date": 123.0, "message": ""]
+        var row = try JSONDecoder().decode(CloudTransferItem.self, from: JSONSerialization.data(withJSONObject: object))
+        for (operation, title) in [("delete", "删除"), ("move", "移动"), ("rename", "改名"),
+                                   ("metadata", "更新文件信息"), ("createFolder", "新建文件夹")] {
+            row.operation = operation
+            row.state = .failed
+            #expect(row.operationTitle == title && row.stage == title + "失败")
+            #expect(TransferPresentation(job: row, status: nil).warning)
+            row.state = .running
+            #expect(!row.awaitingReceipt && row.stage == "正在" + title)
+            row.state = .succeeded
+            #expect(!row.canCheckUpload)
+            #expect(!TransferPresentation(job: row, status: nil).verified)
+        }
+        row.operation = "create"
+        row.state = .running
+        #expect(row.awaitingReceipt) // actual zero-byte file
+    }
+
     @Test func verificationRequiresEvidenceFromCompletedAttempt() throws {
         let object: [String: Any] = ["id": UUID().uuidString, "name": "case.mov", "state": "running", "account": "test",
             "isFinder": false, "direction": "upload", "directory": "https://example.test/dav",

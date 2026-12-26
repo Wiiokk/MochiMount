@@ -20,7 +20,8 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     subprocess.run(["swiftc", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in broker_sources),
                     *(str(repo / "NativeBroker" / (name + ".swift")) for name in ["DomainManager", "DomainActivity", "DomainIssues"]),
-                    str(repo / "NativeProvider/ProviderLocalMetadata.swift"), str(repo / "Tests/NativeProvider/IssueChecks.swift"),
+                    str(repo / "NativeProvider/ProviderLocalMetadata.swift"), str(repo / "NativeProvider/SystemSetPage.swift"),
+                    str(repo / "Tests/NativeProvider/IssueChecks.swift"),
                     "-o", str(issues)], check=True)
     subprocess.run([issues], check=True)
     # Compile the actual file-information release path, including the bookmark
@@ -36,10 +37,11 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     check = root / "checks"
     subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in sources),
+                    str(repo / "NativeProvider/FolderImport.swift"), str(repo / "NativeProvider/ProviderUploadOrigin.swift"),
                     str(repo / "NativeProvider/ProtectedTrash.swift"), str(repo / "Tests/NativeProvider/ProtectedTrashChecks.swift"),
                     str(repo / "Tests/NativeProvider/DAVWriteChecks.swift"), "-o", str(check)], check=True)
     item_sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "CacheDiskUsage", "NativeRetentionStore", "UploadEvidence"]
-    provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages", "ProviderLastUse", "ProviderCacheDisk"]
+    provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages", "ProviderLastUse", "SystemSetPage", "ProviderCacheDisk"]
     for name in ["ItemChecks", "EnumerationChecks", "CacheEnumerationChecks"]:
         executable = root / name
         subprocess.run(["swiftc", "-parse-as-library",

@@ -25,43 +25,51 @@ struct MochiVolumeHome: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let narrow = geometry.size.width < 680
-            let compact = narrow || geometry.size.height < 590
+            // Continuous layout: a one-point resize must not replace a whole
+            // dashboard or move the current scroll position to another row.
+            let width = min(1018, geometry.size.width)
+            let inset = min(34, max(20, (width - 400) / 13))
+            let artWidth = min(344, max(196, width * 0.39 - 16))
             ScrollView {
-                VStack(alignment: .leading, spacing: compact ? 14 : 21) {
-                    QueueMessage(workspace: workspace)
+                VStack(alignment: .leading, spacing: 16) {
+                    QueueMessage(workspace: workspace, showFinderWarning: false)
                     if model.isConfigured {
-                        cover(narrow: narrow, compact: compact)
+                        cover(artWidth: artWidth)
+                        if let message = model.detachFailure {
+                            Label("停用未完成。\(message)", systemImage: "exclamationmark.triangle")
+                                .font(Workbench.note).foregroundStyle(Workbench.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         if let protection = workspace.safetyReason {
                             safetyNotice(protection)
                         }
-                        HomeAttention(backup: BackupCenter.shared, account: model.savedConnectionID, issues: workspace.syncIssues.count,
+                        HomeAttention(backup: BackupCenter.shared, account: model.savedConnectionID, issues: workspace.activeIssueCount,
                                       checks: workspace.reviewIDs.count, openIssues: openIssues,
                                       review: { review = true }, openBackup: { model.pendingPage = "backup" })
                         HomeUsage(traffic: workspace.trafficToday, usage: workspace.combinedCacheUsage,
-                                  scanning: workspace.cacheUsageBusy, compact: compact,
+                                  scanning: workspace.cacheUsageBusy,
                                   freeBytes: workspace.appDiskUsage?.availableBytes,
                                   reserve: CacheDiskPressure.bytes(model.savedDiskReserveGiB),
                                   openTransfers: openTransfers, openStorage: openStorage)
-                        HomeTransfers(workspace: workspace, compact: compact,
+                        HomeTransfers(workspace: workspace,
                                       openTransfer: openTransfer, openTransfers: openTransfers)
                     } else {
-                        welcome(compact: compact)
+                        welcome
                     }
                 }
                 .foregroundStyle(Workbench.ink)
                 .frame(maxWidth: 950, alignment: .leading)
-                .padding(.horizontal, narrow ? 22 : 34).padding(.top, compact ? 6 : 10).padding(.bottom, 22)
+                .padding(.horizontal, inset).padding(.top, 8).padding(.bottom, 22)
                 .frame(maxWidth: .infinity)
             }.mochiScrollEdge()
         }
         .sheet(isPresented: $review) { ReviewQueue(workspace: workspace) }
         .task(id: model.savedConnectionID) {
             guard model.isConfigured else { return }
-            if workspace.cacheNeedsRefresh || workspace.combinedCacheUsage == nil { workspace.refreshCacheUsage() }
-            workspace.refreshFinderActivity()
+            workspace.refreshCacheUsage(ifStale: true)
+            workspace.refreshFinderActivity(ifStale: true)
             workspace.refreshQuotaIfNeeded()
-            await workspace.checkSafety()
+            await workspace.checkSafety(ifStale: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("KCloudOfflineFilesChanged"))) { _ in
             cacheChange = UUID()
@@ -107,6 +115,7 @@ struct MochiVolumeHome: View {
         case .ready(.recovering): return "正在恢复连接，仍可使用本机副本。"
         case .ready(.checking): return "正在检查 WebDAV 服务和访达位置。"
         case .ready:
+            if workspace.finderStatusStale { return "保留上次传输记录，正在自动重试。" }
             var parts = [String]()
             if readOnly { parts.append("只读模式") }
             if let available = workspace.availableBytes, available >= 0, model.connectionHealth == .healthy {
@@ -124,7 +133,8 @@ struct MochiVolumeHome: View {
     }
 
     private var status: some View {
-        let color = protected || connection.needsAttention ? Workbench.warning :
+        let stale = workspace.finderStatusStale && connection == .ready(.healthy)
+        let color = protected || stale || connection.needsAttention ? Workbench.warning :
             (connection == .ready(.healthy) ? Workbench.verified : Workbench.stone)
         return HStack(spacing: 6) {
             if protected {
@@ -134,7 +144,7 @@ struct MochiVolumeHome: View {
             } else {
                 Circle().fill(color).frame(width: 6, height: 6)
             }
-            Text(protected ? "写入保护" : connection.label)
+            Text(protected ? "写入保护" : stale ? "进度待更新" : connection.label)
         }.font(Workbench.note.weight(.medium))
             .foregroundStyle(color)
             .padding(.horizontal, 9).frame(height: 24)
@@ -142,12 +152,12 @@ struct MochiVolumeHome: View {
             .fixedSize()
     }
 
-    private func cover(narrow: Bool, compact: Bool) -> some View {
+    private func cover(artWidth: CGFloat) -> some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 12) {
                     Text("123云盘")
-                        .font(.system(size: compact ? 29 : 35, weight: .semibold, design: .rounded)).tracking(-0.7)
+                        .font(.system(size: 31, weight: .semibold, design: .rounded)).tracking(-0.7)
                         .accessibilityAddTraits(.isHeader)
                     status
                 }.fixedSize()
@@ -159,19 +169,19 @@ struct MochiVolumeHome: View {
                             .font(.system(size: 13, weight: .semibold))
                     }.buttonStyle(MochiButtonStyle()).controlSize(.large).disabled(disabled)
                     locationMenu
-                }.padding(.top, compact ? 5 : 9)
+                }.padding(.top, 7)
             }.padding(.leading, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            illustration(width: narrow ? 223 : (compact ? 270 : 342), compact: compact)
-        }.padding(.vertical, compact ? 5 : 0)
+            illustration(width: artWidth)
+        }.padding(.vertical, 4)
     }
 
-    private func illustration(width: CGFloat, compact: Bool) -> some View {
+    private func illustration(width: CGFloat) -> some View {
         ZStack {
             MochiSky()
-            MochiScene(online: !protected && connection == .ready(.healthy), busy: workspace.activeTransferCount > 0)
+            MochiScene(online: !protected && connection == .ready(.healthy))
                 .frame(width: width * 0.69)
-        }.frame(width: width, height: compact ? 126 : 165)
+        }.frame(width: width, height: max(124, width * 0.47))
     }
 
     private var locationMenu: some View {
@@ -179,15 +189,13 @@ struct MochiVolumeHome: View {
             if connection == .repair || connection == .authorize, model.nativeFinderEnabled {
                 Button("在访达中打开", systemImage: "folder") { model.openNativeFinder() }
             }
-            Button("搜索云盘…", systemImage: "magnifyingglass") { SearchWindow.show(model) }
-            Button("整包核对…", systemImage: "checklist") { DeliveryDesk.show(workspace: workspace) }
-            Button("历史版本", systemImage: "clock.arrow.circlepath") { model.pendingPage = "versions" }
-            Button("自动备份", systemImage: "arrow.triangle.2.circlepath") { model.pendingPage = "backup" }
-            Divider()
             Button("健康检查…", systemImage: "stethoscope") { model.pendingPage = "diagnostics" }
             Button("管理连接…", systemImage: "network", action: openConnection)
             Button("偏好设置…", systemImage: "slider.horizontal.3", action: openSettings)
-            Button("重新检查位置", systemImage: "arrow.clockwise") { model.refreshNativeFinder() }.disabled(disabled)
+            Button("重新检查位置", systemImage: "arrow.clockwise") {
+                workspace.refreshFinderActivity()
+                model.refreshNativeFinder()
+            }.disabled(disabled)
             if model.nativeFinderRegistered {
                 Divider()
                 Button("停用访达位置…", role: .destructive, action: requestDisable).disabled(disabled)
@@ -218,11 +226,11 @@ struct MochiVolumeHome: View {
             .background(Workbench.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func welcome(compact: Bool) -> some View {
-        VStack(spacing: compact ? 14 : 22) {
-            illustration(width: 354, compact: compact)
+    private var welcome: some View {
+        VStack(spacing: 18) {
+            illustration(width: 314)
             VStack(spacing: 7) {
-                Text("把 123云盘放进访达").font(.system(size: compact ? 24 : 28, weight: .semibold))
+                Text("把 123云盘放进访达").font(.system(size: 26, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Text("用 123云盘的 WebDAV 应用密码连接，在访达里直接管理文件。")
                     .font(.body).foregroundStyle(Workbench.stone)
@@ -234,8 +242,8 @@ struct MochiVolumeHome: View {
                 benefit("icloud.and.arrow.down", "按需下载", "打开文件时再下载到本机。")
                 benefit("pin", "离线保留", "常用文件可右键长期保留。")
                 benefit("checkmark.seal", "上传核对", "查看回执，核对云端内容。")
-            }.padding(.top, compact ? 10 : 20)
-        }.padding(.top, compact ? 6 : 30).frame(maxWidth: .infinity)
+            }.padding(.top, 14)
+        }.padding(.top, 12).frame(maxWidth: .infinity)
     }
 
     private func benefit(_ icon: String, _ title: String, _ hint: String) -> some View {
@@ -260,11 +268,11 @@ private struct HomeAttention: View {
         let plans = backup.overview(for: account)
         if issues > 0 || checks > 0 || plans.warning {
             HStack(spacing: 10) {
-                Label("需要查看", systemImage: "exclamationmark.circle").font(Workbench.label)
+                Label(issues > 0 ? "同步仍有待处理项" : "请核对传输结果", systemImage: "exclamationmark.circle").font(Workbench.label)
                 Spacer(minLength: 0)
                 if issues > 0 { Button("同步问题 \(issues)", action: openIssues).mochiSecondaryControl() }
                 if checks > 0 { Button("待核对回执 \(checks)", action: review).mochiSecondaryControl() }
-                if plans.warning { Button("备份 · " + plans.message, action: openBackup).mochiSecondaryControl() }
+                if plans.warning { Button("查看备份", action: openBackup).mochiSecondaryControl().help(plans.message) }
             }.foregroundStyle(Workbench.warning)
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(Workbench.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -276,7 +284,6 @@ private struct HomeUsage: View {
     let traffic: TrafficDay
     let usage: CacheDiskUsage?
     let scanning: Bool
-    let compact: Bool
     let freeBytes: Int64?
     let reserve: Int64
     let openTransfers: () -> Void
@@ -288,23 +295,23 @@ private struct HomeUsage: View {
             Divider().frame(height: 39)
             daily("今日下载", icon: "arrow.down.left", bytes: traffic.download, tint: TransferReadout.downloadColor)
             Divider().frame(height: 39)
-            disk.frame(width: compact ? 210 : 265)
+            disk.frame(minWidth: 205, maxWidth: 262)
         }
-        .padding(.vertical, compact ? 10 : 15)
+        .padding(.vertical, 12)
         .mochiPaper(cornerRadius: 16)
     }
 
     private func daily(_ title: String, icon: String, bytes: Int64, tint: Color) -> some View {
         Button(action: openTransfers) {
-            HStack(spacing: compact ? 9 : 13) {
+            HStack(spacing: 10) {
                 Image(systemName: icon).font(.system(size: 16, weight: .medium))
                     .foregroundStyle(tint).accessibilityHidden(true)
-                    .frame(width: compact ? 30 : 36, height: compact ? 30 : 36)
+                    .frame(width: 32, height: 32)
                     .background(tint.opacity(0.10), in: Circle())
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(Workbench.note).foregroundStyle(Workbench.stone)
                     Text(WorkspaceFormat.bytes(trafficForToday(bytes)))
-                        .font(.system(size: compact ? 18 : 21, weight: .medium, design: .rounded).monospacedDigit())
+                        .font(.system(size: 19, weight: .medium, design: .rounded).monospacedDigit())
                         .lineLimit(1).minimumScaleFactor(0.74)
                 }
             }
@@ -343,7 +350,7 @@ private struct HomeUsage: View {
                     Text(diskHint).font(Workbench.meta.monospacedDigit()).foregroundStyle(lowSpace ? Workbench.warning : Workbench.stone)
                 }
             }
-            .padding(.horizontal, compact ? 15 : 22)
+            .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, minHeight: 52)
             .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityElement(children: .combine)

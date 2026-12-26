@@ -21,7 +21,7 @@ struct DropDestinations {
 
     func add(_ folder: URL, in root: URL, account: String) throws {
         let path = try Self.components(of: folder, in: root)
-        guard !path.isEmpty else { throw CloudFailure("云盘根目录已经列在投递口中。") }
+        guard !path.isEmpty else { throw CloudFailure("云盘根目录已在上传位置列表中。") }
         var items = favorites(for: account)
         guard !items.contains(path) else { return }
         items.append(path)

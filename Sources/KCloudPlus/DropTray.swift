@@ -12,70 +12,10 @@ private final class DropSources {
     deinit { scopes.forEach { $0.stopAccessingSecurityScopedResource() } }
 }
 
-/// Registered drop view covering the button or a destination row. The real status button
-/// continues to track ordinary left and right clicks and to expose its native menu via AX.
+// Uploads from the menu start exclusively via an explicit file chooser.
+// Finder owns all drag-and-drop sessions, including file moves.
 @MainActor
-private final class DropSurface: NSView {
-    var entered: (() -> Bool)?
-    var received: (([URL]) -> Void)?
-    weak var statusButton: NSStatusBarButton?
-    var highlights = false
-    private var accepting = false
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL])
-        setAccessibilityElement(false)
-    }
-    required init?(coder: NSCoder) { nil }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
-    }
-    override func mouseDown(with event: NSEvent) {
-        if let statusButton { statusButton.mouseDown(with: event) } else { super.mouseDown(with: event) }
-    }
-    override func rightMouseDown(with event: NSEvent) {
-        if let statusButton { statusButton.rightMouseDown(with: event) } else { super.rightMouseDown(with: event) }
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        accepting = sender.draggingSourceOperationMask.contains(.copy)
-            && sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-            && entered?() == true
-        needsDisplay = true
-        return accepting ? .copy : []
-    }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepting ? .copy : [] }
-    override func draggingExited(_ sender: NSDraggingInfo?) { clear() }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { accepting }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard accepting, let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-                options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { clear(); return false }
-        clear()
-        received?(urls)
-        return true
-    }
-    override func draggingEnded(_ sender: NSDraggingInfo) { clear() }
-    private func clear() { accepting = false; needsDisplay = true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard highlights else { return }
-        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 2), xRadius: 7, yRadius: 7)
-        let face = accepting ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.22) : NSColor(Workbench.inset)
-        face.setFill()
-        edge.fill()
-        let border = accepting ? NSColor.controlAccentColor : (highContrast ? .secondaryLabelColor : NSColor(Workbench.border))
-        border.setStroke()
-        edge.lineWidth = accepting || highContrast ? 1.5 : 0.75
-        edge.stroke()
-    }
-}
-
-@MainActor
-final class DropTrayController: NSObject {
+final class MenuUploadController: NSObject {
     private enum Choice {
         case folder([String])
         case browse
@@ -100,14 +40,8 @@ final class DropTrayController: NSObject {
     private let cloud: CloudModel
     private let workspace: WorkspaceModel
     private let store = DropDestinations()
-    private weak var button: NSStatusBarButton?
-    private var tray: NSPanel?
-    private var dragDomain: Domain?
-    private var monitor: Timer?
-    private var lastInside = Date()
-    private var latestConfirmation = Date()
-    private let menu = NSMenu(title: "麻薯投递口")
-    let menuItem = NSMenuItem(title: "麻薯投递口", action: nil, keyEquivalent: "")
+    private let menu = NSMenu(title: "选择文件上传")
+    let menuItem = NSMenuItem(title: "选择文件上传", action: nil, keyEquivalent: "")
 
     init(cloud: CloudModel, workspace: WorkspaceModel) {
         self.cloud = cloud
@@ -116,17 +50,6 @@ final class DropTrayController: NSObject {
         menu.autoenablesItems = false
         menuItem.image = NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: nil)
         menuItem.submenu = menu
-    }
-
-    func install(on button: NSStatusBarButton) {
-        self.button = button
-        let surface = DropSurface(frame: button.bounds)
-        surface.statusButton = button
-        surface.autoresizingMask = [.width, .height]
-        surface.entered = { [weak self] in self?.showTray() == true }
-        surface.received = { [weak self] urls in self?.accept(urls, choice: .folder([])) }
-        button.addSubview(surface)
-        button.setAccessibilityHelp("将文件拖到这里投递，或在菜单中选择麻薯投递口。")
     }
 
     private var domain: Domain? {
@@ -164,7 +87,7 @@ final class DropTrayController: NSObject {
             return
         }
         let favorites = NetworkPolicy.shared.privateMenu ? [] : store.favorites(for: domain.account)
-        menu.addItem(.sectionHeader(title: "选择文件投递到"))
+        menu.addItem(.sectionHeader(title: "上传到"))
         for choice in [Choice.folder([])] + favorites.map(Choice.folder) + [.browse] {
             add(choice.title, to: menu, symbol: choice.symbol) { [weak self] in
                 guard let self else { return }
@@ -231,129 +154,6 @@ final class DropTrayController: NSObject {
         let restriction = DropFolderPanelDelegate(root: root, requiresRoot: requiresRoot)
         panel.delegate = restriction
         return withExtendedLifetime(restriction) { panel.runModal() == .OK ? panel.url : nil }
-    }
-
-    private func showTray() -> Bool {
-        guard let active = domain, let button, let window = button.window else { return false }
-        if tray != nil { return true }
-        let width: CGFloat = 254, rowHeight: CGFloat = 36
-        let maxRows = max(0, Int(((window.screen?.visibleFrame.height ?? 450) - 150) / rowHeight) - 2)
-        let favorites = NetworkPolicy.shared.privateMenu ? [] : store.favorites(for: active.account)
-        let choices = [Choice.folder([])] + favorites.prefix(maxRows).map(Choice.folder) + [.browse]
-        let height = 42 + rowHeight * CGFloat(choices.count) + 9
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .popUpMenu
-        panel.collectionBehavior = [.transient, .moveToActiveSpace, .fullScreenAuxiliary]
-        panel.hidesOnDeactivate = false
-        let backing = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        backing.material = .popover
-        backing.state = .active
-        backing.wantsLayer = true
-        backing.layer?.cornerRadius = 13
-        backing.layer?.masksToBounds = true
-        panel.contentView = backing
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        backing.effectiveAppearance.performAsCurrentDrawingAppearance {
-            backing.layer?.backgroundColor = NSColor(Workbench.binder).withAlphaComponent(reduceTransparency ? 1 : 0.9).cgColor
-            backing.layer?.borderWidth = highContrast ? 1.5 : 1
-            backing.layer?.borderColor = NSColor(highContrast ? Workbench.stone : Workbench.border).cgColor
-        }
-        let header = NSTextField(labelWithString: "投递到")
-        header.font = .systemFont(ofSize: 12, weight: .semibold)
-        header.frame = NSRect(x: 15, y: height - 30, width: width - 76, height: 17)
-        backing.addSubview(header)
-        let slot = NSBox(frame: NSRect(x: width - 50, y: height - 23, width: 32, height: 4))
-        slot.boxType = .custom
-        slot.cornerRadius = 2
-        slot.fillColor = NSColor.secondaryLabelColor
-        slot.borderWidth = 0
-        slot.setAccessibilityElement(false)
-        backing.addSubview(slot)
-        for (index, choice) in choices.enumerated() {
-            let row = DropSurface(frame: NSRect(x: 8, y: height - 40 - CGFloat(index + 1) * rowHeight, width: width - 16, height: rowHeight))
-            row.highlights = true
-            row.entered = { [weak self] in self?.domain?.account == active.account }
-            row.received = { [weak self] urls in self?.accept(urls, choice: choice) }
-            let icon = NSImageView(frame: NSRect(x: 10, y: 8, width: 21, height: 21))
-            switch choice {
-            case .folder(let path) where !path.isEmpty:
-                icon.image = NSWorkspace.shared.icon(for: .folder)
-            default:
-                icon.image = NSImage(systemSymbolName: choice.symbol, accessibilityDescription: nil)
-                icon.contentTintColor = .secondaryLabelColor
-            }
-            let label = NSTextField(labelWithString: choice.title)
-            label.font = .systemFont(ofSize: 13, weight: .medium)
-            label.lineBreakMode = .byTruncatingMiddle
-            row.toolTip = choice.title
-            label.frame = NSRect(x: 40, y: 9, width: row.frame.width - 51, height: 18)
-            row.addSubview(icon)
-            row.addSubview(label)
-            backing.addSubview(row)
-        }
-        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? anchor
-        let x = min(max(anchor.midX - width / 2, screen.minX + 4), screen.maxX - width - 4)
-        panel.setFrameTopLeftPoint(NSPoint(x: x, y: anchor.minY - 1))
-        panel.orderFrontRegardless()
-        tray = panel
-        dragDomain = active
-        pulse()
-        lastInside = Date()
-        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.checkHover() }
-        }
-        monitor = timer
-        RunLoop.main.add(timer, forMode: .common)
-        return true
-    }
-
-    private func pulse() {
-        guard let button, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        button.wantsLayer = true
-        let animation = CAKeyframeAnimation(keyPath: "transform.scale")
-        animation.values = [1, 1.09, 1]
-        animation.duration = 0.26
-        button.layer?.add(animation, forKey: "mochiDrop")
-    }
-
-    func acknowledge(_ uploads: [RecentUpload]) {
-        guard let latest = uploads.compactMap({ $0.confirmation?.confirmedAt }).max(),
-              latest > latestConfirmation else { return }
-        latestConfirmation = latest
-        pulse()
-    }
-
-    private func checkHover() {
-        guard let tray, let window = button?.window,
-              domain?.account == dragDomain?.account else { dismiss(); return }
-        let point = NSEvent.mouseLocation
-        let inside = tray.frame.insetBy(dx: -5, dy: -5).contains(point) || window.frame.contains(point)
-        // The physical button can be up before AppKit dispatches performDragOperation.
-        if inside && NSEvent.pressedMouseButtons != 0 {
-            lastInside = Date()
-        } else if Date().timeIntervalSince(lastInside) > 0.32 { dismiss() }
-    }
-
-    func dismiss() {
-        monitor?.invalidate()
-        monitor = nil
-        tray?.orderOut(nil)
-        tray = nil
-        dragDomain = nil
-    }
-
-    private func accept(_ sources: [URL], choice: Choice) {
-        guard let expected = dragDomain else { return }
-        let selection = DropSources(sources)
-        dismiss()
-        // Leave the AppKit drag session before showing a panel or asking File Provider for its URL.
-        DispatchQueue.main.async { [weak self] in self?.deliver(selection, choice: choice, expected: expected) }
     }
 
     private func deliver(_ sources: DropSources, choice: Choice, expected: Domain) {

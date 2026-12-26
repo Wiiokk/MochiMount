@@ -5,6 +5,8 @@ import SwiftUI
 final class CacheShelf: ObservableObject {
     enum Action: Equatable { case open, offlineOpen, pin, pinLocal, unpin, evict }
     @Published private(set) var files: [LocalCacheStatus] = []
+    @Published private(set) var readError: String?
+    private var reloadID = UUID()
     @Published private(set) var workingURL: URL?
     @Published private(set) var bytesDone: Int64 = 0
     @Published private(set) var totalBytes: Int64?
@@ -21,6 +23,7 @@ final class CacheShelf: ObservableObject {
         activeDownloadID = nil
         files = []
         indexed = [:]
+        readError = nil
         workingURL = nil
         message = ""
     }
@@ -31,16 +34,19 @@ final class CacheShelf: ObservableObject {
 
     func reload(_ model: CloudModel) async {
         let ticket = generation
+        let request = UUID()
+        reloadID = request
         guard let account = model.savedConnectionID else { reset(); return }
         do {
             let credentials = try model.accessCredentials()
             let stored = try await LocalFileCache.shared.stored(credentials: credentials)
-            guard ticket == generation, account == model.savedConnectionID, !Task.isCancelled else { return }
+            guard request == reloadID, ticket == generation, account == model.savedConnectionID, !Task.isCancelled else { return }
+            readError = nil
             indexed = Dictionary(stored.map { ($0.entry.url, $0) }, uniquingKeysWith: { first, _ in first })
-            files = stored.sorted { $0.lastAccess > $1.lastAccess }
+            files = indexed.values.sorted { $0.lastAccess > $1.lastAccess }
         } catch {
-            guard ticket == generation, account == model.savedConnectionID, !Task.isCancelled else { return }
-            message = error.localizedDescription
+            guard request == reloadID, ticket == generation, account == model.savedConnectionID, !Task.isCancelled else { return }
+            readError = error.localizedDescription
         }
     }
 
@@ -206,7 +212,15 @@ struct OfflineFilesPane: View {
                     .mochiSecondaryControl().help("重新读取本地索引").accessibilityLabel("刷新离线副本")
             }.mochiListToolbar()
             Divider().mochiTrayEdge()
-            if items.isEmpty {
+            if let error = cache.readError, !items.isEmpty {
+                Label("刷新失败，显示上次读取的副本。", systemImage: "exclamationmark.circle")
+                    .font(Workbench.note).foregroundStyle(Workbench.warning).padding(12).help(error)
+            }
+            if let error = cache.readError, items.isEmpty {
+                WorkspacePlaceholder(symbol: "internaldrive", title: "暂时无法读取离线库", detail: error) {
+                    Button("重新读取") { Task { await cache.reload(model) } }.mochiSecondaryControl()
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if items.isEmpty {
                 WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "应用离线库为空") : "连接账号以查看副本",
                                      detail: model.isConfigured ? "在云端文件中选择“保留到应用离线库”，断网后可从这里打开。" : "离线副本按连接账号分开存储。") {
                     if !model.isConfigured { Button("连接管理", action: configure) }
@@ -261,7 +275,7 @@ struct OfflineFilesPane: View {
             CacheOperationBar(cache: cache, workspace: workspace)
             Divider().mochiTrayEdge()
             HStack {
-                Text("\(items.count) 个副本")
+                Text(cache.readError == nil ? "\(items.count) 个副本" : "副本数量待核实")
                 Spacer()
                 Text("临时副本闲置 24 小时后可清理。访达下载由 macOS 单独管理。")
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 7)

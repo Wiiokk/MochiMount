@@ -11,9 +11,46 @@ struct SyncIssue: Identifiable, Equatable {
     var canReveal = false
     var canOpenConflict = false
     var isAuthorization = false
+    var isHistorical = false
     let eventKey: String
     let notificationGroup: String
     let jobID: UUID?
+}
+
+/// A historical note is still visible and searchable. This classification
+/// never changes a receipt, a transfer result, or the user's cleared list.
+struct FinderHistoryCandidate: Hashable {
+    let id: UUID
+    let updated: Date
+    let operation: String
+
+    init?(id: UUID, updated: Date, operation: String?, reason: String, hasContent: Bool,
+          hasSource: Bool, canRetry: Bool, needsReview: Bool, isAuthorization: Bool,
+          repaired: Date?, now: Date) {
+        guard !hasContent, !hasSource, !canRetry, !needsReview,
+              now.timeIntervalSince(updated) >= 86_400, let operation else { return nil }
+        if isAuthorization {
+            guard let repaired, updated <= repaired, repaired <= now else { return nil }
+        }
+        switch operation {
+        case "metadata", "rename": break
+        case "createFolder":
+            // No matching name can prove a directory upload succeeded.
+            guard reason.hasPrefix("目标文件夹中已有同名项目") else { return nil }
+        default: return nil
+        }
+        self.id = id
+        self.updated = updated
+        self.operation = operation
+    }
+
+    var explanation: String {
+        switch operation {
+        case "createFolder": "当时已有同名项目。请核对文件夹内容，仅凭名称无法确认整包上传。"
+        case "rename": "当时未能确认改名结果。请在访达中核对当前名称。"
+        default: "当时未能确认文件信息更新。请在访达中核对标签和其他属性。"
+        }
+    }
 }
 
 struct ClearedSyncIssue: Identifiable, Codable, Equatable {

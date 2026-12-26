@@ -93,6 +93,12 @@ final class NativeProvider: NSObject, NSFileProviderReplicatedExtension, NSFileP
                        request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount:1)
         let task = Task {
+            let account = domain.identifier.rawValue
+            guard ProviderPendingWrites.shared.beginOperation(account) else {
+                completionHandler(nil, nil, NSFileProviderError(.serverUnreachable))
+                return
+            }
+            defer { ProviderPendingWrites.shared.endOperation(account) }
             let known = try? index.cachedEntry(for: itemIdentifier)
             let job = ProviderTransferProgress(domain, known?.entry.name ?? "访达文件", direction: .download, progress: progress,
                 context: .init(itemID: itemIdentifier.rawValue, parentID: known?.parent.rawValue))

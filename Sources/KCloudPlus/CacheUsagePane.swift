@@ -142,7 +142,11 @@ struct CacheStorageBar: View {
                 }
             }
         }
-        .task(id: account) { refresh() }
+        .task(id: account) {
+            workspace.refreshCacheUsage(ifStale: true)
+            workspace.refreshFinderActivity(ifStale: true)
+            workspace.refreshRecentUploadCopies()
+        }
         .onChange(of: finderEnabled) { _, _ in refresh() }
         .onChange(of: workspace.recentUploads.map(\.id)) { _, _ in workspace.refreshRecentUploadCopies() }
         .onChange(of: ready) { _, ids in local.selection.formIntersection(ids) }

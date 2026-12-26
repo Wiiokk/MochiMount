@@ -229,18 +229,19 @@ struct VaultSafetyPanel: View {
 
     var body: some View {
         let hold = state.safetyHold
+        let scoped = hold?.event == .tree
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
                 VaultDial(held: hold != nil || readOnly)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(hold == nil ? (readOnly ? "只读连接" : "访达写入保护") : "访达写入已暂停")
+                    Text(hold == nil ? (readOnly ? "只读连接" : "访达写入保护") : (scoped ? "已拦截文件夹删除" : "访达写入已暂停"))
                         .font(Workbench.title).foregroundStyle(Workbench.ink).accessibilityAddTraits(.isHeader)
                     Text(hold?.reason ?? "覆盖时暂存旧版，回读新版后核对 SHA-256。")
                         .font(Workbench.note).foregroundStyle(hold == nil ? Workbench.stone : Workbench.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if let hold {
-                    Button("复核并恢复…") { review = hold }.buttonStyle(MochiButtonStyle()).disabled(readOnly)
+                    Button(scoped ? "复核删除…" : "复核并恢复…") { review = hold }.buttonStyle(MochiButtonStyle()).disabled(readOnly)
                 } else if !readOnly {
                     Button { action(.init(action: .pauseWrites)) } label: {
                         Label("暂停访达写入", systemImage: "lock")
@@ -253,12 +254,12 @@ struct VaultSafetyPanel: View {
                         .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                 }
                 Text(hold.date.formatted() + (hold.count > 1 ? " · \(hold.count) 项" : "") +
-                     " · 新的访达写入已暂停，进行中的操作仍可能完成。")
+                     (scoped ? " · 已阻止删除，其他文件可继续同步。拖到桌面时，访达可能会要求移除云端原件。" : " · 新的访达写入已暂停，进行中的操作仍可能完成。"))
                     .font(Workbench.note).foregroundStyle(Workbench.warning).fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             DisclosureGroup(isExpanded: $more) {
-                Text("60 秒内删除或覆盖达到 30 个不同路径、变更 8 个扩展名、删除一层内含 30 项以上的目录，或以空文件替换非空文件时，暂停后续访达写入。已经完成的操作不会自动撤回。仅限这台 Mac，无法拦截网页或其他设备。")
+                Text("60 秒内删除或覆盖达到 30 个不同路径、变更 8 个扩展名或以空文件替换非空文件时，暂停后续访达写入。删除直接包含至少 30 项的目录会单独拦截。已经完成的操作不会自动撤回。仅限这台 Mac，无法拦截网页或其他设备。")
                     .font(Workbench.note).foregroundStyle(Workbench.stone).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 5)
             } label: {
@@ -269,18 +270,18 @@ struct VaultSafetyPanel: View {
                     .font(Workbench.note).foregroundStyle(Workbench.stone).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading).mochiPaper(cornerRadius: 16)
-        .alert("恢复这台 Mac 的访达写入？", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } }),
+        .alert(scoped ? "保留云端文件夹？" : "恢复这台 Mac 的访达写入？", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } }),
                presenting: review) { hold in
-            Button("保持暂停", role: .cancel) {}
-            Button("仅恢复写入") { action(.init(action: .resumeWrites, id: hold.id)) }
+            Button(scoped ? "取消" : "保持暂停", role: .cancel) {}
+            Button(scoped ? "保留云端" : "仅恢复写入") { action(.init(action: .resumeWrites, id: hold.id)) }
             if hold.singleException {
-                Button("恢复并允许本次操作", role: .destructive) {
+                Button(scoped ? "允许一次删除" : "恢复并允许本次操作", role: .destructive) {
                     action(.init(action: .resumeWrites, id: hold.id, allowOnce: true))
                 }
             }
         } message: { hold in
             let subject = hold.path.isEmpty ? "" : "“" + hold.path.joined(separator: "/") + "”\n"
-            let reason = hold.singleException
+            let reason = scoped ? "保留云端不会上传桌面文件。仅当你确定要删除时，才允许一次删除，并在 60 秒内从访达重试。" : hold.singleException
                 ? "仅恢复写入会继续拦截此操作。允许本次操作后，可在 60 秒内对同一路径重试一次。"
                 : "恢复后，访达可能继续提交原队列中的任务。请先核对本机与云端的改动。"
             Text(subject + hold.reason + "。\n" + reason)

@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import IOKit.pwr_mgt
 
 enum UploadSourceMode: String, CaseIterable {
     case current = "锁定当前版本", latest = "上传届时版本"
@@ -49,27 +48,20 @@ enum QueueSnapshot {
     static func release(_ id: UUID) { try? FileManager.default.removeItem(at: target(id)) }
 }
 
-/// A single user-selected action per batch. macOS may decline a sleep request.
-@MainActor enum AfterTransfer {
-    static func sleep() {
-        let port = IOPMFindPowerManagement(mach_port_t(MACH_PORT_NULL))
-        let ok = port != 0 && IOPMSleepSystem(port) == kIOReturnSuccess
-        if port != 0 { IOServiceClose(port) }
-        if !ok {
-            let alert = NSAlert()
-            alert.messageText = "macOS 没有接受睡眠请求"
-            alert.informativeText = "传输已经完成。你可以从苹果菜单选择“睡眠”。"
-            alert.runModal()
-        }
-    }
-}
-
 struct QueueMessage: View {
     @ObservedObject var workspace: WorkspaceModel
+    var showFinderWarning = true
     var body: some View {
         let critical = !workspace.persistenceProblem.isEmpty
         let message = critical ? workspace.persistenceProblem : workspace.recoveryNotice
-        if !message.isEmpty {
+        if message.isEmpty && showFinderWarning && workspace.finderStatusStale {
+            HStack(spacing: 10) {
+                Label("暂时无法更新访达进度。保留上次记录，正在自动重试。", systemImage: "clock.arrow.circlepath")
+                    .font(Workbench.note).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("刷新") { workspace.refreshFinderActivity() }.mochiSecondaryControl()
+            }.foregroundStyle(Workbench.warning).padding(12).background(Workbench.warning.opacity(0.08))
+        } else if !message.isEmpty {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: critical ? "exclamationmark.triangle.fill" : "info.circle")
                 Text(message).font(Workbench.note).fixedSize(horizontal: false, vertical: true)

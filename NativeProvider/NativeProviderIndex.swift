@@ -8,6 +8,8 @@ private let sqlTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 /// UUIDs identify provider items. Paths live only in the extension's per-domain SQLite index.
 final class NativeProviderIndex: @unchecked Sendable {
     private static let snapshotLock = NSLock()
+    private let schemaLock = NSLock()
+    private var schemaReady = false
     private let account: String
     private let base: URL?
     init(account: String, base: URL? = nil) { self.account = account; self.base = base }
@@ -17,7 +19,7 @@ final class NativeProviderIndex: @unchecked Sendable {
         return (base ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
             .appendingPathComponent("ProviderIndex", isDirectory: true).appendingPathComponent(name, isDirectory: true)
     }
-    private func database<T>(_ work: (OpaquePointer) throws -> T) throws -> T {
+    private func database<T>(writing: Bool = true, _ work: (OpaquePointer) throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var raw: OpaquePointer?
         let opened = sqlite3_open_v2(directory.appendingPathComponent("index.sqlite").path, &raw,
@@ -26,12 +28,36 @@ final class NativeProviderIndex: @unchecked Sendable {
         defer { sqlite3_close(db) }
         guard opened == SQLITE_OK else { throw storageError }
         sqlite3_busy_timeout(db, 8_000)
-        guard sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,entry TEXT NOT NULL); CREATE TABLE IF NOT EXISTS visited(id TEXT PRIMARY KEY,checked REAL NOT NULL); BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw storageError }
+        // A working-set enumeration can span hundreds of thousands of rows.
+        // Readers use snapshots and never take the only writer reservation.
+        try schemaLock.withLock {
+            guard !schemaReady else { return }
+            guard sqlite3_exec(db, """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,entry TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS visited(id TEXT PRIMARY KEY,checked REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS visited_checked ON visited(checked,id);
+                \(Self.workingSchema)
+                """, nil, nil, nil) == SQLITE_OK else { throw databaseError(db) }
+            schemaReady = true
+        }
+        guard sqlite3_exec(db, writing ? "BEGIN IMMEDIATE" : "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else {
+            throw databaseError(db)
+        }
         do {
             let value = try work(db)
-            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw storageError }
+            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw databaseError(db) }
             return value
         } catch { sqlite3_exec(db, "ROLLBACK", nil, nil, nil); throw error }
+    }
+
+    private func databaseError(_ db: OpaquePointer) -> Error {
+        switch sqlite3_errcode(db) {
+        case SQLITE_BUSY, SQLITE_LOCKED: return NSFileProviderError(.serverUnreachable)
+        case SQLITE_FULL: return CocoaError(.fileWriteOutOfSpace)
+        case SQLITE_CORRUPT, SQLITE_NOTADB: return CocoaError(.fileReadCorruptFile)
+        default: return storageError
+        }
     }
 
     private var storageError: NSError { NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
@@ -39,7 +65,7 @@ final class NativeProviderIndex: @unchecked Sendable {
 
     private func rows(_ db: OpaquePointer, _ sql: String, _ arguments: [String] = []) throws -> [[String]] {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw storageError }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw databaseError(db) }
         defer { sqlite3_finalize(stmt) }
         for (i, value) in arguments.enumerated() {
             guard sqlite3_bind_text(stmt, Int32(i + 1), value, -1, sqlTransient) == SQLITE_OK else { throw storageError }
@@ -49,21 +75,19 @@ final class NativeProviderIndex: @unchecked Sendable {
             switch sqlite3_step(stmt) {
             case SQLITE_DONE: return result
             case SQLITE_ROW:
+                if result.count % 256 == 0 && sqlite3_stmt_readonly(stmt) != 0 { try Task.checkCancellation() }
                 result.append((0..<sqlite3_column_count(stmt)).map { sqlite3_column_text(stmt, $0).map { String(cString: $0) } ?? "" })
-            default: throw storageError
+            default: throw databaseError(db)
             }
         }
     }
 
     private func key(_ url: URL, endpoint: URL) throws -> String {
-        try DAVFiles.validateTarget(url, under: endpoint)
-        func components(_ url: URL) -> [String] {
-            URLComponents(url: url, resolvingAgainstBaseURL: false)!.percentEncodedPath.split(separator: "/").map { String($0).removingPercentEncoding! }
-        }
-        return components(url).dropFirst(components(endpoint).count).joined(separator: "/")
+        try DAVFiles.relativeComponents(of: url, under: endpoint).joined(separator: "/")
     }
+
     private func remote(_ path: String, endpoint: URL) throws -> URL {
-        let url = path.split(separator: "/").reduce(endpoint) { $0.appendingPathComponent(String($1), isDirectory: false) }
+        let url = path.isEmpty ? endpoint : endpoint.appendingPathComponent(path, isDirectory: false)
         try DAVFiles.validateTarget(url, under: endpoint)
         return url
     }
@@ -82,7 +106,7 @@ final class NativeProviderIndex: @unchecked Sendable {
         return value
     }
     func cachedEntry(for identifier: NSFileProviderItemIdentifier) throws -> (parent: NSFileProviderItemIdentifier, entry: DAVEntry)? {
-        try database { db in
+        try database(writing: false) { db in
             guard let row = try rows(db, "SELECT path,entry FROM nodes WHERE id=? AND entry<>''", [identifier.rawValue]).first else {
                 return nil
             }
@@ -93,57 +117,86 @@ final class NativeProviderIndex: @unchecked Sendable {
 
     func isKnownFile(_ id: NSFileProviderItemIdentifier) throws -> Bool {
         guard id != .rootContainer else { return false }
-        return try database { db in
+        return try database(writing: false) { db in
             guard let value = try rows(db, "SELECT entry FROM nodes WHERE id=? AND entry<>''", [id.rawValue]).first?.first else { return false }
             return try !JSONDecoder().decode(DAVEntry.self, from: Data(value.utf8)).isDirectory
         }
     }
     func url(for id: NSFileProviderItemIdentifier, endpoint: URL) throws -> URL {
-        try database { try remote(path($0, id: id), endpoint: endpoint) }
+        try database(writing: false) { try remote(path($0, id: id), endpoint: endpoint) }
     }
 
     /// Match an observed remote listing without enrolling new items in Finder's working set.
     func offlineChildIDs(in directory: URL, parent: NSFileProviderItemIdentifier, endpoint: URL) throws -> [String: NSFileProviderItemIdentifier] {
-        try database { db in
+        try database(writing: false) { db in
             let name = try key(directory, endpoint: endpoint)
             guard try path(db, id: parent) == name else { throw DAVFileError.stale }
             let prefix = name.isEmpty ? "" : name + "/"
             let result = try rows(db, """
                 SELECT substr(path,length(?)+1),id FROM nodes
-                WHERE entry<>'' AND substr(path,1,length(?))=? AND instr(substr(path,length(?)+1),'/')=0
-                """, [prefix, prefix, prefix, prefix])
+                WHERE entry<>'' AND path>=? AND path<? AND instr(substr(path,length(?)+1),'/')=0
+                """, [prefix, prefix, name.isEmpty ? "\u{10ffff}\u{10ffff}" : name + "0", prefix])
             return Dictionary(result.map { ($0[0], NSFileProviderItemIdentifier($0[1])) }, uniquingKeysWith: { a, _ in a })
         }
     }
 
-    func remember(_ entries: [DAVEntry], endpoint: URL, completeDirectory: URL? = nil) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
-        try database { db in
+    func remember(_ entries: [DAVEntry], endpoint: URL, completeDirectory: URL? = nil,
+                  expecting listing: DirectoryRead? = nil) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
+        // Validate/encode outside the writer lock. A successful 207 can still
+        // contain errors, siblings, or a duplicate path. Never publish a subset.
+        let directoryPath = try completeDirectory.map { try key($0, endpoint: endpoint) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var seen = Set<String>()
+        let prepared = try entries.compactMap { entry -> (String, String, DAVEntry)? in
+            try Task.checkCancellation()
+            let p = try key(entry.url, endpoint: endpoint)
+            if let directoryPath {
+                guard !p.isEmpty, seen.insert(p).inserted,
+                      p.split(separator: "/").dropLast().joined(separator: "/").utf8.elementsEqual(directoryPath.utf8)
+                else { throw DAVFileError.malformed }
+            }
+            guard !p.isEmpty else { return nil }
+            return (p, String(decoding: try encoder.encode(entry), as: UTF8.self), entry)
+        }
+        return try database { db in
+            if let listing {
+                guard let directoryPath, directoryPath.utf8.elementsEqual(listing.path.utf8),
+                      try stillCurrent(db, listing) else { throw DAVFileError.stale }
+            }
             var result: [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] = []
-            var seen = Set<String>()
             var parents: [String: NSFileProviderItemIdentifier] = ["": .rootContainer]
-            for entry in entries {
+            let decoder = JSONDecoder()
+            for (p, json, entry) in prepared {
                 try Task.checkCancellation()
-                let p = try key(entry.url, endpoint: endpoint)
-                guard !p.isEmpty else { continue }
-                seen.insert(p)
-                let json = String(decoding: try JSONEncoder().encode(entry), as: UTF8.self)
-                guard let value = try rows(db, "INSERT INTO nodes(id,path,entry) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry RETURNING id",
-                                           [UUID().uuidString, p, json]).first?.first else { throw storageError }
+                let value: String
+                if let old = try rows(db, "SELECT id,entry FROM nodes WHERE path=?", [p]).first {
+                    value = old[0]
+                    // Older builds wrote JSON without sorted keys. Don't mark the
+                    // entire disk dirty on the first few polls after upgrading.
+                    if old[1] != json && (try? decoder.decode(DAVEntry.self, from: Data(old[1].utf8))) != entry {
+                        _ = try rows(db, "UPDATE nodes SET entry=? WHERE id=?", [json, value])
+                    }
+                } else {
+                    value = UUID().uuidString
+                    _ = try rows(db, "INSERT INTO nodes(id,path,entry) VALUES(?,?,?)", [value, p, json])
+                }
                 let parent = p.split(separator: "/").dropLast().joined(separator: "/")
                 let parentID = try parents[parent] ?? id(db, path: parent)
                 parents[parent] = parentID
                 result.append((.init(value), parentID, entry))
             }
-            if let dir = completeDirectory {
-                let parent = try key(dir, endpoint:endpoint)
+            if let parent = directoryPath {
                 let directoryID = try id(db, path: parent).rawValue
                 _ = try rows(db, "INSERT INTO visited(id,checked) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked",
                              [directoryID, String(Date().timeIntervalSince1970)])
                 let prefix = parent.isEmpty ? "" : parent + "/"
-                let children = try rows(db, "SELECT path FROM nodes WHERE entry<>'' AND substr(path,1,length(?))=? AND instr(substr(path,length(?)+1),'/')=0", [prefix,prefix,prefix])
-                for child in children.map({ $0[0] }) where !seen.contains(child) {
+                let children = try rows(db, "SELECT path FROM nodes WHERE entry<>'' AND path>=? AND path<? AND instr(substr(path,length(?)+1),'/')=0", [prefix, parent.isEmpty ? "\u{10ffff}\u{10ffff}" : parent + "0", prefix])
+                let exact = Set(seen.map { Data($0.utf8) })
+                for child in children.map({ $0[0] }) where !exact.contains(Data(child.utf8)) {
+                    try Task.checkCancellation()
                     // Keep stable IDs through transient, eventually consistent omissions.
-                    _ = try rows(db, "UPDATE nodes SET entry='' WHERE path=? OR substr(path,1,length(?))=?", [child,child+"/",child+"/"])
+                    _ = try rows(db, "UPDATE nodes SET entry='' WHERE entry<>'' AND (path=? OR (path>=? AND path<?))", [child,child+"/",child+"0"])
                 }
             }
             return result
@@ -182,7 +235,7 @@ final class NativeProviderIndex: @unchecked Sendable {
     }
 
     func ancestors(of identifier: NSFileProviderItemIdentifier) throws -> [NSFileProviderItemIdentifier] {
-        try database { db in
+        try database(writing: false) { db in
             var p = try path(db,id:identifier)
             var chain = [identifier]
             while !p.isEmpty {
@@ -196,7 +249,7 @@ final class NativeProviderIndex: @unchecked Sendable {
     /// A DAV child can appear before its Finder ID is published. Look it up
     /// by the current root, never allocate a synthetic ID or follow a stale path.
     func offlineIDs(root: NSFileProviderItemIdentifier, relative: [String]) throws -> [String: NSFileProviderItemIdentifier] {
-        try database { db in
+        try database(writing: false) { db in
             let base = try path(db, id: root)
             guard !base.isEmpty else { throw DAVFileError.invalidPath }
             var found: [String: NSFileProviderItemIdentifier] = [:]
@@ -218,7 +271,7 @@ final class NativeProviderIndex: @unchecked Sendable {
     /// Keyset pagination avoids loading the entire working set and releases SQLite
     /// between pages, so a user search never holds a transaction while calling XPC.
     func searchPage(after path: String, limit: Int = 256) throws -> [(String, String, DAVEntry)] {
-        try database { db in
+        try database(writing: false) { db in
             let page = try rows(db, "SELECT id,path,entry FROM nodes WHERE entry<>'' AND path>? ORDER BY path LIMIT ?",
                                 [path, String(min(512, max(1, limit)))])
             return try page.map { row in
@@ -229,20 +282,24 @@ final class NativeProviderIndex: @unchecked Sendable {
     }
 
     func known(endpoint: URL) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
-        try database { db in
-            let all = try rows(db,"SELECT id,path,entry FROM nodes WHERE entry<>''")
-            let ids = Dictionary(uniqueKeysWithValues: all.map { ($0[1], NSFileProviderItemIdentifier($0[0])) })
-            return try all.compactMap { row in
-                try Task.checkCancellation()
-                let stored = try JSONDecoder().decode(DAVEntry.self, from: Data(row[2].utf8))
-                let p = row[1].split(separator:"/")
-                guard let last = p.last else { return nil }
-                let entry = DAVEntry(url: try remote(row[1],endpoint:endpoint), name:String(last), isDirectory:stored.isDirectory,
-                                     size:stored.size, createdAt:stored.createdAt, modifiedAt:stored.modifiedAt, etag:stored.etag)
-                let parent = p.dropLast().joined(separator: "/")
-                guard let parentID = parent.isEmpty ? .rootContainer : ids[parent] else { return nil }
-                return (.init(row[0]), parentID, entry)
-            }
+        let all = try database(writing: false) { db in
+            try rows(db,"SELECT id,path,entry FROM nodes WHERE entry<>''")
+        }
+        // Release SQLite before URL validation and JSON decoding. Distinct
+        // byte paths may compare equal as Swift Strings (NFD/NFC).
+        let ids = Dictionary(all.map { (Data($0[1].utf8), NSFileProviderItemIdentifier($0[0])) },
+                             uniquingKeysWith: { first, _ in first })
+        let decoder = JSONDecoder()
+        return try all.compactMap { row in
+            try Task.checkCancellation()
+            let stored = try decoder.decode(DAVEntry.self, from: Data(row[2].utf8))
+            let p = row[1].split(separator:"/")
+            guard let last = p.last else { return nil }
+            let entry = DAVEntry(url: try remote(row[1],endpoint:endpoint), name:String(last), isDirectory:stored.isDirectory,
+                                 size:stored.size, createdAt:stored.createdAt, modifiedAt:stored.modifiedAt, etag:stored.etag)
+            let parent = p.dropLast().joined(separator: "/")
+            guard let parentID = parent.isEmpty ? .rootContainer : ids[Data(parent.utf8)] else { return nil }
+            return (.init(row[0]), parentID, entry)
         }
     }
 
@@ -372,25 +429,25 @@ final class NativeProviderIndex: @unchecked Sendable {
         try database { db in
             let old = try path(db,id:id)
             let new = try key(url,endpoint:endpoint)
-            guard !old.isEmpty, !new.isEmpty, old != new, !new.hasPrefix(old + "/") else { throw DAVFileError.invalidPath }
-            _ = try rows(db,"DELETE FROM nodes WHERE path=? OR substr(path,1,length(?))=?",[new,new+"/",new+"/"])
+            guard !old.isEmpty, !new.isEmpty, old != new, !new.hasPrefix(old + "/"), !old.hasPrefix(new + "/") else { throw DAVFileError.invalidPath }
+            _ = try rows(db,"DELETE FROM nodes WHERE path=? OR (path>=? AND path<?)",[new,new+"/",new+"0"])
             try verificationTables(db)
             let date = String(Date().timeIntervalSince1970)
             _ = try rows(db, """
                 INSERT INTO uploadIdentity(nodeID,originalPath,firstMove,lastMove)
-                SELECT id,path,?,? FROM nodes WHERE path=? OR substr(path,1,length(?))=?
+                SELECT id,path,?,? FROM nodes WHERE path=? OR (path>=? AND path<?)
                 ON CONFLICT(nodeID) DO UPDATE SET originalPath=coalesce(originalPath,excluded.originalPath),
                     firstMove=coalesce(firstMove,excluded.firstMove), lastMove=excluded.lastMove
-                """, [date,date,old,old+"/",old+"/"])
-            _ = try rows(db,"UPDATE nodes SET path=? || substr(path,length(?)+1) WHERE path=? OR substr(path,1,length(?))=?",
-                         [new,old,old,old+"/",old+"/"])
+                """, [date,date,old,old+"/",old+"0"])
+            _ = try rows(db,"UPDATE nodes SET path=? || substr(path,length(?)+1) WHERE path=? OR (path>=? AND path<?)",
+                         [new,old,old,old+"/",old+"0"])
         }
     }
     func forget(_ id: NSFileProviderItemIdentifier) throws {
         try database { db in
             let old = try path(db,id:id)
             guard !old.isEmpty else { throw DAVFileError.invalidPath }
-            _ = try rows(db,"DELETE FROM nodes WHERE path=? OR substr(path,1,length(?))=?",[old,old+"/",old+"/"])
+            _ = try rows(db,"DELETE FROM nodes WHERE path=? OR (path>=? AND path<?)",[old,old+"/",old+"0"])
         }
     }
 
@@ -406,10 +463,11 @@ final class NativeProviderIndex: @unchecked Sendable {
         let dest = dir.appendingPathComponent(name)
         let current = dir.appendingPathComponent("latest")
         let digest = Data(name.utf8)
-        if FileManager.default.fileExists(atPath: dest.path), (try? Data(contentsOf: current)) == digest {
-            return NSFileProviderSyncAnchor(digest)
-        }
-        if !FileManager.default.fileExists(atPath:dest.path) {
+        // Rebuild damaged files even if their name and the latest pointer
+        // still match the current version map.
+        let intact = (try? unpackSnapshot(at: dest)) == data
+        if intact, (try? Data(contentsOf: current)) == digest { return NSFileProviderSyncAnchor(digest) }
+        if !intact {
             let stored = data.count > 64 * 1024 ? Data("KCS1".utf8) + (try (data as NSData).compressed(using: .lzfse) as Data) : data
             try stored.write(to: dest, options: .atomic)
         }
@@ -422,6 +480,22 @@ final class NativeProviderIndex: @unchecked Sendable {
         for stale in old.dropFirst(6) { try? FileManager.default.removeItem(at:stale) }
         return NSFileProviderSyncAnchor(Data(name.utf8))
     }
+    private func unpackSnapshot(at file: URL) throws -> Data {
+        let stored = try Data(contentsOf: file)
+        guard stored.starts(with: Data("KCS1".utf8)) else { return stored }
+        return try (Data(stored.dropFirst(4)) as NSData).decompressed(using: .lzfse) as Data
+    }
+
+    // A damaged/missing compressed baseline must invalidate the shortcut too.
+    // Hashing the on-disk data does not require decoding every node.
+    private func snapshotStamp(_ anchor: NSFileProviderSyncAnchor) -> String? {
+        guard anchor.rawValue.count == 64, let key = String(data: anchor.rawValue, encoding: .ascii),
+              key.allSatisfy(\.isHexDigit),
+              let data = try? Data(contentsOf: snapshotDirectory(.workingSet).appendingPathComponent(key))
+        else { return nil }
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
     private func snapshotDirectory(_ scope: NSFileProviderItemIdentifier) -> URL {
         let key = SHA256.hash(data:Data(scope.rawValue.utf8)).map{String(format:"%02x",$0)}.joined()
         return directory.appendingPathComponent("Snapshots/" + key, isDirectory:true)
@@ -453,17 +527,167 @@ final class NativeProviderIndex: @unchecked Sendable {
     func snapshot(_ anchor: NSFileProviderSyncAnchor, in scope: NSFileProviderItemIdentifier) throws -> [String:String] {
         if anchor.rawValue.isEmpty { return [:] }
         let name = String(decoding:anchor.rawValue,as:UTF8.self)
-        guard name.count == 64, name.allSatisfy(\.isHexDigit),
-              let stored = try? Data(contentsOf:snapshotDirectory(scope).appendingPathComponent(name)) else { throw NSFileProviderError(.syncAnchorExpired) }
-        let data: Data
-        if stored.starts(with: Data("KCS1".utf8)) {
-            guard let plain = try? (Data(stored.dropFirst(4)) as NSData).decompressed(using: .lzfse) else {
-                throw NSFileProviderError(.syncAnchorExpired)
-            }
-            data = plain as Data
-        } else { data = stored }
-        guard let result = try? JSONDecoder().decode([String:String].self, from: data) else { throw NSFileProviderError(.syncAnchorExpired) }
+        guard name.utf8.count == 64, name.allSatisfy(\.isHexDigit),
+              let data = try? unpackSnapshot(at: snapshotDirectory(scope).appendingPathComponent(name))
+        else { throw NSFileProviderError(.syncAnchorExpired) }
+        guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == name,
+              let result = try? JSONDecoder().decode([String:String].self, from: data) else { throw NSFileProviderError(.syncAnchorExpired) }
         protect(anchor, in: scope)
         return result
+    }
+}
+
+// The journal is bounded and advisory. Triggers run inside the same transaction as
+// every writer, including a second extension instance or an older app build.
+// A gap, changed environment or old Finder anchor always takes the full path.
+extension NativeProviderIndex {
+    private static let workingSchema = """
+        CREATE TABLE IF NOT EXISTS working_events(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL, prior TEXT, path TEXT);
+        CREATE TABLE IF NOT EXISTS working_base(
+            slot INTEGER PRIMARY KEY, seq INTEGER NOT NULL, anchor TEXT NOT NULL, context TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS working_insert AFTER INSERT ON nodes BEGIN
+            INSERT INTO working_events(item,path) VALUES(NEW.id,NEW.path);
+        END;
+        CREATE TRIGGER IF NOT EXISTS working_update AFTER UPDATE ON nodes
+        WHEN OLD.path IS NOT NEW.path OR OLD.entry IS NOT NEW.entry BEGIN
+            INSERT INTO working_events(item,prior,path) VALUES(NEW.id,OLD.path,NEW.path);
+        END;
+        CREATE TRIGGER IF NOT EXISTS working_delete AFTER DELETE ON nodes BEGIN
+            INSERT INTO working_events(item,prior) VALUES(OLD.id,OLD.path);
+        END;
+        CREATE TRIGGER IF NOT EXISTS working_bound AFTER INSERT ON working_events
+        WHEN NEW.seq % 1024 = 0 BEGIN
+            DELETE FROM working_events WHERE seq<=NEW.seq-4096;
+        END;
+        """
+
+    private func revision(_ db: OpaquePointer) throws -> Int64 {
+        guard let value = try rows(db, "SELECT coalesce(max(seq),0) FROM working_events").first?.first,
+              let result = Int64(value) else { throw storageError }
+        return result
+    }
+
+    struct DirectoryRead {
+        let id: NSFileProviderItemIdentifier
+        let path: String
+        fileprivate let revision: Int64
+    }
+
+    func beginListing(_ id: NSFileProviderItemIdentifier, at url: URL, endpoint: URL) throws -> DirectoryRead {
+        let expected = try key(url, endpoint: endpoint)
+        return try database(writing: false) { db in
+            let current = try path(db, id: id)
+            guard current.utf8.elementsEqual(expected.utf8) else { throw DAVFileError.stale }
+            return DirectoryRead(id: id, path: current, revision: try revision(db))
+        }
+    }
+
+    /// A single 404/410 for a visited folder is not proof that every
+    /// descendant is gone. Re-list its parent first. A complete listing can
+    /// tombstone entries while keeping their identifiers for reappearance.
+    func confirmMissingFolder(_ listing: DirectoryRead) throws {
+        guard !listing.path.isEmpty else { return }
+        try database { db in
+            guard try stillCurrent(db, listing) else { throw DAVFileError.stale }
+            let parentPath = listing.path.split(separator: "/").dropLast().joined(separator: "/")
+            let parent = try id(db, path: parentPath)
+            _ = try rows(db, "INSERT OR REPLACE INTO visited(id,checked) VALUES(?,0)", [parent.rawValue])
+        }
+    }
+
+    private func stillCurrent(_ db: OpaquePointer, _ listing: DirectoryRead) throws -> Bool {
+        guard try path(db, id: listing.id).utf8.elementsEqual(listing.path.utf8) else { return false }
+        let latest = try revision(db)
+        guard latest != listing.revision else { return true }
+        guard latest > listing.revision, latest - listing.revision <= 4096 else { return false }
+        let events = try rows(db, "SELECT prior,path FROM working_events WHERE seq>?", [String(listing.revision)])
+        guard events.count == latest - listing.revision else { return false }
+        // Any intervening change in this subtree can make a listing destructive,
+        // including an upload into a folder missing from the stale response.
+        return !events.contains { paths in
+            paths.contains { value in
+                !value.isEmpty && (listing.path.isEmpty || value == listing.path ||
+                    value.hasPrefix(listing.path + "/") || listing.path.hasPrefix(value + "/"))
+            }
+        }
+    }
+
+    struct WorkingRead {
+        // nil means a complete comparison. An empty list is a verified unchanged poll.
+        let changed: [String]?
+        fileprivate let revision: Int64
+        fileprivate let context: String
+    }
+
+    func beginWorkingRead(from anchor: NSFileProviderSyncAnchor, context: String, vault: String? = nil) throws -> WorkingRead {
+        try database(writing: false) { db in
+            let head = try revision(db)
+            // An indexed recovery area has a server-owned visibility marker. Its
+            // availability can change without any local mutation.
+            if let vault, try !rows(db, "SELECT 1 FROM nodes WHERE entry<>'' AND (path=? OR (path>=? AND path<?)) LIMIT 1",
+                                   [vault,vault+"/",vault+"0"]).isEmpty {
+                return WorkingRead(changed: nil, revision: head, context: "")
+            }
+            let fallback = WorkingRead(changed: nil, revision: head, context: context)
+            guard !context.isEmpty, anchor.rawValue.count == 64,
+                  let row = try rows(db, "SELECT seq,anchor,context FROM working_base WHERE slot=1").first,
+                  let seq = Int64(row[0]), seq >= 0, seq <= head, head - seq <= 4096,
+                  Data(row[1].utf8) == anchor.rawValue, let stamp = snapshotStamp(anchor),
+                  row[2] == context + "." + stamp
+            else { return fallback }
+            let events = try rows(db, "SELECT item FROM working_events WHERE seq>?", [row[0]])
+            guard events.count == head - seq else { return fallback }
+            let ids = Set(events.map { $0[0] })
+            guard ids.count <= 512 else { return fallback }
+            return WorkingRead(changed: ids.sorted(), revision: head, context: context)
+        }
+    }
+
+    func finishWorkingRead(_ read: WorkingRead, anchor: NSFileProviderSyncAnchor) throws {
+        guard !read.context.isEmpty, let stamp = snapshotStamp(anchor) else { return }
+        try database { db in
+            // A concurrent write is never acknowledged by an older computation.
+            guard try revision(db) == read.revision else { return }
+            _ = try rows(db, "INSERT OR REPLACE INTO working_base(slot,seq,anchor,context) VALUES(1,?,?,?)",
+                         [String(read.revision), String(decoding: anchor.rawValue, as: UTF8.self), read.context + "." + stamp])
+        }
+    }
+
+    typealias Node = (NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)
+
+    /// Return current, not originally cached, paths after folder moves. An unseen
+    /// directory can make previously orphaned descendants visible, so reconcile
+    /// topology changes with the full snapshot rather than guessing membership.
+    func changedNodes(_ read: WorkingRead, endpoint: URL, previous: [String:String]) throws -> [Node]? {
+        guard let changed = read.changed else { return nil }
+        return try database(writing: false) { db in
+            guard try revision(db) == read.revision else { return nil }
+            var result: [Node] = []
+            let decoder = JSONDecoder()
+            for id in changed {
+                try Task.checkCancellation()
+                guard let row = try rows(db, "SELECT path,entry FROM nodes WHERE id=? AND entry<>''", [id]).first else { continue }
+                let path = row[0]
+                let parts = path.split(separator: "/")
+                guard let name = parts.last else { return nil }
+                let parent = parts.dropLast().joined(separator: "/")
+                let parentID: NSFileProviderItemIdentifier
+                if parent.isEmpty { parentID = .rootContainer }
+                else {
+                    guard let value = try rows(db, "SELECT id FROM nodes WHERE path=? AND entry<>''", [parent]).first?.first else { return nil }
+                    parentID = .init(value)
+                }
+                let stored = try decoder.decode(DAVEntry.self, from: Data(row[1].utf8))
+                if stored.isDirectory, previous[id] == nil,
+                   try !rows(db, "SELECT 1 FROM nodes WHERE path>=? AND path<? AND entry<>'' LIMIT 1", [path+"/",path+"0"]).isEmpty {
+                    return nil
+                }
+                let entry = DAVEntry(url: try remote(path, endpoint: endpoint), name: String(name), isDirectory: stored.isDirectory,
+                                     size: stored.size, createdAt: stored.createdAt, modifiedAt: stored.modifiedAt, etag: stored.etag)
+                result.append((.init(id), parentID, entry))
+            }
+            return result
+        }
     }
 }

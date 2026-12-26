@@ -254,6 +254,7 @@ enum ProviderDAVWrites {
     }
 
     static func delete(_ original: DAVEntry, recursive: Bool, _ c: DAVAccessCredentials,
+                       validateParked: @escaping @Sendable (DAVEntry) async throws -> Void = { _ in },
                        beforeCommit: @escaping @Sendable () throws -> Void = {},
                        recovery: @escaping @Sendable (String) -> Void = { _ in }) async throws {
         // Directory DELETE is recursive on WebDAV, including if another device created a child.
@@ -272,6 +273,7 @@ enum ProviderDAVWrites {
             recovery("若删除中断，请在原目录检查“" + slot.lastPathComponent + "”。")
             let parked = try await park(original, at: slot, baseline: baseline, c)
             do {
+                try await validateParked(parked)
                 try await removeUnchanged(parked, c, requireEmpty: parked.isDirectory && !recursive,
                                           beforeDelete: {
                                               try beforeCommit()

@@ -1,5 +1,6 @@
 import FileProvider
 import Foundation
+import CryptoKit
 
 final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
     let provider: NativeProvider
@@ -43,37 +44,44 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
         lock.unlock()
     }
     private func finished(_ id: UUID) {lock.lock(); tasks.removeValue(forKey:id); lock.unlock()}
-    private func fetch(refreshWorkingSet: Bool = false) async throws -> [ProviderItem] {
+    private func refreshWorkingSet(_ c: DAVAccessCredentials) async throws {
+        let due = try provider.index.dueDirectories(endpoint: c.endpoint, preferred: activeFolders())
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (id, directory) in due {
+                group.addTask { [provider] in
+                    do {
+                        let ticket = try provider.index.beginListing(id, at: directory, endpoint: c.endpoint)
+                        let entries: [DAVEntry]
+                        do {
+                            entries = try await DAVFiles.list(endpoint: c.endpoint, username: c.username,
+                                password: c.password, directory: directory, timeout: 12, requireComplete: true)
+                        } catch DAVProbeError.http(let status) where (status == 404 || status == 410) && id != .rootContainer {
+                            // Never purge a stale path that was moved or written during the request.
+                            try Task.checkCancellation()
+                            try provider.index.confirmMissingFolder(ticket)
+                            return
+                        }
+                        try Task.checkCancellation()
+                        let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
+                        _ = try provider.index.remember(visible, endpoint: c.endpoint, completeDirectory: directory, expecting: ticket)
+                    } catch DAVProbeError.http(401) { throw NSFileProviderError(.notAuthenticated) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch {
+                        // Keep the last complete listing for an unavailable or changing folder.
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    private func fetch() async throws -> [ProviderItem] {
         try Task.checkCancellation()
         if container == .trashContainer {return []}
         let c = try provider.credentials()
         let readOnly = try provider.isReadOnly()
         let nodes: [(NSFileProviderItemIdentifier,NSFileProviderItemIdentifier,DAVEntry)]
         if container == .workingSet {
-            if refreshWorkingSet {
-                let due = try provider.index.dueDirectories(endpoint: c.endpoint, preferred: activeFolders())
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    for (id, directory) in due {
-                        group.addTask { [provider] in
-                            do {
-                                let entries = try await DAVFiles.list(endpoint: c.endpoint, username: c.username,
-                                    password: c.password, directory: directory, timeout: 12)
-                                try Task.checkCancellation()
-                                let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
-                                _ = try provider.index.remember(visible, endpoint: c.endpoint, completeDirectory: directory)
-                            } catch DAVProbeError.http(let status) where (status == 404 || status == 410) && id != .rootContainer {
-                                try provider.index.forget(id)
-                            } catch DAVProbeError.http(401) { throw NSFileProviderError(.notAuthenticated) }
-                            catch is CancellationError { throw CancellationError() }
-                            catch {
-                                // Keep the last complete snapshot of an unavailable folder. Other
-                                // previously visited folders can continue synchronizing independently.
-                            }
-                        }
-                    }
-                    try await group.waitForAll()
-                }
-            }
             nodes = try await ProtectedTrash(c).visible(provider.index.known(endpoint: c.endpoint), url: { $0.2.url })
         } else {
             let directory = try provider.url(for:container,using:c)
@@ -81,11 +89,30 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 guard let e = try await DAVFiles.metadata(at: directory, credentials: c) else { return [] }
                 return [try provider.item(e, using: c)]
             }
-            let entries = try await DAVFiles.list(endpoint:c.endpoint,username:c.username,password:c.password,directory:directory)
-            try Task.checkCancellation()
-            let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
-            nodes = try provider.index.remember(visible,endpoint:c.endpoint,completeDirectory:directory)
+            do {
+                nodes = try await list(directory, using: c)
+            } catch DAVFileError.stale {
+                // A Finder upload or rename won the race. Resolve by identifier
+                // and retry once. A second race is a temporary failure.
+                try Task.checkCancellation()
+                let current = try provider.url(for: container, using: c)
+                do { nodes = try await list(current, using: c) }
+                catch DAVFileError.stale { throw NSFileProviderError(.serverUnreachable) }
+            }
         }
+        return try materialize(nodes, readOnly: readOnly, includeRoot: container == .workingSet)
+    }
+
+    private func list(_ directory: URL, using c: DAVAccessCredentials) async throws -> [NativeProviderIndex.Node] {
+        let ticket = try provider.index.beginListing(container, at: directory, endpoint: c.endpoint)
+        let entries = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password,
+                                              directory: directory, requireComplete: true)
+        try Task.checkCancellation()
+        let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
+        return try provider.index.remember(visible, endpoint: c.endpoint, completeDirectory: directory, expecting: ticket)
+    }
+
+    private func materialize(_ nodes: [NativeProviderIndex.Node], readOnly: Bool, includeRoot: Bool) throws -> [ProviderItem] {
         let many = nodes.count > 24
         let files = many ? try ProviderLocalMetadata.storedFiles(in: provider.domain) : []
         let pins = many ? NativeRetentionStore(account: provider.domain.identifier.rawValue).pinnedIdentifiers() : []
@@ -95,7 +122,7 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
             return try ProviderItem(id: id, parent: parent, entry: entry, domain: provider.domain, readOnly: readOnly,
                                     cachedLocal: local, cachedPinned: many ? pins.contains(id.rawValue) : nil)
         }
-        if container == .workingSet { items.append(try provider.root()) }
+        if includeRoot { items.append(try provider.root()) }
         return items
     }
 
@@ -143,6 +170,91 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
         completionHandler(provider.index.latest(container))
     }
 
+    // These inputs are kept outside SQLite. Check them before reusing any
+    // baseline, including after a restart or a timed pin expiring in sleep.
+    private func workingContext(_ login: DAVAccessCredentials, readOnly: Bool, vault: String?) throws -> String {
+        let account = provider.domain.identifier.rawValue
+        let pins = try NativeRetentionStore(account: account).readinessPins(includeFiles: true)
+        let folder = try ProviderStorage.directory(provider.domain)
+        var digest = SHA256()
+        func add(_ value: String) { digest.update(data: Data(value.utf8)); digest.update(data: Data([0])) }
+        add("working-set/1")
+        add(login.endpoint.absoluteString)
+        add(account)
+        add(String(readOnly))
+        add(vault ?? "")
+        for pin in pins.sorted(by: { $0.identifier < $1.identifier }) {
+            add(pin.identifier)
+            add(String(pin.pinned))
+            add(pin.keepUntil.map { String($0.timeIntervalSince1970) } ?? "")
+        }
+        for name in try ProviderLocalMetadata.storedFiles(in: provider.domain).sorted() {
+            try Task.checkCancellation()
+            add(name)
+            let data = try Data(contentsOf: folder.appendingPathComponent(name))
+            digest.update(data: Data(SHA256.hash(data: data)))
+        }
+        return Data(digest.finalize()).base64EncodedString()
+    }
+
+    private func changes(from anchor: NSFileProviderSyncAnchor, limit: Int) async throws -> ProviderPages.Page {
+        let index = provider.index
+        var tracking: NativeProviderIndex.WorkingRead?
+        var credentials: DAVAccessCredentials?
+        var context = ""
+        var readOnly = true
+        if container == .workingSet {
+            let login = try provider.credentials()
+            credentials = login
+            // A local fast path must not skip the remote rotation.
+            try await refreshWorkingSet(login)
+            try Task.checkCancellation()
+            readOnly = try provider.isReadOnly()
+            let vault = try ProtectedTrash(login).ownedVaultName()
+            // Ancillary metadata may change while listed. Fall back to the
+            // regular comparison instead of blocking the entire working set.
+            context = (try? workingContext(login, readOnly: readOnly, vault: vault)) ?? ""
+            try Task.checkCancellation()
+            let current = try index.beginWorkingRead(from: anchor, context: context, vault: vault)
+            if current.changed?.isEmpty == true {
+                return ProviderPages.Page(rows: [], next: nil, anchor: anchor.rawValue)
+            }
+            tracking = current
+        }
+        let before = try index.snapshot(anchor, in: container)
+        let items: [ProviderItem]
+        var after: [String:String]
+        if let tracking, let login = credentials, let changed = tracking.changed,
+           let nodes = try index.changedNodes(tracking, endpoint: login.endpoint, previous: before) {
+            items = try materialize(nodes, readOnly: readOnly, includeRoot: false)
+            after = before
+            for id in changed { after.removeValue(forKey: id) }
+            after.merge(versions(items)) { _, current in current }
+        } else {
+            items = try await fetch()
+            after = versions(items)
+        }
+        try Task.checkCancellation()
+        let removed = before.keys.filter { after[$0] == nil }.sorted().map(ProviderPages.Row.init(deleted:))
+        let changed = items.filter { before[$0.itemIdentifier.rawValue] != after[$0.itemIdentifier.rawValue] }
+        let final: NSFileProviderSyncAnchor
+        if !anchor.rawValue.isEmpty && removed.isEmpty && changed.isEmpty && index.latest(container) == anchor {
+            final = anchor
+        } else {
+            final = try index.saveSnapshot(after, in: container)
+        }
+        let page = try pages.start(rows: removed + changed.map(ProviderPages.Row.init), kind: .changes,
+                                   limit: limit, anchor: final.rawValue)
+        if let tracking, let login = credentials {
+            let vault = try ProtectedTrash(login).ownedVaultName()
+            try Task.checkCancellation()
+            if !context.isEmpty, (try? workingContext(login, readOnly: provider.isReadOnly(), vault: vault)) == context {
+                try index.finishWorkingRead(tracking, anchor: final)
+            }
+        }
+        return page
+    }
+
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         run { [self] in
             do {
@@ -151,14 +263,7 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 if ProviderPages.isContinuation(anchor.rawValue) {
                     slice = try pages.resume(anchor.rawValue, kind: .changes)
                 } else {
-                    let before = try provider.index.snapshot(anchor, in: container)
-                    let items = try await fetch(refreshWorkingSet: true)
-                    let after = versions(items)
-                    let removed = before.keys.filter { after[$0] == nil }.sorted().map(ProviderPages.Row.init(deleted:))
-                    let changed = items.filter { before[$0.itemIdentifier.rawValue] != after[$0.itemIdentifier.rawValue] }
-                    let final = try provider.index.saveSnapshot(after, in: container)
-                    slice = try pages.start(rows: removed + changed.map(ProviderPages.Row.init), kind: .changes,
-                                            limit: observer.suggestedBatchSize ?? 128, anchor: final.rawValue)
+                    slice = try await changes(from: anchor, limit: observer.suggestedBatchSize ?? 128)
                 }
                 let removed = slice.rows.filter { $0.entry == nil }.map { NSFileProviderItemIdentifier($0.id) }
                 let updated = try slice.rows.compactMap { try $0.item(in: provider.domain) }

@@ -36,6 +36,7 @@ struct FinderSafetyHold: Codable, Identifiable, Sendable {
     let path: [String]
     let count: Int
     var reason: String { event.rawValue }
+    var pausesAllWrites: Bool { event != .tree }
     var singleException: Bool { event == .empty || event == .tree }
 }
 
@@ -92,6 +93,10 @@ struct FinderTrashSnapshot: Codable, Sendable {
     var journal: Data?
     var progress: FinderTrashProgress?
     var safetyHold: FinderSafetyHold?
+    var globalWriteHold: FinderSafetyHold? {
+        guard let hold = safetyHold, hold.pausesAllWrites else { return nil }
+        return hold
+    }
     var latest: FinderTrashItem? { items.first { $0.isVersion != true && $0.ready && $0.expires > Date() } }
 
     func versionRule(for path: [String]) -> FinderTrashFolder? {

@@ -80,18 +80,25 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         let quietLogin = LoginLaunchContext.currentIsLoginItem && LoginWindowPreference.isEnabled()
         workspace.installIssueNotifications(openBatch: { [weak self] in self?.show("transfers") }) { [weak self] in self?.show("issues") }
         maintenance = Task {
+            // Let startup, authorization, and any pending Finder writes settle
+            // before asking macOS to reclaim downloaded copies.
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
             while !Task.isCancelled {
-                do {
-                    if let id = self.cloud.savedConnectionID, !NetworkPolicy.shared.deferBackground {
-                        FinderTrashReminders.refresh(self.cloud)
+                if let id = self.cloud.savedConnectionID, self.cloud.nativeFinderEnabled,
+                   !NetworkPolicy.shared.deferBackground, !self.cloud.isBusy {
+                    FinderTrashReminders.refresh(self.cloud)
+                    if self.cloud.connectionHealth == .healthy, !self.workspace.hasWorkPreventingDetach,
+                       self.workspace.finderReadyToExit, self.workspace.safetyChecked, self.workspace.safetyReason == nil {
                         try? await NativeProviderHost.prune(account: id, maxAgeHours: self.cloud.savedFinderCacheHours,
-                                                            reserveGiB: self.cloud.savedDiskReserveGiB)
+                                                          reserveGiB: self.cloud.savedDiskReserveGiB)
                     }
-                    try await LocalFileCache.shared.prune(reserveGiB: self.cloud.savedDiskReserveGiB)
+                }
+                if self.cloud.connectionHealth == .healthy, !self.workspace.hasWorkPreventingDetach,
+                   !self.cloud.isBusy, !Task.isCancelled {
+                    try? await LocalFileCache.shared.prune(reserveGiB: self.cloud.savedDiskReserveGiB)
                     NotificationCenter.default.post(name: .init("KCloudOfflineFilesChanged"), object: nil)
-                    try await Task.sleep(for: .seconds(900))
-                } catch is CancellationError { break }
-                catch { try? await Task.sleep(for: .seconds(900)) }
+                }
+                do { try await Task.sleep(for: .seconds(900)) } catch { return }
             }
         }
         shortcut.install { [weak self] in
@@ -101,8 +108,8 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         status.install()
         cloud.start()
         finishRequest = NotificationCenter.default.publisher(for: .init("MochiMountFinishBatch")).sink { [weak self] item in
-            guard let self, !self.workspace.unsettled.isEmpty else { return }
-            self.waitToFinish(sleep: item.object as? String == "sleep")
+            guard let self, item.object as? String == "quit", !self.workspace.unsettled.isEmpty else { return }
+            self.waitToFinish()
         }
         DeliveryDesk.resumePending(workspace)
         periodic = Task { [weak self] in
@@ -132,22 +139,24 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !flag else { return true }
+        // A status popover is also a visible window. It must not swallow Dock clicks.
+        if flag, NSApp.windows.contains(where: {
+            ["main", KCloudApp.workspaceWindowID].contains($0.identifier?.rawValue ?? "") && $0.isVisible && !$0.isMiniaturized
+        }) { return true }
         show("overview")
         return false
     }
 
     private var exitWait: Task<Void, Never>?
     private var exitApproved = false
-    private func waitToFinish(sleep: Bool = false) {
+    private func waitToFinish() {
         NetworkPolicy.shared.finishing = true
         let key = cloud.savedConnectionID
         let original = Set(workspace.unsettled.map(\.id))
         exitWait?.cancel()
         exitWait = Task {
             let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "等待已知传输完成后退出 MochiMount")
-            var ended = false
-            defer { if !ended { ProcessInfo.processInfo.endActivity(awake) }; NetworkPolicy.shared.finishing = false }
+            defer { ProcessInfo.processInfo.endActivity(awake); NetworkPolicy.shared.finishing = false }
             var quiet = 0
             var expected = original
             for _ in 0..<3600 {
@@ -169,12 +178,6 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                       !expected.isEmpty, expected.isSubset(of: finished),
                       expected.isDisjoint(with: workspace.reviewIDs), workspace.finderReadyToExit else {
                     show("transfers")
-                    return
-                }
-                if sleep {
-                    ProcessInfo.processInfo.endActivity(awake)
-                    ended = true
-                    AfterTransfer.sleep()
                     return
                 }
                 exitApproved = true
@@ -282,20 +285,13 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private let popover = NSPopover()
     private var updateScheduled = false
     private let menu = NSMenu(title: "MochiMount")
-    private lazy var dropTray = DropTrayController(cloud: cloud, workspace: workspace)
+    private lazy var menuUpload = MenuUploadController(cloud: cloud, workspace: workspace)
     private let volumeSummary = NSMenuItem.sectionHeader(title: "123云盘")
-    private let files = NSMenuItem()
     private let finder = NSMenuItem()
-    private let mount = NSMenuItem()
     private let health = NSMenuItem()
     private let connection = NSMenuItem()
     private let transfers = NSMenuItem()
     private let issues = NSMenuItem()
-    private let uploadBatch = NSMenuItem()
-    private let trashMenu = FinderTrashMenu()
-    private let offline = FinderOfflineMenu()
-    private let extraCount = NSMenuItem()
-    private let activeRows = (0..<3).map { _ in NSMenuItem() }
 
     init(cloud: CloudModel, workspace: WorkspaceModel, folderTools: FolderTools, show: @escaping (String) -> Void) {
         self.cloud = cloud
@@ -322,7 +318,6 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             logo?.accessibilityDescription = "MochiMount"
             button.image = logo
             button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-            dropTray.install(on: button)
         }
         created.button?.target = self
         created.button?.action = #selector(toggleStatus(_:))
@@ -336,7 +331,6 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             case "menu": self.openMenu()
             case "finder": self.openFinder()
             case "search": SearchWindow.show(self.cloud)
-            case "delivery": DeliveryDesk.show(workspace: self.workspace)
             default: self.show(page)
             }
         })
@@ -345,8 +339,6 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         cloud.objectWillChange.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$jobs.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$syncIssues.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
-        workspace.$uploadBatches.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
-        workspace.$recentUploads.sink { [weak self] uploads in self?.dropTray.acknowledge(uploads) }.store(in: &observations)
         render()
     }
 
@@ -358,8 +350,8 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         } else if popover.isShown {
             popover.performClose(nil)
         } else {
-            workspace.refreshFinderActivity()
-            Task { await workspace.checkSafety() }
+            workspace.refreshFinderActivity(ifStale: true)
+            Task { await workspace.checkSafety(ifStale: true) }
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         }
     }
@@ -371,9 +363,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
 
     func remove() {
         popover.close()
-        offline.close()
         observations.removeAll()
-        dropTray.dismiss()
         guard let item else { return }
         NSStatusBar.system.removeStatusItem(item)
         self.item = nil
@@ -396,15 +386,11 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) { render() }
     func menuWillOpen(_ menu: NSMenu) {
         if !NetworkPolicy.shared.privateMenu {
-            refreshWatchMenu()
-            trashMenu.refresh(cloud)
-            offline.open(cloud)
-            dropTray.refreshMenu()
+            if !watchMenu.isHidden { refreshWatchMenu() }
+            if !menuUpload.menuItem.isHidden { menuUpload.refreshMenu() }
         }
-        workspace.refreshFinderActivity()
+        workspace.refreshFinderActivity(ifStale: true)
     }
-
-    func menuDidClose(_ menu: NSMenu) { offline.close() }
 
     private func prepareMenu() {
         menu.autoenablesItems = false
@@ -413,29 +399,18 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         volumeSummary.isEnabled = false
         add(finder, "在访达中打开「123云盘」", #selector(openFinder))
         finder.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        menu.addItem(dropTray.menuItem)
+        menu.addItem(menuUpload.menuItem)
         add(NSMenuItem(), "我的云盘", #selector(openOverview))
+        add(NSMenuItem(), "搜索云盘…", #selector(openSearch))
         add(transfers, "传输队列", #selector(openTransfers))
         transfers.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil)
-        for row in activeRows + [extraCount] {
-            menu.addItem(row)
-            row.isEnabled = false
-            row.indentationLevel = 1
-        }
-        add(NSMenuItem(), "搜索云盘…", #selector(openSearch))
-        add(NSMenuItem(), "整包核对…", #selector(openDelivery))
-        add(offline.item, "文件夹离线状态", #selector(openStorage))
+        add(NSMenuItem(), "本机存储", #selector(openStorage))
+        add(NSMenuItem(), "最近删除", #selector(openTrash))
         add(watchMenu, "文件夹动态", #selector(openFolderActivity))
-        menu.addItem(trashMenu.item)
-        add(NSMenuItem(), "最近删除…", #selector(openTrash))
         add(issues, "同步问题", #selector(openIssues))
-        add(uploadBatch, "上传批次", #selector(openUploadBatch))
-        uploadBatch.image = NSImage(systemSymbolName: "tray.full", accessibilityDescription: nil)
         menu.addItem(.separator())
         menu.addItem(health)
         health.isEnabled = false
-        add(files, "应用文件浏览器", #selector(openFiles))
-        add(mount, "启用访达位置", #selector(toggleMount))
         add(connection, "连接管理…", #selector(openConnection))
         add(NSMenuItem(), "偏好设置…", #selector(openSettings))
         menu.addItem(.separator())
@@ -455,31 +430,27 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private func render() {
         guard let button = item?.button else { return }
         connection.title = cloud.authorizationFailureDate == nil ? "连接管理…" : "重新连接 123 云盘…"
-        offline.configure(cloud)
         let running = workspace.jobs.filter { $0.state == .running }
         let count = running.count
         let privacy = NetworkPolicy.shared.privateMenu
         let queued = workspace.jobs.filter { $0.state == .queued }
-        for action in [dropTray.menuItem, watchMenu, trashMenu.item] { action.isHidden = privacy }
-        offline.item.isHidden = privacy || !cloud.nativeFinderEnabled
-        let problems = workspace.syncIssues.count
-        let batch = workspace.uploadBatches.first
-        uploadBatch.isHidden = batch == nil
-        if let batch {
-            uploadBatch.title = "最近上传 · \(batch.items.count) 项"
-            if batch.needsAttentionCount > 0 { uploadBatch.title += "（\(batch.needsAttentionCount) 项待处理）" }
-            uploadBatch.toolTip = batch.summary
-        }
+        menuUpload.menuItem.isHidden = privacy || !cloud.nativeFinderEnabled || cloud.savedReadOnly
+        watchMenu.isHidden = privacy || folderTools.watches.isEmpty
+        let problems = workspace.activeIssueCount
         let state: String
         if cloud.nativeFinderEnabled { state = "123云盘 · 已启用" }
         else if cloud.nativeFinderRegistered { state = "123云盘 · 等待访达启用" }
         else { state = cloud.isConfigured ? "123云盘 · 未启用" : "123云盘 · 待配置" }
-        let uploads = running.filter(\.isUpload).count
-        let downloads = count - uploads
+        let payloads = running.filter(\.transfersBytes)
+        let uploads = payloads.filter(\.isUpload).count
+        let downloads = payloads.count - uploads
+        let changes = count - payloads.count
         var title = ""
         if count > 0 {
             let direction = uploads == 0 ? "↓" : (downloads == 0 ? "↑" : "↕")
-            if running.allSatisfy(\.awaitingReceipt) {
+            if payloads.isEmpty {
+                title = "同步 \(count)"
+            } else if payloads.allSatisfy(\.awaitingReceipt) {
                 title = running.contains { $0.stage.contains("回读") } ? "核验" : "待确认"
             } else if let progress = workspace.currentProgress, progress.isFinite {
                 let percent = min(99, Int((min(1, max(0, progress)) * 100).rounded(.down)))
@@ -492,9 +463,15 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         } else if problems > 0 {
             title = "! \(problems)"
         }
-        button.title = title
-        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
-        let counts = [uploads > 0 ? "\(uploads) 个上传" : nil, downloads > 0 ? "\(downloads) 个下载" : nil]
+        // Keep the menu-bar anchor steady as the percentage grows or the
+        // provider changes from sending to waiting for its receipt.
+        if button.title != title {
+            button.title = title
+            button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
+            item?.length = title.isEmpty ? NSStatusItem.variableLength : 92
+        }
+        let counts = [uploads > 0 ? "\(uploads) 个上传" : nil, downloads > 0 ? "\(downloads) 个下载" : nil,
+                      changes > 0 ? "\(changes) 项文件操作" : nil]
             .compactMap { $0 }.joined(separator: "、")
         var label = count == 0 ? "MochiMount · \(state)" : "MochiMount · \(counts)进行中 · \(title)"
         if problems > 0 { label += " · \(problems) 项同步问题待处理" }
@@ -502,57 +479,19 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         button.setAccessibilityLabel(label)
 
         volumeSummary.title = state
-        files.isEnabled = cloud.isConfigured
         transfers.title = count == 0 ? "传输队列" : "传输队列（\(count) 项进行中）"
         issues.title = problems == 0 ? "同步问题" : "同步问题（\(problems) 项）"
         issues.image = problems == 0 ? nil : NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "有同步问题")
-        let rows = count + queued.count > 0 ? running + queued : Array(workspace.jobs.prefix(1))
-        for (index, row) in activeRows.enumerated() {
-            row.isHidden = index >= rows.count
-            guard index < rows.count else { continue }
-            let job = rows[index]
-            let name = job.name.components(separatedBy: .controlCharacters).joined(separator: " ")
-            let compact = name.count > 38 ? String(name.prefix(25)) + "…" + String(name.suffix(10)) : name
-            let operation = job.isUpload ? "上传" : "下载"
-            let detail: String
-            switch job.state {
-            case .running: detail = job.stage
-            case .succeeded: detail = job.reviewTitle ?? workspace.uploadStatus(for: job)?.title ?? (operation + "完成")
-            case .failed: detail = operation + "失败"
-            case .cancelled: detail = operation + "已取消"
-            case .queued: detail = NetworkPolicy.shared.online ? job.stage : "等待网络"
-            case .paused: detail = operation + "已暂停"
-            }
-            let done = WorkspaceFormat.bytes(job.bytesDone)
-            let total = job.state == .running ? job.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? "" : ""
-            row.title = "\(job.isUpload ? "↑" : "↓") \(privacy ? operation : compact) · \(detail) \(done)\(total)"
-            if let speed = job.speedBytesPerSecond, speed.isFinite, speed > 0, speed < Double(Int64.max) {
-                let bytes = speed < 1 ? "<1 字节" : WorkspaceFormat.bytes(Int64(speed))
-                row.title += " · " + bytes + "/秒"
-            }
-            row.toolTip = privacy ? nil : (job.message.isEmpty ? name : name + "\n" + job.message)
-        }
-        extraCount.isHidden = count + queued.count <= activeRows.count
-        if !extraCount.isHidden { extraCount.title = "另有 \(count + queued.count - activeRows.count) 项，见传输队列" }
         health.isHidden = !cloud.isMounted && cloud.nextRecoveryAt == nil
         health.title = cloud.connectionHealth.title
         finder.title = cloud.nativeFinderEnabled ? "在访达中打开「123云盘」" : "前往访达完成启用"
         finder.isHidden = !cloud.isMounted
-        mount.isHidden = !cloud.isConfigured && !cloud.isMounted
-        mount.isEnabled = !cloud.isBusy
-        mount.title = cloud.isMounted ? "停用访达位置…" : "启用访达位置"
     }
 
     @objc private func openSearch() { SearchWindow.show(cloud) }
-    @objc private func openDelivery() { DeliveryDesk.show(workspace: workspace) }
     @objc private func openTrash() { show("trash") }
     @objc private func openStorage() { show("storage") }
     @objc private func openOverview() { show("overview") }
-    @objc private func openUploadBatch() {
-        workspace.requestedUploadBatchID = workspace.uploadBatches.first?.id
-        show("transfers")
-    }
-    @objc private func openFiles() { show("files") }
     @objc private func openTransfers() { show("transfers") }
     @objc private func openIssues() { show("issues") }
     private struct WatchedLocation {
@@ -585,14 +524,5 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     @objc private func openConnection() { show("connection") }
     @objc private func openSettings() { show("advanced") }
     @objc private func openFinder() { cloud.openVolume() }
-    @objc private func toggleMount() {
-        guard cloud.isMounted else { cloud.mount(); return }
-        let alert = NSAlert()
-        alert.messageText = "停用访达位置？"
-        alert.informativeText = "macOS 将从访达移除「123云盘」。请先完成正在进行的文件传输。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "停用位置")
-        if alert.runModal() == .alertSecondButtonReturn { cloud.unmount() }
-    }
     @objc private func quitApp() { NSApp.terminate(nil) }
 }

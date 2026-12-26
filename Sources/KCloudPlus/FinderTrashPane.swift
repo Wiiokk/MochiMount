@@ -7,64 +7,6 @@ extension Notification.Name {
     static let finderTrashChanged = Self("MochiMountFinderTrashChanged")
 }
 
-@MainActor final class FinderTrashMenu: NSObject {
-    let item = NSMenuItem(title: "撤销上一次删除", action: nil, keyEquivalent: "")
-    private var latest: FinderTrashItem?
-    private var account: String?
-    private weak var cloud: CloudModel?
-    private var loading: Task<Void, Never>?
-    private var restoring = false
-
-    override init() {
-        super.init()
-        item.target = self
-        item.action = #selector(undo)
-        item.isEnabled = false
-    }
-
-    func refresh(_ cloud: CloudModel) {
-        loading?.cancel()
-        self.cloud = cloud
-        account = cloud.savedConnectionID
-        latest = nil
-        item.title = "撤销上一次删除"
-        item.isEnabled = false
-        guard !restoring, cloud.nativeFinderEnabled, !cloud.savedReadOnly, let account else { return }
-        loading = Task {
-            let state = try? await NativeProviderHost.protectedTrash(account: account, .init(action: .summary))
-            guard !Task.isCancelled, account == cloud.savedConnectionID, cloud.nativeFinderEnabled, !cloud.savedReadOnly,
-                  let recent = state?.latest, recent.managedElsewhere != true, let name = recent.path.last else { return }
-            self.latest = recent
-            item.title = "撤销删除“" + name + "”"
-            item.isEnabled = true
-        }
-    }
-
-    @objc private func undo() {
-        guard !restoring, let id = latest?.id, let account, let cloud,
-              account == cloud.savedConnectionID, cloud.nativeFinderEnabled, !cloud.savedReadOnly else { return }
-        restoring = true
-        item.isEnabled = false
-        Task {
-            defer { restoring = false }
-            let alert = NSAlert()
-            do {
-                let result = try await NativeProviderHost.protectedTrash(account: account, .init(action: .restore, id: id))
-                if UserDefaults.standard.bool(forKey: FinderTrashReminders.key) { FinderTrashReminders.update(result) }
-                NotificationCenter.default.post(name: .finderTrashChanged, object: account)
-                alert.messageText = "已恢复到原位置"
-                alert.informativeText = latest?.path.joined(separator: "/") ?? ""
-            } catch {
-                alert.messageText = "未能确认恢复"
-                alert.informativeText = error.localizedDescription
-            }
-            guard cloud.savedConnectionID == account else { return }
-            NSApp.activate()
-            alert.runModal()
-        }
-    }
-}
-
 @MainActor struct FinderTrashPane: View {
     @ObservedObject var model: CloudModel
     @ViewState private var state: FinderTrashSnapshot?
@@ -209,7 +151,7 @@ extension Notification.Name {
                     .frame(width: 36, height: 36)
                     .background(Workbench.sand, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .accessibilityHidden(true)
-                Text(state.folders.isEmpty ? "尚未保护任何文件夹" : "已保护 \(state.folders.count) 个文件夹")
+                Text(state.folders.isEmpty ? "未设置文件夹保护规则" : "已保护 \(state.folders.count) 个文件夹")
                     .font(Workbench.title).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 if busy { ProgressView().controlSize(.small) }

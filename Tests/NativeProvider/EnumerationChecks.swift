@@ -42,6 +42,15 @@ import Foundation
             precondition(target.purpose == "fileinfo" && target.itemID == chosen.rawValue)
             do { _ = try index.consumeVerification(inspect, endpoint: endpoint); fatalError("inspection ticket replayed") } catch { }
         }
+        let exact = NativeProviderIndex(account: "siblings", base: base)
+        let parentURLs = ["样本", "样本0", "样本副本", "样本.1"].map { endpoint.appendingPathComponent($0) }
+        let siblings = try exact.remember(parentURLs.map { entry($0, folder: true) }, endpoint: endpoint)
+        for folder in parentURLs {
+            _ = try exact.remember([entry(folder.appendingPathComponent("同名.jpg"), folder: false)], endpoint: endpoint)
+        }
+        try exact.forget(siblings[0].0)
+        let keptSiblings = try exact.known(endpoint: endpoint)
+        precondition(keptSiblings.count == 6 && !keptSiblings.contains(where: { $0.2.url.path.contains("样本/") }))
         let huge = NativeProviderIndex(account: "search-fixture", base: base)
         let fixture = (0..<10_113).map { entry(endpoint.appendingPathComponent("资料 + \($0).pdf"), folder: false) }
         _ = try huge.remember(fixture, endpoint: endpoint)
@@ -104,6 +113,85 @@ import Foundation
         let changed = try index.saveSnapshot(["a": "two"], in: .workingSet)
         let retained = try index.snapshot(anchor, in: .workingSet)
         precondition(changed != anchor && retained["a"] == "one")
+
+        // Multiple index instances share one bounded, transactional working-set log.
+        let journal = NativeProviderIndex(account: "journal", base: base)
+        let sibling = NativeProviderIndex(account: "journal", base: base)
+        let branches = try journal.remember(Array(folders.prefix(2)), endpoint: endpoint, completeDirectory: endpoint)
+        let a = branches[0], b = branches[1]
+        let old = entry(a.2.url.appendingPathComponent("演示 # + %.txt"), folder: false)
+        let oldID = try journal.remember([old], endpoint: endpoint)[0].0
+        let initial = try journal.beginWorkingRead(from: .init(Data()), context: "initial")
+        precondition(initial.changed == nil)
+        let mark = try journal.saveSnapshot([oldID.rawValue:"one"], in: .workingSet)
+        try journal.finishWorkingRead(initial, anchor: mark)
+        let listing = try journal.beginListing(a.0, at: a.2.url, endpoint: endpoint)
+        _ = try sibling.remember([old], endpoint: endpoint, completeDirectory: a.2.url, expecting: listing)
+        let idle = try sibling.beginWorkingRead(from: mark, context: "initial")
+        let changedPolicy = try sibling.beginWorkingRead(from: mark, context: "policy")
+        let different = try sibling.beginWorkingRead(from: changed, context: "initial")
+        let ownsVault = try sibling.beginWorkingRead(from: mark, context: "initial", vault: a.2.name)
+        precondition(idle.changed == [] && changedPolicy.changed == nil && different.changed == nil && ownsVault.changed == nil)
+        let files = FileManager.default.enumerator(at: base, includingPropertiesForKeys: nil)!
+        let checksum = String(decoding: mark.rawValue, as: UTF8.self)
+        let currentFile = files.compactMap { $0 as? URL }.first { $0.lastPathComponent == checksum }!
+        try Data(#"{"not":"the right snapshot"}"#.utf8).write(to: currentFile, options: .atomic)
+        let corrupt = try journal.beginWorkingRead(from: mark, context: "initial")
+        precondition(corrupt.changed == nil)
+        do {
+            _ = try journal.snapshot(mark, in: .workingSet)
+            fatalError("a corrupt snapshot was trusted")
+        } catch let issue as NSFileProviderError { precondition(issue.code == .syncAnchorExpired) }
+        let rebuilt = try journal.saveSnapshot([oldID.rawValue:"one"], in: .workingSet)
+        let restored = try sibling.snapshot(mark, in: .workingSet)
+        precondition(rebuilt == mark && restored[oldID.rawValue] == "one")
+        try journal.confirmMissingFolder(listing)
+        let reserved = try journal.dueDirectories(endpoint: endpoint)
+        let unconfirmed = try journal.known(endpoint: endpoint)
+        precondition(reserved.first?.0 == .rootContainer && unconfirmed.contains { $0.0 == oldID })
+        let otherRead = try sibling.beginListing(b.0, at: b.2.url, endpoint: endpoint)
+        let added = entry(a.2.url.appendingPathComponent("新文件.zip"), folder: false)
+        let addedID = try sibling.remember([added], endpoint: endpoint)[0].0
+        _ = try journal.remember([], endpoint: endpoint, completeDirectory: b.2.url, expecting: otherRead)
+        do {
+            _ = try journal.remember([old], endpoint: endpoint, completeDirectory: a.2.url, expecting: listing)
+            fatalError("a late directory read erased a newer upload")
+        } catch DAVFileError.stale { }
+        do { try journal.confirmMissingFolder(listing); fatalError("late 404 accepted") }
+        catch DAVFileError.stale { }
+        let delta = try journal.beginWorkingRead(from: mark, context: "initial")
+        let addedNodes = try journal.changedNodes(delta, endpoint: endpoint, previous: [:])
+        precondition(delta.changed == [addedID.rawValue] && addedNodes?.first?.2 == added)
+        let newPath = b.2.url.appendingPathComponent("位置 + # % 网盘")
+        try sibling.relocate(oldID, to: newPath, endpoint: endpoint)
+        let raced = try journal.changedNodes(delta, endpoint: endpoint, previous: [:])
+        precondition(raced == nil)
+        try journal.finishWorkingRead(delta, anchor: mark)
+        let movedRead = try journal.beginWorkingRead(from: mark, context: "initial")
+        let movedRows = try journal.changedNodes(movedRead, endpoint: endpoint, previous: [:])
+        let movedRow = movedRows?.first { $0.0 == oldID }
+        precondition(movedRow?.2.url == newPath && movedRow?.1 == b.0 && movedRows?.count == 2)
+        try sibling.forget(addedID)
+        let deleted = try journal.beginWorkingRead(from: mark, context: "initial")
+        let deletion = try journal.changedNodes(deleted, endpoint: endpoint, previous: [:])
+        precondition(deleted.changed?.contains(addedID.rawValue) == true && deletion?.count == 1)
+        let originalRead = try journal.beginListing(.rootContainer, at: endpoint, endpoint: endpoint)
+        do {
+            _ = try journal.remember([old], endpoint: endpoint, completeDirectory: endpoint)
+            fatalError("foreign child accepted as a complete listing")
+        } catch DAVFileError.malformed { }
+        do {
+            _ = try journal.remember([folders[0],folders[0]], endpoint: endpoint, completeDirectory: endpoint)
+            fatalError("duplicate child accepted as a complete listing")
+        } catch DAVFileError.malformed { }
+        _ = try journal.remember(Array(fixture.prefix(5121)), endpoint: endpoint)
+        let gap = try journal.beginWorkingRead(from: mark, context: "initial")
+        precondition(gap.changed == nil)
+        do {
+            _ = try journal.remember([], endpoint: endpoint, completeDirectory: endpoint, expecting: originalRead)
+            fatalError("expired listing accepted")
+        } catch DAVFileError.stale { }
+        print("Working-set restart, no-op, changed policy, corrupt snapshot repair, missing folder confirmation, stale listing, new upload, rename, delete and journal overflow verified")
 
         func store() -> ProviderPages { ProviderPages(account: "synthetic", container: .workingSet, base: base) }
         let large = Dictionary(uniqueKeysWithValues: (0..<2500).map { ("id-" + String($0), String(repeating: "s", count: 88) + String($0)) })

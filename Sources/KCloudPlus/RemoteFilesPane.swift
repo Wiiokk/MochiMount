@@ -66,7 +66,7 @@ struct RemoteFilesPane: View {
     @ViewState private var scheduledAt = Date().addingTimeInterval(3600)
     @StateObject private var browser = FileBrowserState()
 
-    private var canWrite: Bool { model.isConfigured && !model.savedReadOnly && !workspace.busy }
+    private var canWrite: Bool { model.isConfigured && workspace.listingConfirmed && !model.savedReadOnly && !workspace.busy }
     private var selected: CloudRemoteEntry? {
         guard let id = browser.selectedID else { return nil }
         return workspace.entries.first { $0.id == id }
@@ -229,7 +229,11 @@ struct RemoteFilesPane: View {
                 CacheOperationBar(cache: cache, workspace: workspace)
                 Divider().mochiTrayEdge()
                 HStack(spacing: 8) {
-                    Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "匹配 \(browser.rows.count) 项，共 \(workspace.entries.count) 项")
+                    if workspace.listingConfirmed {
+                        Text(browser.filter.isEmpty ? "\(workspace.entries.count) 个项目" : "匹配 \(browser.rows.count) 项，共 \(workspace.entries.count) 项")
+                    } else {
+                        Text(workspace.isListing ? "正在读取目录…" : "目录未核实")
+                    }
                     if model.savedReadOnly { Label("只读", systemImage: "lock") }
                     Spacer()
                     Button(action: showTransfers) { Label("传输队列", systemImage: "arrow.up.arrow.down") }.mochiSecondaryControl().controlSize(.small)
@@ -405,16 +409,16 @@ struct RemoteFilesPane: View {
     @ViewBuilder private var emptyDirectory: some View {
         if workspace.isListing {
             ProgressView("正在读取目录…").padding(.top)
+        } else if !workspace.listingConfirmed {
+            WorkspacePlaceholder(symbol: "folder.badge.questionmark", title: "暂时无法确认目录内容", detail: "请重新读取，避免重复上传。") {
+                Button("重新读取") { workspace.refresh() }.disabled(workspace.busy)
+            }
         } else if !browser.filter.isEmpty {
             WorkspacePlaceholder(symbol: "magnifyingglass", title: "没有匹配的项目", detail: "试试其他文件名。") {
                 Button("清除筛选") { browser.filter = "" }.mochiSecondaryControl()
             }
-        } else if workspace.listingMessage.isEmpty {
-            WorkspacePlaceholder(symbol: "folder", title: "此目录为空", detail: model.savedReadOnly ? "此目录中没有可浏览的项目。" : "在这里新建文件夹，或从访达拖入文件上传。") { EmptyView() }
         } else {
-            WorkspacePlaceholder(symbol: "folder.badge.questionmark", title: "当前没有可显示的项目", detail: "") {
-                Button("重新读取") { workspace.refresh() }.disabled(workspace.busy)
-            }
+            WorkspacePlaceholder(symbol: "folder", title: "此目录为空", detail: model.savedReadOnly ? "此目录中没有可浏览的项目。" : "在这里新建文件夹，或从访达拖入文件上传。") { EmptyView() }
         }
     }
 

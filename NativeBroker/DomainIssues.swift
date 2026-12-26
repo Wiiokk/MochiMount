@@ -54,7 +54,7 @@ extension DomainManager {
             if target.uploading {
                 // A new modification on a clean file would push old content after an unrelated change.
                 // Ask only for contents that File Provider still lists as a failed pending upload.
-                guard try await pendingUpload(target.id, manager: manager),
+                guard try await pendingUpload(account: account, target: target.id),
                       try await hasVisibleFile(target.id, manager: manager) else {
                     throw CloudFailure("系统当前未报告此文件有失败的待上传更改，请在访达核对同步状态。")
                 }
@@ -87,44 +87,16 @@ extension DomainManager {
             info.st_mode & S_IFMT == S_IFREG && info.st_flags & UInt32(SF_DATALESS) == 0
     }
 
-    static func pendingUpload(_ id: NSFileProviderItemIdentifier, manager: NSFileProviderManager) async throws -> Bool {
-        try await pendingUpload(id, enumerator: manager.enumeratorForPendingItems())
+    // The credential broker can resolve the domain even on systems that
+    // reject enumerating the pending set from outside the actual provider.
+    // Ask the same extension that owns the queue, using the restricted XPC service.
+    static func pendingSetEmpty(account: String) async throws -> Bool {
+        try await !pendingUpload(account: account, target: nil)
     }
 
-    static func pendingUpload(_ id: NSFileProviderItemIdentifier, enumerator: NSFileProviderEnumerator) async throws -> Bool {
-        defer { enumerator.invalidate() }
-        var page = NSFileProviderPage(NSFileProviderPage.initialPageSortedByName as Data)
-        var seen = Set<Data>()
-        while seen.insert(page.rawValue).inserted {
-            try Task.checkCancellation()
-            let (matched, next): (Bool, NSFileProviderPage?) = try await withCheckedThrowingContinuation { continuation in
-                let observer = PendingUploadPage(id: id, continuation: continuation)
-                enumerator.enumerateItems(for: observer, startingAt: page)
-            }
-            if matched { return true }
-            guard let next else { return false }
-            page = next
-        }
-        return false
-    }
-}
-
-private final class PendingUploadPage: NSObject, NSFileProviderEnumerationObserver {
-    let id: NSFileProviderItemIdentifier
-    let continuation: CheckedContinuation<(Bool, NSFileProviderPage?), Error>
-    private var matched = false
-
-    init(id: NSFileProviderItemIdentifier, continuation: CheckedContinuation<(Bool, NSFileProviderPage?), Error>) {
-        self.id = id
-        self.continuation = continuation
-    }
-    func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
-        matched = matched || updatedItems.contains { item in
-            let uploadingError: Error? = item.uploadingError ?? nil
-            return item.itemIdentifier == id && item.parentItemIdentifier != .trashContainer &&
-                item.contentType?.conforms(to: .directory) == false && uploadingError != nil && item.isUploading != true
+    private static func pendingUpload(account: String, target: NSFileProviderItemIdentifier?) async throws -> Bool {
+        try await providerResponse(account: account, timeout: 15) { proxy, reply in
+            proxy.pendingChanges(failedUpload: target?.rawValue, reply: reply)
         }
     }
-    func finishEnumerating(upTo nextPage: NSFileProviderPage?) { continuation.resume(returning: (matched, nextPage)) }
-    func finishEnumeratingWithError(_ error: Error) { continuation.resume(throwing: error) }
 }

@@ -3,6 +3,77 @@ import Testing
 @testable import KCloudPlus
 
 struct FinderActivityPollTests {
+    @Test func pendingReviewRequiresConsistentCountsAndRequestedIdentities() throws {
+        let a = UUID(), b = UUID()
+        let report = PendingReview(inactive: [a], pending: 1, uploading: 1, uploadErrors: 0, checkedAt: Date())
+        #expect(report.valid(for: [a, b]))
+        #expect(!report.valid(for: [b]))
+        #expect(!PendingReview(inactive: [a], pending: 4, uploading: -1, uploadErrors: 1, checkedAt: Date()).valid(for: [a]))
+        #expect(!PendingReview(inactive: [a], pending: 0, uploading: 0, uploadErrors: 1, checkedAt: Date()).valid(for: [a]))
+        var response = NativeBrokerReply()
+        response.pendingReview = report
+        let envelope = try JSONEncoder().encode(response)
+        #expect(try JSONDecoder().decode(NativeBrokerReply.self, from: envelope).pendingReview == report)
+    }
+
+    @Test func oldNotesNeverDowngradeUploadsConflictsOrUnverifiedFolders() {
+        let id = UUID(), now = Date(timeIntervalSince1970: 2_000_000)
+        func candidate(_ op: String?, _ reason: String = "不能访问访达位置的本地索引。", age: TimeInterval = 100_000,
+                       bytes: Bool = false, origin: Bool = false, retry: Bool = false, review: Bool = false,
+                       auth: Bool = false, repaired: Date? = nil) -> FinderHistoryCandidate? {
+            FinderHistoryCandidate(id: id, updated: now.addingTimeInterval(-age), operation: op, reason: reason,
+                hasContent: bytes, hasSource: origin, canRetry: retry, needsReview: review,
+                isAuthorization: auth, repaired: repaired, now: now)
+        }
+        let duplicate = "目标文件夹中已有同名项目，请先在访达核对文件名。"
+        #expect(candidate("metadata") != nil)
+        #expect(candidate("rename") != nil)
+        #expect(candidate("createFolder", duplicate) != nil)
+        #expect(candidate("createFolder", duplicate, origin: true) == nil)
+        #expect(candidate("createFolder", "访达写入已暂停。") == nil)
+        for operation in ["create", "modify", "delete", "move", "download", "unknown", nil] {
+            #expect(candidate(operation) == nil)
+        }
+        #expect(candidate("metadata", age: 86_399) == nil)
+        #expect(candidate("metadata", age: -600) == nil)
+        #expect(candidate("metadata", age: 90_000) != candidate("metadata"))
+        #expect(candidate("metadata", auth: true) == nil)
+        #expect(candidate("metadata", auth: true, repaired: now.addingTimeInterval(-150_000)) == nil)
+        #expect(candidate("metadata", auth: true, repaired: now.addingTimeInterval(200)) == nil)
+        #expect(candidate("metadata", auth: true, repaired: now) != nil)
+        #expect(candidate("metadata", retry: true) == nil)
+        #expect(candidate("rename", review: true) == nil)
+        #expect(candidate("rename", bytes: true) == nil)
+        #expect(candidate("rename", origin: true) == nil)
+    }
+
+    @Test func clockRollbackDoesNotStrandAnIdlePoll() {
+        var schedule = FinderActivityPollSchedule()
+        func poll(_ t: TimeInterval) -> Bool {
+            schedule.begin(at: Date(timeIntervalSince1970: t), notified: false, inFlight: false, uploading: false)
+        }
+        #expect(poll(10_000))
+        #expect(!poll(10_002))
+        #expect(poll(100))
+        #expect(!poll(101))
+        #expect(poll(115))
+    }
+
+    @Test func finderReportRejectsDamagedRowsBeforeUpdatingTheUI() throws {
+        let id = UUID().uuidString
+        let row = #"{"id":"\#(id)","name":"1.txt","done":3,"total":3,"state":"succeeded","started":123456000,"message":"","direction":"upload"}"#
+        func parse(_ value: String) throws -> [FinderActivity] { try FinderActivity.snapshot(Data("[\(value)]".utf8)) }
+        #expect(try parse("").isEmpty)
+        #expect(try parse(row).count == 1)
+        #expect(try parse(row.replacingOccurrences(of: #","direction":"upload""#, with: "")).count == 1)
+        for damaged in [row + "," + row, row.replacingOccurrences(of: "upload", with: "sideways"),
+                        row.replacingOccurrences(of: "123456000", with: "1e25"),
+                        row.replacingOccurrences(of: #""done":3"#, with: #""done":-1"#),
+                        row.replacingOccurrences(of: #""total":3"#, with: #""total":-1"#), "{}"] {
+            #expect(throws: (any Error).self) { try parse(damaged) }
+        }
+    }
+
     @Test func shortUploadDuringIdleRequestWakesNextTick() {
         var schedule = FinderActivityPollSchedule()
         func poll(_ second: Double, notified: Bool = false, inFlight: Bool = false) -> Bool {

@@ -98,7 +98,7 @@ import Foundation
     }
     static func configured(account: String) async throws -> Bool { try await send(.init(operation: .configured, account: account)).flag }
     static func disable(account: String) async throws {
-        guard Bundle(url: broker) != nil else { return }
+        guard Bundle(url: broker) != nil else { throw CloudFailure("访达组件缺失，无法确认位置状态。请使用完整的 MochiMount.app。") }
         _ = try await send(.init(operation: .disable, account: account))
     }
     static func refresh(account: String) async throws { _ = try await send(.init(operation: .refresh, account: account)) }
@@ -130,6 +130,12 @@ import Foundation
         return result
     }
     static func activity(account: String) async throws -> Data? { try await send(.init(operation: .activity, account: account)).activity }
+    static func reviewPriorChanges(account: String, ids: Set<UUID>) async throws -> PendingReview {
+        guard let report = try await send(.init(operation: .reviewPriorChanges, account: account,
+                                                transferIDs: Array(ids))).pendingReview,
+              report.valid(for: ids) else { throw CloudFailure("访达未能核对这些记录。") }
+        return report
+    }
     static func cancelDownload(account: String, id: UUID) async throws {
         _ = try await send(.init(operation: .cancelDownload, account: account, transferID: id))
     }

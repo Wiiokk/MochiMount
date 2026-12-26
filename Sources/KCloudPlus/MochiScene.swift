@@ -1,13 +1,8 @@
 import SwiftUI
 
-/// All geometry is in points. The lamp follows Finder state, the dome lifts only during work.
+/// The status light reflects Finder availability without shifting the artwork.
 struct MochiScene: View {
     var online: Bool
-    var busy: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduce
-    @Environment(\.controlActiveState) private var window
-    @ViewState private var floating = false
-    @ViewState private var hover = false
     var body: some View {
         ZStack {
             Canvas { g, size in
@@ -97,13 +92,6 @@ struct MochiScene: View {
                 smile.move(to:CGPoint(x:138,y:65))
                 smile.addQuadCurve(to:CGPoint(x:146,y:65),control:CGPoint(x:142,y:70))
                 g.stroke(smile,with:.color(ink),style:StrokeStyle(lineWidth:1.65,lineCap:.round))
-            }.offset(y:reduce ? 0 : hover ? -7 : busy && floating ? -4 : 0)
-        }
-        .animation(reduce ? nil : .spring(duration:0.38,bounce:0.28),value:hover)
-        .onHover { hover = $0 }
-        .onChange(of: busy && !reduce && window == .key, initial: true) { _, active in
-            withAnimation(active ? .easeInOut(duration: 1.35).repeatForever(autoreverses: true) : nil) {
-                floating = active
             }
         }
         .accessibilityHidden(true)

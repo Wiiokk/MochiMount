@@ -8,7 +8,7 @@ struct NativeBrokerRequest: Codable, Sendable {
         case librarySnapshot, runtimeBuild
         case revealIssue, retryIssue, verifyUpload, inspectUploadCopies, releaseUploadCopies
         case verificationTarget, conflictLocations
-        case state, enable, configured, configure, disable, refresh, prune, diskUsage, activity, cancelDownload, open
+        case state, enable, configured, configure, disable, refresh, prune, diskUsage, activity, reviewPriorChanges, cancelDownload, open
     }
     let operation: Operation
     let account: String
@@ -38,6 +38,7 @@ struct NativeBrokerReply: Codable, Sendable {
     var cacheResult: CacheToolResult?
     var diskUsage: CacheDiskUsage?
     var activity: Data?
+    var pendingReview: PendingReview?
     var verificationTarget: FinderVerificationTarget?
     var uploadCheck: UploadCloudCheck?
     var uploadCopies: [UploadCopyResult]?

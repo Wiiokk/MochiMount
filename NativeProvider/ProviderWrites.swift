@@ -9,6 +9,23 @@ extension ProviderService {
     }
 }
 
+/// Durable proof for the gap between MKCOL and committing the item to SQLite.
+/// The file name also binds the receipt to this Finder request and account.
+struct PendingFolderCreation: Codable {
+    let entry: DAVEntry
+    let recorded: Date
+
+    func matches(_ other: DAVEntry, target: URL, now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(recorded)
+        guard (0...900).contains(age), entry.isDirectory, other.isDirectory,
+              entry.url.standardized == other.url.standardized,
+              entry.url.path == target.path, entry.name == other.name else { return false }
+        if let created = entry.createdAt { return other.createdAt == created }
+        if let tag = entry.etag, DAVFiles.isStrongETag(tag) { return other.etag == tag }
+        return false
+    }
+}
+
 struct CreationReceipt: Codable {
     let id: String
     let version: Data
@@ -72,7 +89,7 @@ extension NativeProvider {
         let isDir = itemTemplate.contentType?.conforms(to: .directory) == true
         let job = ProviderTransferProgress(domain, itemTemplate.filename, direction: .upload,
             context: .init(parentID: itemTemplate.parentItemIdentifier.rawValue, operation: isDir ? "createFolder" : "create",
-                           sourceUploadID: isDir ? nil : itemTemplate.itemIdentifier.rawValue))
+                           sourceUploadID: itemTemplate.itemIdentifier.rawValue))
         let origin = ProviderUploadOrigin()
         let key = ProviderPendingWrites.Key(domain: domain.identifier.rawValue, item: itemTemplate.itemIdentifier.rawValue)
         guard ProviderPendingWrites.shared.insert(origin, for: key, onlyIfIdle: true) else {
@@ -81,26 +98,36 @@ extension NativeProvider {
         }
         let task = Task {
             defer { ProviderPendingWrites.shared.remove(origin, for: key) }
+            guard ProviderPendingWrites.shared.beginOperation(key.domain) else {
+                completionHandler(nil, [], false, NSFileProviderError(.serverUnreachable))
+                return
+            }
+            defer { ProviderPendingWrites.shared.endOperation(key.domain) }
             do {
                 try enforceWritable()
                 let c = try credentials()
-                if !isDir {
-                    await origin.watch(domain: domain, parent: itemTemplate.parentItemIdentifier, name: itemTemplate.filename)
-                    try Task.checkCancellation()
-                }
                 let dir = try self.url(for: itemTemplate.parentItemIdentifier, using: c)
                 job.setDestinationName(itemTemplate.parentItemIdentifier == .rootContainer ? "授权目录" : dir.lastPathComponent)
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename)
                 try ProtectedTrash(c).guardUserPath(target)
+                let importPath = FolderImports.Path(account: domain.identifier.rawValue,
+                    parts: try ProtectedTrash.path(target, under: c.endpoint))
+                try FolderImports.shared.begin(importPath, origin: origin)
+                defer { FolderImports.shared.finish(origin) }
+                await origin.watch(domain: domain, parent: itemTemplate.parentItemIdentifier, name: itemTemplate.filename)
+                try Task.checkCancellation()
                 if itemTemplate.contentType?.conforms(to: .symbolicLink) == true { throw ProviderWriteError.fileType }
                 let receipt = try ProviderStorage.directory(domain)
                     .appendingPathComponent("create-" + ProviderStorage.key(itemTemplate.itemIdentifier.rawValue))
+                let folderState = receipt.appendingPathExtension("folder")
                 let state = receipt.appendingPathExtension("upload")
                 let interrupted = try? JSONDecoder().decode(InterruptedUpload.self, from: Data(contentsOf: state))
                 var uploadedProof: UploadFingerprint?
                 var verified = false
                 var remote = try await DAVFiles.metadata(at: target, credentials: c)
                 if let existing = remote {
+                    let folderProof = isDir ? try? JSONDecoder().decode(PendingFolderCreation.self, from: Data(contentsOf: folderState)) : nil
+                    let resumedFolder = folderProof?.matches(existing, target: target) == true
                     let known = try self.item(existing, using: c)
                     let prior = try? JSONDecoder().decode(CreationReceipt.self, from: Data(contentsOf: receipt))
                     let replayed = try await prior?.acceptsReplay(id: known.itemIdentifier.rawValue, version: known.itemVersion.contentVersion,
@@ -113,7 +140,7 @@ extension NativeProvider {
                         uploadedProof = proof
                         guard remote != nil else { throw NSFileProviderError(.serverUnreachable) }
                         verified = true
-                    } else if !replayed && !(options.contains(.mayAlreadyExist) && existing.isDirectory == isDir && (isDir || url == nil)) {
+                    } else if !replayed && !resumedFolder && !(options.contains(.mayAlreadyExist) && existing.isDirectory == isDir && (isDir || url == nil)) {
                         throw try collision(existing, c)
                     } else if replayed, !isDir, url != nil {
                         verified = true // acceptsReplay already compared the bytes with the supplied clone.
@@ -123,12 +150,19 @@ extension NativeProvider {
                     try origin.beginCommit()
                     try await DAVFiles.createFolder(endpoint: c.endpoint, username: c.username, password: c.password,
                                                     directory: dir, name: itemTemplate.filename)
+                    let created = try await ProviderDAVWrites.require(target, c)
+                    guard created.isDirectory else { throw DAVFileError.exists }
+                    FolderImports.shared.created(importPath, entry: created, proof: nil)
+                    try JSONEncoder().encode(PendingFolderCreation(entry: created, recorded: Date()))
+                        .write(to: folderState, options: .atomic)
+                    remote = created
                 } else if let url {
                     if let interrupted { try await ManagedUpload.discardStaging(interrupted, credentials: c) }
                     let upload = try await ManagedUpload.sendRecorded(file: checkedContents(url), name: itemTemplate.filename, directory: dir,
                         credentials: c, beforeCommit: { try self.enforceWritable(); try origin.beginCommit() }, checkpoint: { value in
                             try JSONEncoder().encode(value).write(to: state, options: .atomic)
                         }, progress: { job.update($0, $1) })
+                    FolderImports.shared.created(importPath, entry: upload.entry, proof: upload.proof)
                     remote = upload.entry
                     uploadedProof = upload.proof
                 } else if options.contains(.mayAlreadyExist) {
@@ -146,6 +180,7 @@ extension NativeProvider {
                         beforeCommit: { try self.enforceWritable(); try origin.beginCommit() }, checkpoint: { value in
                             try JSONEncoder().encode(value).write(to: state, options: .atomic)
                         }, progress: { job.update($0, $1) })
+                    FolderImports.shared.created(importPath, entry: upload.entry, proof: upload.proof)
                     remote = upload.entry
                     uploadedProof = upload.proof
                 }
@@ -168,7 +203,8 @@ extension NativeProvider {
                 }
                 let savedReceipt = CreationReceipt(id: result.itemIdentifier.rawValue, version: result.itemVersion.contentVersion)
                 try JSONEncoder().encode(savedReceipt).write(to: receipt, options: .atomic)
-                try? FileManager.default.removeItem(at: state)
+                if isDir { try? FileManager.default.removeItem(at: folderState) }
+                else { try? FileManager.default.removeItem(at: state) }
                 try ProviderLocalMetadata.update(itemTemplate, fields: fields, domain: domain, identifier: result.itemIdentifier)
                 let saved = try item(remote, using: c)
                 origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
@@ -210,6 +246,11 @@ extension NativeProvider {
         if fields.contains(.contents) { ProviderPendingWrites.shared.insert(origin, for: key) }
         let task = Task {
             defer { ProviderPendingWrites.shared.remove(origin, for: key) }
+            guard ProviderPendingWrites.shared.beginOperation(key.domain) else {
+                completionHandler(nil, [], false, NSFileProviderError(.serverUnreachable))
+                return
+            }
+            defer { ProviderPendingWrites.shared.endOperation(key.domain) }
             do {
                 if fields == .lastUsedDate && newContents == nil {
                     let strict: Bool
@@ -377,6 +418,12 @@ extension NativeProvider {
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
         let task = Task {
+            let account = domain.identifier.rawValue
+            guard ProviderPendingWrites.shared.beginOperation(account) else {
+                completionHandler(NSFileProviderError(.serverUnreachable))
+                return
+            }
+            defer { ProviderPendingWrites.shared.endOperation(account) }
             let note = UUID()
             let cached = try? index.cachedEntry(for: identifier)
             var name = cached.map { "删除“" + $0.entry.name + "”" } ?? "访达删除操作"
@@ -394,7 +441,17 @@ extension NativeProvider {
                     return
                 }
                 let stableID = provisional.map { NSFileProviderItemIdentifier($0.id) } ?? identifier
+                // Check persisted refusals before consulting today's directory
+                // size or an import manifest. An old, throttled Finder delete
+                // must not become a new authorization after the app restarts.
+                let previousRefusal = try ProviderActivity.shared.hasRejectedDeletion(domain, item: stableID.rawValue) {
+                    try index.ancestors(of: stableID).map(\.rawValue)
+                }
                 guard let remote = try await DAVFiles.metadata(at: target, credentials: c) else {
+                    // Do not forget a protected ID on a single negative lookup.
+                    if try previousRefusal || ProtectedTrash(c).blocksRemoval(target) {
+                        throw NSFileProviderError(.serverUnreachable)
+                    }
                     try await ProtectedTrash(c).acknowledgeMissing(stableID.rawValue)
                     try forget(stableID)
                     completionHandler(nil)
@@ -403,6 +460,15 @@ extension NativeProvider {
                 let old = try item(remote, using: c)
                 name = "删除“" + old.filename + "”"
                 context = .init(itemID: old.itemIdentifier.rawValue, parentID: old.parentItemIdentifier.rawValue, operation: "delete")
+                let trash = ProtectedTrash(providerCredentials: c, deletionProgress: progress)
+                if try previousRefusal || trash.blocksRemoval(remote.url) {
+                    // A move to Desktop arrives as a deletion. Return the actual
+                    // cloud item so macOS restores its placeholder instead of retrying.
+                    ProviderActivity.shared.rejectedDeletion(domain, context: context)
+                    completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: old))
+                    signal([old.parentItemIdentifier])
+                    return
+                }
                 let actualVersion = old.itemVersion.contentVersion
                 let approved = provisional.map { $0.version == actualVersion } ??
                     (actualVersion == version.contentVersion || racedWrites.contains { $0.id == stableID.rawValue && $0.version == actualVersion })
@@ -414,14 +480,53 @@ extension NativeProvider {
                 let checkpointName = name, checkpointContext = context
                 do {
                     let recursive = options.contains(.recursive)
-                    try await ProtectedTrash(providerCredentials: c, deletionProgress: progress).routeDelete(remote, key: stableID.rawValue, recursive: recursive,
-                        lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
-                        try await ProviderDAVWrites.delete(remote, recursive: recursive, c,
-                            beforeCommit: { try self.enforceWritable() }, recovery: {
-                            activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
-                        })
+                    let folder = FolderImports.Path(account: domain.identifier.rawValue,
+                        parts: try ProtectedTrash.path(target, under: c.endpoint))
+                    if remote.isDirectory, let manifest = try await FolderImports.shared.interrupt(folder) {
+                        var removed = false
+                        defer { FolderImports.shared.end(folder, removed: removed) }
+                        do {
+                            try await manifest.verify(remote, parked: false, login: c)
+                            try await ProviderDAVWrites.delete(remote, recursive: true, c,
+                                validateParked: { try await manifest.verify($0, parked: true, login: c) },
+                                beforeCommit: { try self.enforceWritable() })
+                            removed = true
+                        } catch {
+                            // Never fall through to an ordinary recursive deletion on an
+                            // unproven or changed import. Preserve the cloud item on ambiguity.
+                            if case ProviderWriteError.recovery = error { throw error }
+                            activity.record(domain: domain, id: note, name: name, state: "failed",
+                                message: "已停止文件夹上传。未能安全清理全部云端内容，请核对原目录。" + error.localizedDescription,
+                                recoveryOnly: true, context: context)
+                            completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: old))
+                            signal([old.parentItemIdentifier])
+                            return
+                        }
+                    } else {
+                        try await trash.routeDelete(remote, key: stableID.rawValue, recursive: recursive,
+                            lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
+                            try await ProviderDAVWrites.delete(remote, recursive: recursive, c,
+                                beforeCommit: { try self.enforceWritable() }, recovery: {
+                                activity.record(domain: self.domain, id: note, name: checkpointName, message: $0, recoveryOnly: true, context: checkpointContext)
+                            })
+                        }
                     }
                 } catch {
+                    if case ProtectedTrash.Failure.safety = error, (try? trash.blocksRemoval(remote.url)) == true {
+                        activity.rejectedDeletion(domain, context: context)
+                        completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: old))
+                        signal([old.parentItemIdentifier])
+                        return
+                    }
+                    if case ProtectedTrash.Failure.pendingTreeReview = error {
+                        // Do not retry a second large delete behind a prior hold.
+                        activity.record(domain: domain, id: note, name: name, state: "failed",
+                                        message: error.localizedDescription, recoveryOnly: true, context: context,
+                                        issueKind: "deletionRefused")
+                        completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: old))
+                        signal([old.parentItemIdentifier])
+                        return
+                    }
                     activity.record(domain: domain, id: note, name: name, state: error is CancellationError ? "cancelled" : "failed",
                                     message: error.localizedDescription, recoveryOnly: true, context: context)
                     switch error {

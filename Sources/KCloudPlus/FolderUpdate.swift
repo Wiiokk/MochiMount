@@ -168,7 +168,7 @@ struct FolderUpdate {
                     if rules != nil {
                         let protection = try await NativeProviderHost.protectedTrash(account: c.connectionID,
                             .init(action: .checkOverwrite, original: original.url, zeroReplacement: (original.size ?? 1) > 0 && proof.bytes == 0))
-                        guard protection.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                        guard protection.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                         try await guardCommit()
                     }
                     final = try await ProviderDAVWrites.replace(original, to: target, contents: temp.file, c,

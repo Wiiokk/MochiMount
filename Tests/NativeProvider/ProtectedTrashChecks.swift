@@ -320,6 +320,19 @@ extension DAVWriteChecks {
             let after = ProtectedTrash(c, base: root)
             guard let hold = try await after.snapshot(rulesOnly: true).safetyHold else { throw Check.mismatch("missing safety hold") }
             try expect(hold.event == event, "safety reason")
+            if event == .tree {
+                try after.requireSafeWrite()
+                try expect(try after.blocksRemoval(pending), "held folder must be retained")
+                try expect(try after.blocksRemoval(pending.appendingPathComponent("child")), "protect children")
+                try expect(try !after.blocksRemoval(c.endpoint.appendingPathComponent("other")), "unrelated paths remain writable")
+                do {
+                    try after.checkRisk(.tree, url: c.endpoint.appendingPathComponent("other"), count: 50, at: now)
+                    throw Check.mismatch("second large deletion must fail without replacing the hold")
+                } catch ProtectedTrash.Failure.pendingTreeReview {}
+                try expect(try after.blocksRemoval(pending), "original hold was lost")
+                try after.requireSafeWrite()
+                try after.checkRisk(.remove, url: c.endpoint.appendingPathComponent("other"), at: now)
+            }
             do {
                 try after.resumeWrites(UUID(), allowOnce: true, at: now)
                 throw Check.mismatch("stale review")

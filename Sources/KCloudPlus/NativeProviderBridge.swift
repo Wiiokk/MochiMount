@@ -34,6 +34,8 @@ protocol NativeProviderBootstrap {
     func offlineLocal(refresh: Bool, reply: @escaping (Data?, String?) -> Void)
     func cacheDiskUsage(reply: @escaping (Data?, String?) -> Void)
     func transferActivity(reply: @escaping (Data?, String?) -> Void)
+    func pendingChanges(failedUpload: String?, reply: @escaping (Data?, String?) -> Void)
+    func reviewPriorChanges(request: Data, reply: @escaping (Data?, String?) -> Void)
     func verificationTarget(ticket: String, reply: @escaping (Data?, String?) -> Void)
     func uploadCloudCheck(identifier: String, reply: @escaping (Data?, String?) -> Void)
     func conflictLocations(identifier: String, reply: @escaping (Data?, String?) -> Void)
@@ -41,6 +43,21 @@ protocol NativeProviderBootstrap {
     func uploadCopies(request: Data, release: Bool, reply: @escaping (Data?, String?) -> Void)
     func cancelDownload(identifier: String, reply: @escaping (String?) -> Void)
     func revoke(reply: @escaping (String?) -> Void)
+}
+
+/// No filenames or paths leave the extension. Absence from the pending set
+/// says nothing about the content of a file or whether an upload succeeded.
+struct PendingReview: Codable, Equatable, Sendable {
+    let inactive: Set<UUID>
+    let pending: Int
+    let uploading: Int
+    let uploadErrors: Int
+    let checkedAt: Date
+
+    func valid(for requested: Set<UUID>) -> Bool {
+        inactive.isSubset(of: requested) && pending >= 0 && (0...pending).contains(uploading)
+            && (0...pending).contains(uploadErrors) && checkedAt.timeIntervalSinceReferenceDate.isFinite
+    }
 }
 
 struct MochiBuild: Codable, Equatable, Sendable {

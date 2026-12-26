@@ -15,7 +15,7 @@ private final class FinderUploadVnode: @unchecked Sendable {
         let item = open(file.path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC)
         let directory = open(root.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
         var info = stat()
-        guard item >= 0, directory >= 0, fstat(item, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+        guard item >= 0, directory >= 0, fstat(item, &info) == 0, [(S_IFREG), (S_IFDIR)].contains(info.st_mode & S_IFMT) else {
             if item >= 0 { close(item) }
             if directory >= 0 { close(directory) }
             granted.forEach { $0.stopAccessingSecurityScopedResource() }
@@ -106,6 +106,8 @@ final class ProviderUploadOrigin: @unchecked Sendable {
         stop?()
     }
 
+    var departed: Bool { lock.withLock { vnode?.hasLeftDomain() == true } }
+
     func beginCommit() throws {
         try lock.withLock {
             guard !cancelled, !Task.isCancelled, vnode?.hasLeftDomain() != true else { throw CancellationError() }
@@ -148,6 +150,37 @@ final class ProviderPendingWrites: @unchecked Sendable {
     private let lock = NSLock()
     private var writes: [Key: [ObjectIdentifier: ProviderUploadOrigin]] = [:]
     private var deletes: [Key: Int] = [:]
+    private var inFlight: [String: Int] = [:]
+    private var revoking: Set<String> = []
+
+    // The UI sees a delayed snapshot. Serialize admission of Finder requests
+    // and revocation in the process that actually holds the domain login.
+    func beginOperation(_ domain: String) -> Bool {
+        lock.withLock {
+            guard !revoking.contains(domain) else { return false }
+            inFlight[domain, default: 0] += 1
+            return true
+        }
+    }
+
+    func endOperation(_ domain: String) {
+        lock.withLock {
+            if let count = inFlight[domain], count > 1 { inFlight[domain] = count - 1 }
+            else { inFlight.removeValue(forKey: domain) }
+        }
+    }
+
+    func beginRevoke(_ domain: String) -> Bool {
+        lock.withLock {
+            guard inFlight[domain] == nil, !writes.keys.contains(where: { $0.domain == domain }),
+                  !deletes.keys.contains(where: { $0.domain == domain }) else { return false }
+            return revoking.insert(domain).inserted
+        }
+    }
+
+    func endRevoke(_ domain: String) {
+        _ = lock.withLock { revoking.remove(domain) }
+    }
 
     @discardableResult
     func insert(_ write: ProviderUploadOrigin, for key: Key, onlyIfIdle: Bool = false) -> Bool {

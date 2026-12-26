@@ -76,6 +76,12 @@ struct ManagedUploadTests {
                                             password: "fixture", connectionID: "fixture")
         await #expect(throws: DAVFileError.stale) { try await ManagedUpload.readback(raced, credentials: unstable) }
 
+        let recoveredPUT = try await upload("incomplete-put")
+        #expect(recoveredPUT.size == Int64(data.count))
+        let delayed = try await upload("late-size")
+        #expect(delayed.size == Int64(data.count))
+        #expect(!ManagedUpload.retryableStagingFailure(.stage("提交云端文件名", .http(400))))
+        #expect(!ManagedUpload.retryableStagingFailure(.cleanup(DAVProbeError.http(400), "pending")))
         let final = try await upload("normal")
         let confirmation = try #require(UploadConfirmation(final))
         #expect(confirmation.name == "file" && confirmation.bytes == data.count)
@@ -149,4 +155,30 @@ struct ManagedUploadTests {
         let cleaned = try await DAVFiles.metadata(at: staging, credentials: interruptedCredentials)
         #expect(cleaned == nil)
     }
+}
+
+
+private actor SlotProbe {
+    private var active = 0
+    private(set) var peak = 0
+    func run() async throws {
+        active += 1
+        peak = max(active, peak)
+        defer { active -= 1 }
+        try await Task.sleep(for: .milliseconds(60))
+    }
+}
+
+@Test func uploadBurstBoundsWorkAndCancellationReleasesTheQueue() async throws {
+    let slots = UploadSlots(limit: 2)
+    let probe = SlotProbe()
+    let burst = (0..<16).map { _ in
+        Task { try await slots.withSlot { try await probe.run() } }
+    }
+    try await Task.sleep(for: .milliseconds(15))
+    for task in burst.suffix(6) { task.cancel() }
+    for task in burst { do { try await task.value } catch is CancellationError { } }
+    #expect(await probe.peak <= 2)
+    let value = try await slots.withSlot { 42 }
+    #expect(value == 42)
 }

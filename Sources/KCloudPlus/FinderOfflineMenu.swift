@@ -18,57 +18,6 @@ private extension FinderOfflineFolder {
     }
 }
 
-@MainActor final class FinderOfflineMenu {
-    let item = NSMenuItem()
-    private var poll: Task<Void, Never>?
-    private var key: String?
-
-    func open(_ cloud: CloudModel) {
-        close()
-        guard cloud.nativeFinderEnabled, let account = cloud.savedConnectionID else { return }
-        key = account
-        item.title = "出发前检查 · 正在检查…"
-        poll = Task {
-            while !Task.isCancelled, cloud.nativeFinderEnabled, cloud.savedConnectionID == account {
-                do {
-                    let snapshot = try await NativeProviderHost.offlineReadiness(account: account, refresh: false, localOnly: true)
-                    guard !Task.isCancelled, cloud.savedConnectionID == account, cloud.nativeFinderEnabled else { return }
-                    if let error = snapshot.error {
-                        item.title = "出发前检查 · 暂时无法检查"
-                        item.toolTip = NetworkPolicy.shared.privateMenu ? nil : error
-                    } else if let folder = snapshot.folders.first {
-                        let ready = snapshot.folders.filter(\.isReady).count
-                        let amount = folder.bytesComplete ? "剩余 " + WorkspaceFormat.bytes(folder.remainingBytes) : "剩余大小未定"
-                        let summary = snapshot.folders.count == 1 ? "\(folder.ready)/\(folder.files) · " + (folder.isReady ? folder.statusLabel : amount + (folder.problems > 0 ? " · \(folder.problems) 项异常" : "")) :
-                            "\(ready)/\(snapshot.folders.count) 项已就绪"
-                        item.title = "出发前检查 · " + summary
-                        item.toolTip = NetworkPolicy.shared.privateMenu ? nil : folder.name + " · " + folder.byteSummary
-                    } else {
-                        item.title = snapshot.scanning ? "出发前检查 · 正在扫描…" : "出发前检查 · 尚无保留项目"
-                        item.toolTip = nil
-                    }
-                } catch {
-                    guard !Task.isCancelled, cloud.savedConnectionID == account, cloud.nativeFinderEnabled else { return }
-                    item.title = "出发前检查 · 暂时无法检查"
-                    item.toolTip = NetworkPolicy.shared.privateMenu ? nil : error.localizedDescription
-                }
-                try? await Task.sleep(for: .seconds(3))
-            }
-        }
-    }
-
-    func configure(_ cloud: CloudModel) {
-        item.isHidden = !cloud.nativeFinderEnabled
-        if key != cloud.savedConnectionID || item.isHidden {
-            close()
-            item.title = "出发前检查"
-            item.toolTip = nil
-        }
-    }
-
-    func close() { poll?.cancel(); poll = nil; key = nil }
-}
-
 /// Keep a user-requested fill alive when navigating to another page. A queued
 /// download is never presented as offline-ready until a separate vnode check passes.
 @MainActor private final class OfflineRun: ObservableObject {

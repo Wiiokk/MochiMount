@@ -5,7 +5,6 @@ import SwiftUI
 @MainActor
 struct HomeTransfers: View {
     @ObservedObject var workspace: WorkspaceModel
-    let compact: Bool
     let openTransfer: (UUID) -> Void
     let openTransfers: () -> Void
 
@@ -46,7 +45,7 @@ struct HomeTransfers: View {
             } else {
                 ForEach(visible) { job in
                     HomeTransferRow(job: job, activity: TransferPresentation(job: job, status: workspace.uploadStatus(for: job)),
-                                    compact: compact, open: { openTransfer(job.id) })
+                                    open: { openTransfer(job.id) })
                     if job.id != visible.last?.id {
                         Divider().padding(.leading, 46)
                     }
@@ -59,7 +58,6 @@ struct HomeTransfers: View {
 private struct HomeTransferRow: View {
     let job: CloudTransferItem
     let activity: TransferPresentation
-    let compact: Bool
     let open: () -> Void
     @ViewState private var hovered = false
 
@@ -82,24 +80,24 @@ private struct HomeTransferRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: job.name).font(Workbench.label).lineLimit(1).truncationMode(.middle)
                     HStack(spacing: 5) {
-                        Image(systemName: job.isUpload ? "arrow.up.right" : "arrow.down.left")
+                        Image(systemName: job.operationSymbol)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(TransferReadout.tint(job)).accessibilityHidden(true)
                         if job.state == .running {
                             Text(job.stage)
                         } else {
-                            Text(job.isUpload ? "上传" : "下载")
+                            Text(job.operationTitle)
                             Text("·").accessibilityHidden(true)
                             Text(timestamp)
-                            if let size = job.totalBytes, !job.isFolderTransfer, size >= 0 {
+                            if let size = job.totalBytes, job.transfersBytes, size >= 0 {
                                 Text("·").accessibilityHidden(true)
                                 Text(WorkspaceFormat.bytes(size))
                             }
                         }
                     }.font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                if job.state == .running {
-                    TransferMeter(job: job, compact: true).frame(width: compact ? 183 : 230)
+                if job.state == .running && job.transfersBytes {
+                    TransferMeter(job: job, compact: true).frame(minWidth: 165, maxWidth: 208)
                 } else {
                     HStack(spacing: 6) {
                         Image(systemName: activity.symbol).accessibilityHidden(true)
@@ -114,7 +112,7 @@ private struct HomeTransferRow: View {
             }
             .padding(.horizontal, 4)
             .padding(.vertical, job.state == .running ? 10 : 6)
-            .frame(minHeight: compact ? 49 : 54)
+            .frame(minHeight: 51)
             .background(RoundedRectangle(cornerRadius: 10).fill(hovered ? Workbench.sand.opacity(0.48) : .clear)
                 .padding(.horizontal, -5))
             .contentShape(Rectangle())

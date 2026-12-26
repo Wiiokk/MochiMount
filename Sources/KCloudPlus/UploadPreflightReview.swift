@@ -213,7 +213,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
             do {
                 try await workspace.validateDropDomain(account: account, root: domainRoot)
                 let protection = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
-                guard protection.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                guard protection.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                 detail = keepProofs ? "正在计算本机内容指纹…" : "正在记录文件与空目录…"
                 let record = try await DeliveryManifest.prepare(plan, account: account, batch: batch, hashContents: keepProofs)
                 try await DeliveryArchive.shared.save(record)
@@ -233,7 +233,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                             }
                             await ProviderRecovery.recover(c, authorize: authorize)
                             let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
-                            guard rules.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                            guard rules.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                             guard try BrowserSafety.relative(update.root.url, endpoint: c.endpoint).first != rules.reservedDirectory else {
                                 throw CloudFailure("不能覆盖云端恢复区。")
                             }
@@ -265,7 +265,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                             let url = try await plan.deliver(row) { [self] in
                                 try await workspace.validateDropDomain(account: account, root: domainRoot)
                                 let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
-                                guard rules.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                                guard rules.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                                 let path = try DropDestinations.components(of: plan.destination, in: domainRoot) + [row.outputName]
                                 guard path.first != rules.reservedDirectory else { throw DAVFileError.invalidPath }
                             }

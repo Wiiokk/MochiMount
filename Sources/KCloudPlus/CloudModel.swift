@@ -21,6 +21,11 @@ final class CloudModel: ObservableObject {
     private var nativeConfiguredAccount: String?
     private var authorizationAwaitingFinder: String?
     private var activationWatch: Task<Void, Never>?
+    private var lastInspection: (account: String, time: TimeInterval)?
+    private var openingFinder = false
+    private var lastFinderOpen = -Double.infinity
+    weak var workspace: WorkspaceModel?
+    @Published private(set) var detachFailure: String?
     @Published var volumeName = MountPreferences().volumeName
     @Published var mountDirectory = MountPreferences.defaultDirectory
     @Published var readOnly = false
@@ -111,14 +116,17 @@ final class CloudModel: ObservableObject {
 
     func refreshLoginItem() {
         let state = SMAppService.mainApp.status
-        loginItemEnabled = state == .enabled || state == .requiresApproval
+        let enabled = state == .enabled || state == .requiresApproval
+        if loginItemEnabled != enabled { loginItemEnabled = enabled }
+        let summary: String
         switch state {
-        case .enabled: loginItemSummary = "已加入 macOS 登录项"
-        case .requiresApproval: loginItemSummary = "需要在系统设置中允许 MochiMount 登录时打开"
-        case .notRegistered: loginItemSummary = "登录 Mac 时保持关闭"
-        case .notFound: loginItemSummary = "请从固定位置打开完整的 MochiMount.app 再设置"
-        @unknown default: loginItemSummary = "请在系统设置中查看登录项状态"
+        case .enabled: summary = "已加入 macOS 登录项"
+        case .requiresApproval: summary = "需要在系统设置中允许 MochiMount 登录时打开"
+        case .notRegistered: summary = "登录 Mac 时保持关闭"
+        case .notFound: summary = "请从固定位置打开完整的 MochiMount.app 再设置"
+        @unknown default: summary = "请在系统设置中查看登录项状态"
         }
+        if loginItemSummary != summary { loginItemSummary = summary }
     }
 
     func setLoginItemEnabled(_ enabled: Bool) {
@@ -193,6 +201,7 @@ final class CloudModel: ObservableObject {
             }
             nativeConfiguredAccount = account
         }
+        lastInspection = (account, ProcessInfo.processInfo.systemUptime)
         nativeFinderEnabled = true
         nativeFinderSummary = savedReadOnly ? "已启用 · 只读" : "已启用 · 可读写和按需下载"
     }
@@ -233,10 +242,15 @@ final class CloudModel: ObservableObject {
     }
 
     func openNativeFinder() {
-        guard nativeRoot != nil, let account = savedConnectionID else { return }
+        guard nativeRoot != nil, !openingFinder, let account = savedConnectionID,
+              ProcessInfo.processInfo.systemUptime - lastFinderOpen >= 0.8 else { return }
+        openingFinder = true
         Task {
-            do { try await NativeProviderHost.open(account: account) }
-            catch { if savedConnectionID == account { nativeFinderSummary = error.localizedDescription } }
+            defer { openingFinder = false }
+            do {
+                try await NativeProviderHost.open(account: account)
+                if savedConnectionID == account { lastFinderOpen = ProcessInfo.processInfo.systemUptime }
+            } catch { if savedConnectionID == account { nativeFinderSummary = error.localizedDescription } }
         }
     }
 
@@ -258,6 +272,7 @@ final class CloudModel: ObservableObject {
         center.publisher(for: NSWorkspace.didWakeNotification).receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             self.sleeping = false
+            self.lastInspection = nil
             self.refreshState()
             self.resumeWatch(soon: true)
         }.store(in: &observers)
@@ -307,6 +322,9 @@ final class CloudModel: ObservableObject {
     func refreshState() {
         guard started, startupChecked, !isBusy else { return }
         if finderNeedsRepair { return } // Wait for a full retry instead of masking a failed credential update.
+        if nativeFinderEnabled, connectionHealth == .healthy, let lastInspection,
+           lastInspection.account == savedConnectionID,
+           ProcessInfo.processInfo.systemUptime - lastInspection.time < 12 { return }
         inspectNativeFinder()
     }
 
@@ -427,8 +445,12 @@ final class CloudModel: ObservableObject {
     /// endpoint cannot stand in for a working File Provider configuration.
     private func runConnectionCheck(manual: Bool) async {
         guard let key = savedConnectionID else { return }
-        connectionHealth = .checking
-        healthMessage = "正在检查云盘连接。"
+        // Retain the last verified state during routine probes. A real failure
+        // still changes the status immediately and arms the recovery schedule.
+        if manual || connectionHealth != .healthy {
+            connectionHealth = .checking
+            healthMessage = "正在检查云盘连接。"
+        }
         nextRecoveryAt = nil
         let check: DAVProbeResult
         do {
@@ -442,6 +464,7 @@ final class CloudModel: ObservableObject {
         }
         guard key == savedConnectionID else { return }
         let wasRepairing = authorizationFailureDate != nil || authorizationAwaitingFinder == key
+        if !manual && nativeFinderBusy { return }
         noteDirectory(check)
         nativeFinderBusy = true
         defer { nativeFinderBusy = false }
@@ -590,7 +613,10 @@ final class CloudModel: ObservableObject {
                     try CredentialStore.write(secret, id: id)
                 }
             } else {
-                if let old { try await NativeProviderHost.disable(account: old.credentialID) }
+                if let old {
+                    try self.requireIdleWorkspace()
+                    try await NativeProviderHost.disable(account: old.credentialID)
+                }
                 try CredentialStore.write(secret, id: id)
                 var next = self.configuration
                 next.profile = ConnectionProfile(endpoint: url, username: name, credentialID: id)
@@ -688,6 +714,7 @@ final class CloudModel: ObservableObject {
     func mount() {
         guard !nativeFinderBusy else { return }
         perform("正在启用访达位置…") {
+            self.detachFailure = nil
             self.policy.reset()
             do {
                 try await self.attachNative(interactive: true)
@@ -698,11 +725,33 @@ final class CloudModel: ObservableObject {
         }
     }
 
-    func unmount() {
-        guard !nativeFinderBusy else { return }
+    private func requireIdleWorkspace() throws {
+        guard workspace?.hasWorkPreventingDetach == false else {
+            throw CloudFailure("仍有文件传输、校验或备份工作。请先在传输队列核对任务，完成后再试。")
+        }
+    }
+
+    func unmount(account: String) {
+        guard !nativeFinderBusy, !isBusy, account == savedConnectionID, isMounted else {
+            detachFailure = "访达位置状态已变化。请核对后重新操作。"
+            return
+        }
+        detachFailure = nil
         perform("正在停用访达位置…") {
-            let profile = try self.requireProfile()
-            try await NativeProviderHost.disable(account: profile.credentialID)
+            do {
+                try self.requireIdleWorkspace()
+                // Revoking the credential may succeed before macOS returns a domain
+                // removal error. Recheck actual registration after a partial failure.
+                self.nativeConfiguredAccount = nil
+                try await NativeProviderHost.disable(account: account)
+            } catch {
+                self.detachFailure = error.localizedDescription
+                if self.nativeConfiguredAccount == nil {
+                    do { try await self.syncNativeState(account: account, configure: false) }
+                    catch { self.handleFinderFailure(error) }
+                }
+                throw error
+            }
             self.saveIntent(.paused)
             self.policy.reset()
             self.nativeRoot = nil
@@ -729,6 +778,7 @@ final class CloudModel: ObservableObject {
             return
         }
         perform("正在移除连接…") { [self] in
+            try requireIdleWorkspace()
             try await NativeProviderHost.disable(account: profile.credentialID)
             let previous = configuration
             var next = previous
@@ -812,7 +862,7 @@ final class CloudModel: ObservableObject {
             defer { isBusy = false; resumeWatch(soon: connectionHealth == .idle && isMounted) }
             do { try await work() }
             catch {
-                refreshState()
+                lastInspection = nil
                 record("操作未完成", error.localizedDescription, .error)
             }
         }

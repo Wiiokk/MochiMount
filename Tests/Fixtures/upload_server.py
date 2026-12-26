@@ -70,6 +70,11 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self.reply(404)
         size = len(data) + (1 if self.path.startswith("/bad-size/") else 0)
+        if self.path.startswith("/late-size/") and ".kcloud-upload-" in self.path:
+            with lock:
+                received["metadata"] = received.get("metadata", 0) + 1
+                if received["metadata"] == 1:
+                    size = 0
         tag = '"opaque"' if key.startswith("/stable-tag/") else etag(data)
         self.reply(207, f"""<d:multistatus xmlns:d="DAV:"><d:response>
           <d:href>{escape(self.path)}</d:href><d:propstat><d:prop><d:resourcetype/>
@@ -93,6 +98,11 @@ class Handler(BaseHTTPRequestHandler):
             data = bytes(data)
         else:
             data = self.rfile.read(size)
+        if self.resource().startswith("/incomplete-put/"):
+            with lock:
+                received["put-400"] = received.get("put-400", 0) + 1
+                if received["put-400"] == 1:
+                    return self.reply(400)
         if self.resource().startswith("/put-timeout/"):
             return self.reply(504)
         with lock:

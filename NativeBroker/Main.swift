@@ -88,6 +88,12 @@ struct CloudFailure: LocalizedError {
         case .prune: try await DomainManager.prune(account: account, maxAgeHours: FinderCacheRetention.validated(request.maxAgeHours), reserveGiB: CacheDiskPressure.validated(request.reserveGiB))
         case .diskUsage: response.diskUsage = try await DomainManager.diskUsage(account: account)
         case .activity: response.activity = try await DomainManager.activity(account: account)
+        case .reviewPriorChanges:
+            guard let ids = request.transferIDs, !ids.isEmpty, ids.count <= 600 else { throw CloudFailure("无效的历史记录范围。") }
+            let data = try JSONEncoder().encode(ids)
+            response.pendingReview = try await DomainManager.providerResponse(account: account, timeout: 16) { proxy, reply in
+                proxy.reviewPriorChanges(request: data, reply: reply)
+            }
         case .verificationTarget:
             guard let ticket = request.transferID else { throw CloudFailure("缺少本次校验请求。") }
             response.verificationTarget = try await DomainManager.providerResponse(account: account) { proxy, reply in

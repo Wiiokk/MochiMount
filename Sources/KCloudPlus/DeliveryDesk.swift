@@ -208,7 +208,7 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
             let access = original.startAccessingSecurityScopedResource()
             defer { if access { original.stopAccessingSecurityScopedResource() } }
             guard let grant = DropDestinations().openGrant(in: root, account: report.account) else {
-                throw CloudFailure("没有访达位置的投递授权，请从麻薯投递口重新选择目录。")
+                throw CloudFailure("没有访达位置的投递授权，请在菜单栏的“选择文件上传”中重新选择目录。")
             }
             defer { grant.stopAccessingSecurityScopedResource() }
             let current = try await audit(report, deep: false, background: false)
@@ -229,7 +229,7 @@ final class DeliveryDesk: NSObject, ObservableObject, NSWindowDelegate {
                     let validate: @MainActor () async throws -> Void = { [self] in
                         try await workspace.validateDropDomain(account: report.account, root: grant)
                         let rules = try await NativeProviderHost.protectedTrash(account: report.account, .init(action: .rules))
-                        guard rules.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                        guard rules.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
                         guard components.first != rules.reservedDirectory, !BrowserSafety.possibleVault(components),
                               try await DAVFiles.metadata(at: remote, credentials: c) == nil else { throw DAVFileError.exists }
                         try await workspace.validateDropDomain(account: report.account, root: grant)
@@ -284,7 +284,7 @@ private struct DeliveryDeskView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Label("麻薯投递口", systemImage: "tray.and.arrow.up").font(Workbench.section)
+                Label("整包核对", systemImage: "checklist").font(Workbench.section)
                 Spacer()
                 if !model.history.isEmpty {
                     Picker("投递记录", selection: $model.selection) {
@@ -301,7 +301,7 @@ private struct DeliveryDeskView: View {
                 footer(entry)
             } else {
                 ContentUnavailableView("暂无投递清单", systemImage: "checklist",
-                    description: Text("从麻薯投递口提交文件或目录后，会在这里按原始清单核对。直接拖入访达的任务只显示在传输队列。"))
+                    description: Text("右键点击菜单栏图标，通过“选择文件上传”提交后，可在这里按清单核对。直接拖入访达的任务只显示在传输队列。"))
             }
             if !model.notice.isEmpty {
                 Text(model.notice).font(Workbench.note).foregroundStyle(Workbench.warning)

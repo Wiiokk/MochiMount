@@ -184,9 +184,15 @@ enum DAVFiles {
     }
 
     static func validateTarget(_ target: URL, under endpoint: URL) throws {
+        _ = try relativeComponents(of: target, under: endpoint)
+    }
+
+    static func relativeComponents(of target: URL, under endpoint: URL) throws -> ArraySlice<String> {
         try DAVProbe.validateEndpoint(endpoint)
-        guard DAVProbe.permittedRedirect(from: endpoint, to: target),
-              try pathComponents(target).starts(with: pathComponents(endpoint)) else { throw DAVFileError.invalidPath }
+        guard DAVProbe.permittedRedirect(from: endpoint, to: target) else { throw DAVFileError.invalidPath }
+        let parent = try pathComponents(endpoint), child = try pathComponents(target)
+        guard child.starts(with: parent) else { throw DAVFileError.invalidPath }
+        return child.dropFirst(parent.count)
     }
 
     private static func validName(_ name: String) -> Bool {

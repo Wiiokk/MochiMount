@@ -53,9 +53,9 @@ struct TransferPresentation {
     let verified: Bool
 
     init(job: CloudTransferItem, status: UploadStatus?) {
-        let complete = job.isUpload && job.state == .succeeded
+        let complete = job.transfersBytes && job.isUpload && job.state == .succeeded
         evidence = complete ? status : nil
-        warning = job.state == .failed || job.needsFileReview || evidence?.needsAttention == true
+        warning = (job.state == .failed && !job.recoveredFailure) || job.needsFileReview || evidence?.needsAttention == true
         verified = !warning && evidence?.contentVerified == true
         if warning { symbol = "exclamationmark.triangle" }
         else if verified { symbol = "checkmark.seal.fill" }

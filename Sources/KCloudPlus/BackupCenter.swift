@@ -237,7 +237,7 @@ struct BackupRule: Codable, Identifiable {
     private nonisolated static func checkProtection(_ rule: BackupRule) async throws {
         try Task.checkCancellation()
         let protection = try await NativeProviderHost.protectedTrash(account: rule.account, .init(action: .rules))
-        guard protection.safetyHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+        guard protection.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
         if let reserved = protection.reservedDirectory, rule.target.first == reserved { throw DAVFileError.invalidPath }
     }
 

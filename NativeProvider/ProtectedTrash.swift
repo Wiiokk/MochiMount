@@ -5,11 +5,12 @@ import Foundation
 /// The journal is private to the extension. Its directory includes the DAV login and domain.
 struct ProtectedTrash {
     enum Failure: LocalizedError {
-        case safety, foreign, invalidReview
+        case safety, pendingTreeReview, foreign, invalidReview
         case busy, reserved, displaced, retry, changed, expired, noEntry, parent, occupied, storage, invalidBackup, incompatible, tooLarge
         var errorDescription: String? {
             switch self {
             case .safety: return "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。"
+            case .pendingTreeReview: return "另一个文件夹的删除仍待复核。当前文件夹已保留，其他同步可以继续。请先在“最近删除”中查看保护记录。"
             case .foreign: return "导入的副本由原 Mac 管理，请在原 Mac 调整期限或锁定状态。"
             case .invalidReview: return "待复核的操作已变更，请刷新后重新确认。"
             case .invalidBackup: return "恢复记录无效，或与当前账号和授权目录不匹配。"
@@ -129,7 +130,15 @@ struct ProtectedTrash {
     }
 
     func requireSafeWrite() throws {
-        if try riskState().hold != nil { throw Failure.safety }
+        if try riskState().hold?.pausesAllWrites == true { throw Failure.safety }
+    }
+
+    // A refused directory removal is local to that path. Never feed it back
+    // to Finder as a retryable network error, or pause unrelated uploads.
+    func blocksRemoval(_ url: URL) throws -> Bool {
+        guard let held = try riskState().hold, held.event == .tree else { return false }
+        let path = try Self.path(url, under: credentials.endpoint)
+        return path.starts(with: held.path) || held.path.starts(with: path)
     }
 
     func checkRisk(_ event: FinderSafetyHold.Event, url: URL, count: Int = 1,
@@ -139,7 +148,16 @@ struct ProtectedTrash {
         guard !path.isEmpty || event == .pause else { throw DAVFileError.invalidPath }
         var blocked = false
         try updateRisk { state in
-            guard state.hold == nil else { throw Failure.safety }
+            if let hold = state.hold {
+                if event == .tree && hold.event == .tree &&
+                    !path.starts(with: hold.path) && !hold.path.starts(with: path) {
+                    throw Failure.pendingTreeReview
+                }
+                if hold.pausesAllWrites || event == .tree ||
+                    (event == .remove && (path.starts(with: hold.path) || hold.path.starts(with: path))) {
+                    throw Failure.safety
+                }
+            }
             let identity = path.joined(separator: "/") + "\u{0}" + (version ?? "") + "\u{0}" + String(count)
             let key = Data(SHA256.hash(data: Data(identity.utf8)))
             if let once = state.approval, once.event == event, once.key == key,
@@ -189,6 +207,11 @@ struct ProtectedTrash {
     func guardUserPath(_ url: URL) throws {
         let path = try Self.path(url, under: credentials.endpoint)
         if let journal = try saved(), journal.owned && path.first == journal.vault { throw Failure.reserved }
+    }
+
+    func ownedVaultName() throws -> String? {
+        guard let journal = try saved(), journal.owned else { return nil }
+        return journal.vault
     }
 
     /// A user collection with a similar name, including one left by another Mac, is ordinary content.
@@ -427,6 +450,7 @@ struct ProtectedTrash {
         try guardUserPath(entry.url)
         let path = try Self.path(entry.url, under: credentials.endpoint)
         guard !path.isEmpty else { throw DAVFileError.invalidPath }
+        if try blocksRemoval(entry.url) { throw Failure.safety }
         if entry.isDirectory && recursive {
             let size = try await ProviderDAVWrites.childrenForMutation(entry, credentials).count
             if size >= 30 { try checkRisk(.tree, url: entry.url, count: size, version: entry.etag) }

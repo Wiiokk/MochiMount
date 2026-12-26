@@ -63,10 +63,12 @@ private enum CloudPage: String, Identifiable {
     @Published var revealPassword = false
     @Published var confirmForget = false
     @Published var confirmDisableFinder = false
+    @Published var disableAccount: String?
+    @Published var showBusyWarning = false
     @Published var confirmReadOnly = false
     @Published var justCopied = false
     @Published var settingsFilter = ""
-    @Published var settingsScope = 0
+    @Published var settingsScope = 1
     @Published var openVersions = false
 }
 
@@ -94,9 +96,10 @@ private enum CloudPage: String, Identifiable {
             sidebar
                 .navigationSplitViewColumnWidth(min: 176, ideal: 190, max: 236)
         } detail: {
-            detail
-                .id(navigation.page)
-                .transition(.identity)
+            GeometryReader { bounds in
+                detail
+                    .frame(width: bounds.size.width, height: bounds.size.height, alignment: .topLeading)
+            }
                 .buttonStyle(MochiButtonStyle())
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Workbench.background)
@@ -104,22 +107,13 @@ private enum CloudPage: String, Identifiable {
                 .toolbarBackground(Workbench.background, for: .windowToolbar)
                 .toolbarBackground(.visible, for: .windowToolbar)
                 .toolbar {
-                    if model.isConfigured && navigation.page == .overview {
-                        ToolbarItemGroup(placement: .automatic) {
-                            Button { DeliveryDesk.show(workspace: workspace) } label: { Image(systemName: "checklist") }
-                                .buttonStyle(.automatic).help("整包核对").accessibilityLabel("整包核对")
-                            Button { model.pendingPage = "versions" } label: { Image(systemName: "clock.arrow.circlepath") }
-                                .buttonStyle(.automatic).help("历史版本").accessibilityLabel("历史版本")
-                        }
-                    }
                     if model.isConfigured {
                         ToolbarItem(placement: .automatic) {
                             Button { SearchWindow.show(model) } label: { Image(systemName:"magnifyingglass") }
                                 .buttonStyle(.automatic).help("搜索云盘 ⇧⌘F").accessibilityLabel("搜索云盘")
                         }
                     }
-                    if model.isBusy { ToolbarItem(placement: .automatic) { ProgressView().controlSize(.small) } }
-                    if model.isConfigured && navigation.page != .overview && (navigation.page != .connection || model.isMounted) {
+                    if model.isConfigured {
                         ToolbarItem(placement: .primaryAction) {
                             FinderEntryControl(model: model).buttonStyle(.automatic)
                         }
@@ -131,12 +125,15 @@ private enum CloudPage: String, Identifiable {
         }
         .navigationSplitViewStyle(.balanced)
         .mochiScrollEdge()
-        .frame(minWidth: 800, minHeight: 505)
+        .frame(minWidth: 850, minHeight: 560)
         .onAppear {
             handleNavigation(model.pendingPage)
         }
         .onChange(of: model.pendingPage) { _, value in handleNavigation(value) }
-        .onChange(of: navigation.page) { _, _ in navigation.revealPassword = false }
+        .onChange(of: navigation.page) { _, page in
+            navigation.revealPassword = false
+            if page != .advanced { navigation.settingsFilter = "" }
+        }
         .onChange(of: model.savedConnectionID) { _, _ in
             if !model.isConfigured { navigation.page = .overview }
         }
@@ -148,8 +145,16 @@ private enum CloudPage: String, Identifiable {
         }
         .alert("停用访达位置？", isPresented: $navigation.confirmDisableFinder) {
             Button("取消", role: .cancel) {}
-            Button("停用位置", role: .destructive) { model.unmount() }
+            Button("停用位置", role: .destructive) {
+                if let account = navigation.disableAccount { model.unmount(account: account) }
+            }
         } message: { Text("macOS 将从访达移除“123云盘”。请先完成正在进行的文件传输。") }
+        .alert("还有工作未完成", isPresented: $navigation.showBusyWarning) {
+            Button("查看传输队列") { navigation.page = .transfers }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请等文件传输、校验或备份完成后再操作。访达位置和已保存的连接保持不变。")
+        }
         .alert("移除已保存的连接？", isPresented: $navigation.confirmForget) {
             Button("取消", role: .cancel) {}
             Button("移除连接", role: .destructive) { model.forgetConnection() }
@@ -191,7 +196,11 @@ private enum CloudPage: String, Identifiable {
             SyncIssuesPane(workspace: workspace, isConfigured: model.isConfigured, openConnection: { navigation.page = .connection })
         case .storage:
             CacheUsagePane(workspace: workspace, account: model.savedConnectionID, finderEnabled: model.nativeFinderEnabled,
-                           openSettings: { navigation.page = .advanced }, openConnection: { navigation.page = .connection },
+                           openSettings: {
+                               navigation.settingsScope = 2
+                               navigation.settingsFilter = ""
+                               navigation.page = .advanced
+                           }, openConnection: { navigation.page = .connection },
                            openTransfer: showTransfer)
         case .overview:
             MochiVolumeHome(model: model, workspace: workspace,
@@ -201,7 +210,11 @@ private enum CloudPage: String, Identifiable {
                             openStorage: { navigation.page = .storage },
                             openIssues: { navigation.page = .issues },
                             openSettings: { navigation.page = .advanced },
-                            requestDisable: { navigation.confirmDisableFinder = true })
+                            requestDisable: {
+                                guard !workspace.hasWorkPreventingDetach else { navigation.showBusyWarning = true; return }
+                                navigation.disableAccount = model.savedConnectionID
+                                navigation.confirmDisableFinder = true
+                            })
         default:
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -215,7 +228,9 @@ private enum CloudPage: String, Identifiable {
                 .frame(maxWidth: 740, alignment: .leading)
                 .padding(.horizontal, 24).padding(.vertical, 20)
                 .frame(maxWidth: .infinity)
-            }.mochiScrollEdge()
+            }
+            .id(navigation.page)
+            .mochiScrollEdge()
         }
     }
 
@@ -239,18 +254,6 @@ private enum CloudPage: String, Identifiable {
     }
 
     private var sidebar: some View {
-        GeometryReader { bounds in
-            sidebarContents(compact: bounds.size.height < 570)
-        }
-    }
-
-    @ViewBuilder private var managementEntries: some View {
-        sidebarItem(.connection)
-        sidebarItem(.advanced)
-        sidebarItem(.diagnostics)
-    }
-
-    private func sidebarContents(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 9) {
                 CloudBrandMark(side: 34)
@@ -261,7 +264,7 @@ private enum CloudPage: String, Identifiable {
             .foregroundStyle(Workbench.ink)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.horizontal, 9).padding(.top, compact ? 2 : 5).padding(.bottom, compact ? 3 : 10)
+            .padding(.horizontal, 9).padding(.top, 4).padding(.bottom, 8)
             List(selection: Binding<CloudPage?>(get: { navigation.page }, set: { if let p = $0 { navigation.page = p } })) {
                 Section {
                     sidebarItem(.overview)
@@ -269,54 +272,22 @@ private enum CloudPage: String, Identifiable {
                     sidebarItem(.issues)
                     sidebarItem(.storage)
                     sidebarItem(.trash)
-                    sidebarItem(.backup)
-                    sidebarItem(.organize)
                 } header: { sidebarHeading("工作区") }
-                if !compact {
-                    Section { managementEntries } header: { sidebarHeading("管理") }
-                }
                 Section {
-                    if compact { managementEntries }
-                    sidebarItem(.files)
-                    sidebarItem(.offline)
-                } header: { sidebarHeading(compact ? "管理与工具" : "辅助工具") }
+                    sidebarItem(.connection)
+                    sidebarItem(.advanced)
+                } header: { sidebarHeading("管理") }
             }
             .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, compact ? 26 : 30)
+            .transaction { $0.animation = nil }
+            .environment(\.defaultMinListRowHeight, 30)
             .scrollContentBackground(.hidden)
             .tint(Workbench.accent)
             Divider().mochiTrayEdge().padding(.horizontal, 13)
-            if navigation.page == .overview && model.nativeFinderEnabled && model.connectionHealth == .healthy &&
-                model.authorizationFailureDate == nil && !model.finderNeedsRepair {
-                cachePolicy
-            } else {
-                connectionIndicator
-            }
+            connectionIndicator
         }
         .background { MochiBinder().ignoresSafeArea(.container, edges: .top) }
         .accessibilityElement(children: .contain).accessibilityLabel("工作区导航")
-    }
-
-    private var cachePolicy: some View {
-        let hours = model.savedFinderCacheHours
-        let duration = hours == 24 ? "24 小时" : "\(hours / 24) 天"
-        return Button {
-            navigation.settingsFilter = ""
-            navigation.settingsScope = 2
-            navigation.page = .advanced
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: "clock").font(.system(size: 14)).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("临时下载").font(Workbench.note.weight(.medium)).foregroundStyle(Workbench.ink)
-                    Text("闲置保留 " + duration).font(Workbench.meta)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
-            }
-            .foregroundStyle(Workbench.stone).padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 52).contentShape(Rectangle())
-        }.buttonStyle(.plain).help("在偏好设置中调整临时下载保留时间")
     }
 
     private var connectionIndicator: some View {
@@ -339,7 +310,7 @@ private enum CloudPage: String, Identifiable {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(Workbench.note.weight(.semibold)).foregroundStyle(Workbench.ink)
                     if configured {
-                        Text(model.finderNeedsRepair ? "访达位置未就绪" : model.nativeFinderEnabled ? "访达位置已启用" :
+                        Text(model.finderNeedsRepair ? "访达位置未就绪" : workspace.finderStatusStale ? "访达进度待更新" : model.nativeFinderEnabled ? "访达位置已启用" :
                                 model.nativeFinderRegistered ? "等待访达授权" : "访达位置未启用")
                             .font(Workbench.meta).foregroundStyle(Workbench.stone)
                     }
@@ -371,10 +342,9 @@ private enum CloudPage: String, Identifiable {
                 if selected && activeState == .key { Image(systemName: page.symbol) }
                 else { Image(systemName: page.symbol).foregroundStyle(Workbench.stone) }
             }
-            .symbolEffectsRemoved(reduceMotion || !selected)
-            .symbolEffect(.bounce, options: .speed(1.25), value: selected)
         }
-        .badge(page == .transfers ? workspace.activeTransferCount : (page == .issues ? workspace.syncIssues.count : 0))
+        .accessibilityLabel(Text(page.name))
+        .badge(page == .transfers ? workspace.activeTransferCount : (page == .issues ? workspace.activeIssueCount : 0))
         .tag(page)
     }
 
@@ -478,7 +448,10 @@ private enum CloudPage: String, Identifiable {
                 .font(Workbench.meta).foregroundStyle(Workbench.stone)
             Spacer()
             if model.isConfigured {
-                Button("移除已保存的连接…") { navigation.confirmForget = true }
+                Button("移除已保存的连接…") {
+                    if workspace.hasWorkPreventingDetach { navigation.showBusyWarning = true }
+                    else { navigation.confirmForget = true }
+                }
                     .controlSize(.small).mochiSecondaryControl()
                     .disabled(model.isMounted || model.isBusy || model.nativeFinderBusy)
             }
@@ -502,13 +475,15 @@ private enum CloudPage: String, Identifiable {
                        "下载与磁盘 临时下载保留时间 缓存 磁盘可用空间阈值 智能 文档 视频 压缩包 高频 常用",
                        "网络与传输 上传 下载 策略 流量 低电量 限速 热点 自动识别 优先 排队 小文件 大文件 夜间 1 GB 队列 每日 阈值",
                        "快捷键与隐私 菜单栏 文件名 隐藏 投屏 快速搜索 组合键",
-                       "迁移与索引 导入 导出 设置 备份 保护规则 常用目录 清除 搜索索引"]
+                       "迁移与索引 导入 导出 设置 备份 保护规则 常用目录 清除 搜索索引",
+                       "更多工具 自动备份 整理与历史 应用文件浏览器 应用离线库 诊断记录 整包核对 历史版本"]
         let words = navigation.settingsFilter.split(separator: " ")
         if words.isEmpty {
             switch navigation.settingsScope {
             case 1: return [0, 1]
             case 2: return [2, 3]
             case 3: return [4, 5]
+            case 4: return [6]
             default: break
             }
         }
@@ -523,12 +498,25 @@ private enum CloudPage: String, Identifiable {
         settingsContent
     }
 
+    private func toolRow(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).frame(width: 20).foregroundStyle(Workbench.stone)
+                Text(title).foregroundStyle(Workbench.ink)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Workbench.stone)
+            }
+            .frame(minHeight: 42).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var scopePicker: some View {
         Picker("设置分组", selection: $navigation.settingsScope) {
-            Text("全部").tag(0)
             Text("通用").tag(1)
             Text("存储与传输").tag(2)
             Text("隐私与迁移").tag(3)
+            Text("更多工具").tag(4)
         }.labelsHidden().pickerStyle(.segmented).frame(width: 330)
             .disabled(!navigation.settingsFilter.isEmpty)
     }
@@ -545,6 +533,19 @@ private enum CloudPage: String, Identifiable {
     }
 
     @ViewBuilder private var settingsContent: some View {
+        if settingsGroups.contains(6) {
+            settingsSection("更多工具", symbol: "wrench.and.screwdriver") {
+                ForEach([CloudPage.backup, .organize, .files, .offline, .diagnostics]) { page in
+                    toolRow(page.name, symbol: page.symbol) { navigation.page = page }
+                    settingRule
+                }
+                toolRow("整包核对", symbol: "checklist") { DeliveryDesk.show(workspace: workspace) }
+                    .disabled(!model.isConfigured)
+                settingRule
+                toolRow("历史版本", symbol: "clock.arrow.circlepath") { model.pendingPage = "versions" }
+                    .disabled(!model.isConfigured)
+            }
+        }
         if settingsGroups.isEmpty {
             Text("没有匹配的设置。请尝试“恢复”“限速”或“缓存”。").foregroundStyle(Workbench.stone).padding(.vertical, 18)
         }
@@ -708,8 +709,13 @@ private enum CloudPage: String, Identifiable {
             settingRule
             diagnosticRow("访达位置", model.nativeFinderSummary, warning: model.finderNeedsRepair)
             settingRule
-            diagnosticRow("同步任务", "\(workspace.activeTransferCount) 项传输中 · \(workspace.syncIssues.count) 项问题待处理",
-                          warning: !workspace.syncIssues.isEmpty)
+            diagnosticRow("同步任务", "\(workspace.activeTransferCount) 项传输中 · \(workspace.activeIssueCount) 项问题待处理",
+                          warning: workspace.activeIssueCount > 0)
+            if let review = workspace.lastPendingReview {
+                settingRule
+                diagnosticRow("访达上次核对", "\(review.checkedAt.formatted(date: .omitted, time: .standard)) · \(review.pending) 项待同步 · \(review.uploading) 项上传中 · \(review.uploadErrors) 项上传异常",
+                              warning: review.uploadErrors > 0)
+            }
             if !ready && !model.finderNeedsRepair && !model.healthMessage.isEmpty {
                 settingRule
                 Text(model.healthMessage).font(Workbench.note).foregroundStyle(healthColor)

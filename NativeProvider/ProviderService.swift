@@ -1,5 +1,6 @@
 import Foundation
 import FileProvider
+import OSLog
 
 final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListenerDelegate, NativeProviderBootstrap {
     let domain: NSFileProviderDomain
@@ -44,9 +45,67 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
             reply(nil)
         } catch { reply("无法保存访达位置的钥匙串凭据。\((error as NSError).code)") }
     }
+    func pendingChanges(failedUpload: String?, reply: @escaping (Data?, String?) -> Void) {
+        let task = Task.detached(priority: .utility) { [domain] in
+            let log = Logger(subsystem: "app.kcloudplus.desktop", category: "PendingChanges")
+            do {
+                guard let manager = NSFileProviderManager(for: domain) else { throw NSFileProviderError(.providerNotFound) }
+                let target = failedUpload.map { NSFileProviderItemIdentifier($0) }
+                let pending = try await SystemSetPage.pendingUpload(target, enumerator: manager.enumeratorForPendingItems())
+                if target == nil { log.notice("Pending changes present: \(pending, privacy: .public)") }
+                reply(try JSONEncoder().encode(pending), nil)
+            } catch {
+                log.error("Pending enumeration failed with code \((error as NSError).code, privacy: .public)")
+                reply(nil, "无法核实访达待同步项目（\((error as NSError).code)）。")
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 12) { task.cancel() }
+    }
+
+    func reviewPriorChanges(request: Data, reply: @escaping (Data?, String?) -> Void) {
+        let task = Task.detached(priority: .utility) { [domain] in
+            let log = Logger(subsystem: "app.kcloudplus.desktop", category: "PendingChanges")
+            do {
+                guard request.count <= 32_768, let manager = NSFileProviderManager(for: domain) else {
+                    throw NSFileProviderError(.providerNotFound)
+                }
+                let ids = try JSONDecoder().decode(Set<UUID>.self, from: request)
+                guard !ids.isEmpty, ids.count <= 600 else { throw NSFileProviderError(.noSuchItem) }
+                let set = try await SystemSetPage.completePendingSet(manager.enumeratorForPendingItems())
+                let index = NativeProviderIndex(account: domain.identifier.rawValue)
+                let inactive = try ProviderActivity.shared.inactiveNotes(domain, ids: ids) { item, parent, name in
+                    // Legacy failed MKCOL records may not have acquired a Finder ID.
+                    // Only an existing, indexed directory can be checked this way.
+                    let id: NSFileProviderItemIdentifier
+                    if let item { id = .init(item) }
+                    else {
+                        guard let child = try index.offlineIDs(root: .init(parent), relative: [name])[name],
+                              try index.cachedEntry(for: child)?.entry.isDirectory == true else { return false }
+                        id = child
+                    }
+                    return set.excludes(item: id.rawValue, parent: parent, name: name)
+                }
+                try Task.checkCancellation()
+                let result = PendingReview(inactive: inactive, pending: set.count, uploading: set.uploading,
+                                           uploadErrors: set.errors, checkedAt: Date())
+                log.notice("System pending \(set.count, privacy: .public), uploading \(set.uploading, privacy: .public), errors \(set.errors, privacy: .public), historical \(inactive.count, privacy: .public)")
+                reply(try JSONEncoder().encode(result), nil)
+            } catch {
+                log.error("Pending review failed with code \((error as NSError).code, privacy: .public)")
+                reply(nil, "访达未能完成历史核对，保留所有待处理记录。")
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 12) { task.cancel() }
+    }
+
     func revoke(reply: @escaping (String?) -> Void) {
+        let account = domain.identifier.rawValue
+        let busy = "访达正在处理文件，请等任务完成后再试。"
+        guard ProviderPendingWrites.shared.beginRevoke(account) else { reply(busy); return }
+        defer { ProviderPendingWrites.shared.endRevoke(account) }
+        guard !ProviderActivity.shared.hasRunningWork(domain) else { reply(busy); return }
         do {
-            try NativeProviderVault.remove(domain:domain.identifier.rawValue)
+            try NativeProviderVault.remove(domain: account)
             Task { await ProviderOfflineReadiness.shared.invalidate(domain); reply(nil) }
         }
         catch { reply("无法撤销访达位置的钥匙串授权。\((error as NSError).code)") }

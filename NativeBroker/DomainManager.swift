@@ -75,8 +75,15 @@ enum DomainManager {
     static func disable(account: String) async throws {
         guard let domain = try await domain(account) else { return }
         let prefix = domain.identifier.rawValue
-        if UserDefaults.standard.bool(forKey: prefix + ".configured") {
+        if domain.userEnabled || UserDefaults.standard.bool(forKey: prefix + ".configured") {
             if domain.userEnabled {
+                // Do not revoke until the running File Provider confirmed its
+                // pending set was completely enumerated and empty.
+                let empty: Bool
+                do { empty = try await pendingSetEmpty(account: account) }
+                catch { throw CloudFailure("暂时无法核实访达待同步项目，已保留连接。") }
+                guard empty else { throw CloudFailure("访达仍有未同步的改动，已保留连接。请核对同步问题和访达中的文件状态。") }
+                try Task.checkCancellation()
                 try await message(domain) { proxy, done in proxy.revoke(reply: done) }
             } else {
                 do {

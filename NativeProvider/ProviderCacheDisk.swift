@@ -2,61 +2,6 @@ import Darwin
 import FileProvider
 import Foundation
 
-/// Enumerate the system's materialized or pending set. An empty page is the required starting cookie.
-final class SystemSetPage: NSObject, NSFileProviderEnumerationObserver, @unchecked Sendable {
-    typealias Page = ([NSFileProviderItem], NSFileProviderPage?)
-    private let lock = NSLock()
-    private var items: [NSFileProviderItem] = []
-    private var continuation: CheckedContinuation<Page, Error>?
-    private var ended = false
-
-    func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
-        lock.withLock { if !ended { items.append(contentsOf: updatedItems) } }
-    }
-    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
-        finish { .success(($0, nextPage)) }
-    }
-    func finishEnumeratingWithError(_ error: Error) { finish { _ in .failure(error) } }
-
-    private func finish(_ result: ([NSFileProviderItem]) -> Result<Page, Error>) {
-        lock.lock()
-        guard !ended else { lock.unlock(); return }
-        ended = true
-        let waiter = continuation
-        continuation = nil
-        let response = result(items)
-        items.removeAll()
-        lock.unlock()
-        waiter?.resume(with: response)
-    }
-
-    private func read(_ enumerator: NSFileProviderEnumerator, cookie: NSFileProviderPage) async throws -> Page {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { waiter in
-                lock.lock()
-                guard !ended else { lock.unlock(); waiter.resume(throwing: CancellationError()); return }
-                continuation = waiter
-                lock.unlock()
-                enumerator.enumerateItems(for: self, startingAt: cookie)
-            }
-        } onCancel: { self.finishEnumeratingWithError(CancellationError()) }
-    }
-
-    static func all(from enumerator: NSFileProviderEnumerator) async throws -> [NSFileProviderItem] {
-        var page: NSFileProviderPage? = NSFileProviderPage(Data())
-        var rows: [NSFileProviderItem] = []
-        var visited = Set<Data>()
-        while let cookie = page {
-            try Task.checkCancellation()
-            guard visited.insert(cookie.rawValue).inserted else { throw NSFileProviderError(.pageExpired) }
-            let result = try await SystemSetPage().read(enumerator, cookie: cookie)
-            rows += result.0
-            page = result.1
-        }
-        return rows
-    }
-}
-
 enum ProviderCacheDisk {
     static func scan(domain: NSFileProviderDomain, reserveGiB: Int = 0, maintain: Bool = false,
                      busy: ([String]) -> Bool = { _ in false }) async throws -> CacheDiskUsage {

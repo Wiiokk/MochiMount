@@ -19,10 +19,18 @@ import SwiftUI
         workspace.syncIssues.filter { matches([$0.name, $0.reason, $0.sourceTitle, $0.operationTitle]) }
     }
 
-    private var groups: [[SyncIssue]] {
+    private struct IssueGroup: Identifiable {
+        let id: String
+        let items: [SyncIssue]
+    }
+
+    private var groups: [IssueGroup] {
         let grouped = Dictionary(grouping: filtered, by: \.reason)
         var seen = Set<String>()
-        return filtered.compactMap { seen.insert($0.reason).inserted ? grouped[$0.reason] : nil }
+        return filtered.compactMap { issue in
+            guard seen.insert(issue.reason).inserted, let items = grouped[issue.reason] else { return nil }
+            return IssueGroup(id: issue.reason, items: items)
+        }
     }
 
     private var history: [ClearedSyncIssue] {
@@ -50,14 +58,13 @@ import SwiftUI
             if !workspace.issueActionMessage.isEmpty && !local.showingCleared {
                 Divider().mochiTrayEdge()
                 Label(workspace.issueActionMessage, systemImage: "info.circle")
-                    .font(.callout).textSelection(.enabled)
+                    .font(.callout).lineLimit(2).help(workspace.issueActionMessage).textSelection(.enabled)
                     .padding(.horizontal, 16).padding(.vertical, 8)
             }
         }
         .mochiCollectionTray()
-        .mochiFeedback(local.showingCleared)
         .sheet(item: $local.comparison) { ConflictComparisonSheet(issue: $0, workspace: workspace) }
-        .task(id: isConfigured) { if isConfigured { workspace.refreshFinderActivity() } }
+        .task(id: isConfigured) { if isConfigured { workspace.refreshFinderActivity(ifStale: true) } }
         .onChange(of: workspace.syncIssues.isEmpty) { before, after in
             local.resolved = !before && after && !local.showingCleared
         }
@@ -86,7 +93,14 @@ import SwiftUI
                     .mochiSecondaryControl().help("返回待处理问题")
                 Text("已清除").font(.callout.weight(.semibold))
             } else {
-                Text("\(workspace.syncIssues.count) 项待处理").font(.callout.weight(.semibold)).monospacedDigit()
+                let current = workspace.activeIssueCount
+                let past = workspace.syncIssues.count - current
+                Text("\(current) 项待处理").font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
+                if past > 0 {
+                    Label("\(past) 条历史", systemImage: "clock").font(Workbench.note.monospacedDigit())
+                        .foregroundStyle(Workbench.stone).fixedSize()
+                        .help("核对时访达没有对应的待同步操作。旧记录仍可查看，未据此认定上传成功。")
+                }
             }
             Spacer(minLength: 3)
             CollectionSearchField(title: "筛选问题", accessibilityTitle: "按名称、来源或原因筛选同步问题", text: $local.query)
@@ -121,36 +135,12 @@ import SwiftUI
         if filtered.isEmpty {
             emptyState.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(selection: $local.selection) {
-                ForEach(groups, id: \.first?.id) { group in
-                    if group.count > 1, let first = group.first {
-                        Section {
-                            ForEach(group) { issue in activeIssue(issue) }
-                        } header: {
-                            HStack {
-                                Text(first.reason).lineLimit(1).help(first.reason)
-                                Spacer()
-                                Button("选择同类 \(group.count) 项") { local.selection = Set(group.map(\.id)) }
-                                    .buttonStyle(.plain).foregroundStyle(Workbench.accent)
-                            }.font(Workbench.note)
-                        }
-                    } else if let issue = group.first { activeIssue(issue) }
-                }
-            }.listStyle(.inset)
-                .scrollContentBackground(.hidden)
-                .contextMenu(forSelectionType: String.self) { ids in
-                    if ids.count == 1, let id = ids.first, let issue = filtered.first(where: { $0.id == id }) {
-                        commands(issue)
-                        Divider()
-                    }
-                    if !ids.isEmpty {
-                        Button(ids.count == 1 ? "清除" : "清除 \(ids.count) 项") { clear(ids) }
-                    }
-                }
-                .onDeleteCommand { clear(local.selection) }
+            // A grouped AppKit list can advertise the height of every row to
+            // NavigationSplitView. Keep its document inside the remaining space.
+            GeometryReader { _ in issueList }
             if let selected {
                 Divider().mochiTrayEdge()
-                inspector(selected).id(selected.id).transition(.opacity)
+                inspector(selected).id(selected.id)
             } else if local.selection.count > 1 {
                 Divider().mochiTrayEdge()
                 Text("已选中 \(local.selection.count) 项").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -159,8 +149,39 @@ import SwiftUI
         }
     }
 
+    private var issueList: some View {
+        List(selection: $local.selection) {
+            ForEach(groups) { section in
+                let group = section.items
+                if group.count > 1, let first = group.first {
+                    Section {
+                        ForEach(group) { issue in activeIssue(issue) }
+                    } header: {
+                        HStack {
+                            Text(first.reason).lineLimit(1).help(first.reason)
+                            Spacer()
+                            Button("选择同类 \(group.count) 项") { local.selection = Set(group.map(\.id)) }
+                                .buttonStyle(.plain).foregroundStyle(Workbench.accent)
+                        }.font(Workbench.note)
+                    }
+                } else if let issue = group.first { activeIssue(issue) }
+            }
+        }.listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .contextMenu(forSelectionType: String.self) { ids in
+                if ids.count == 1, let id = ids.first, let issue = filtered.first(where: { $0.id == id }) {
+                    commands(issue)
+                    Divider()
+                }
+                if !ids.isEmpty {
+                    Button(ids.count == 1 ? "清除" : "清除 \(ids.count) 项") { clear(ids) }
+                }
+            }
+            .onDeleteCommand { clear(local.selection) }
+    }
+
     private func activeIssue(_ issue: SyncIssue) -> some View {
-        let subtitle = issue.sourceTitle + " · " + issue.operationTitle + (issue.canRetry ? " · 可重试" : "")
+        let subtitle = issue.sourceTitle + " · " + issue.operationTitle + (issue.isHistorical ? " · 历史记录" : (issue.canRetry ? " · 可重试" : ""))
         return issueRow(title: issue.name, subtitle: subtitle, date: issue.date, icon: icon(issue)).tag(issue.id)
     }
 
@@ -171,20 +192,22 @@ import SwiftUI
                                  detail: "") { EmptyView() }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(history, selection: $local.historySelection) { issue in
-                issueRow(title: issue.name, subtitle: issue.sourceTitle + " · " + issue.operationTitle,
-                         date: issue.clearedAt ?? issue.date, icon: "clock")
-                    .tag(issue.id)
-            }.listStyle(.inset)
-                .scrollContentBackground(.hidden)
-                .onChange(of: history.map(\.id), initial: true) { _, ids in
-                    if let current = local.historySelection, ids.contains(current) { return }
-                    local.historySelection = ids.first
-                }
+            GeometryReader { _ in
+                List(history, selection: $local.historySelection) { issue in
+                    issueRow(title: issue.name, subtitle: issue.sourceTitle + " · " + issue.operationTitle,
+                             date: issue.clearedAt ?? issue.date, icon: "clock")
+                        .tag(issue.id)
+                }.listStyle(.inset)
+                    .scrollContentBackground(.hidden)
+                    .onChange(of: history.map(\.id), initial: true) { _, ids in
+                        if let current = local.historySelection, ids.contains(current) { return }
+                        local.historySelection = ids.first
+                    }
+            }
             if let item = history.first(where: { $0.id == local.historySelection }) {
                 Divider().mochiTrayEdge()
                 VStack(alignment: .leading, spacing: 7) {
-                    Label(item.name, systemImage: "clock").font(.headline).textSelection(.enabled)
+                    Label(item.name, systemImage: "clock").font(.headline).lineLimit(1).truncationMode(.middle).help(item.name).textSelection(.enabled)
                     reasonText(item.reason)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -225,10 +248,10 @@ import SwiftUI
     }
 
     @ViewBuilder private func reasonText(_ reason: String) -> some View {
-        if reason.count > 235 || reason.split(separator: "\n").count > 3 {
+        if reason.count > 100 || reason.split(separator: "\n", omittingEmptySubsequences: false).count > 3 {
             ScrollView {
                 Text(reason).frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: 88, alignment: .topLeading).font(.callout).textSelection(.enabled)
+            }.frame(height: 66, alignment: .topLeading).font(.callout).textSelection(.enabled)
         } else {
             Text(reason).fixedSize(horizontal: false, vertical: true).font(.callout).textSelection(.enabled)
         }
@@ -237,11 +260,11 @@ import SwiftUI
     private func inspector(_ issue: SyncIssue) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(issue.name, systemImage: icon(issue)).font(.headline)
-                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                .lineLimit(1).truncationMode(.middle).help(issue.name).textSelection(.enabled)
             reasonText(issue.reason)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { commands(issue) }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 6) { commands(issue) }
+                Menu("处理问题") { commands(issue) }.fixedSize()
             }.controlSize(.small).padding(.top, 3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -273,6 +296,7 @@ import SwiftUI
     }
 
     private func icon(_ issue: SyncIssue) -> String {
+        if issue.isHistorical { return "clock" }
         if issue.canOpenConflict { return "doc.on.doc" }
         return issue.isAuthorization ? "key" : "exclamationmark.circle"
     }

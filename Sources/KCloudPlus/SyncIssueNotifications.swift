@@ -37,17 +37,63 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
         } catch { return "无法获取通知授权。请检查 macOS 通知设置。" }
     }
 
-    func post(_ issue: SyncIssue, account: String) {
-        guard let center, throttle.admits(issue.notificationGroup, now: Date()) else { return }
+    private var pending: [String: SyncIssue] = [:]
+    private var delivery: Task<Void, Never>?
+    private var pendingAccount: String?
+
+    /// Coalesce a Finder import into one notification. A retry that succeeded
+    /// during the grace period needs no banner. Keep every open issue in the UI.
+    func reconcile(_ issues: [SyncIssue], previous: Set<String>, account: String, silent: Bool) {
+        guard center != nil else { return }
+        if issues.isEmpty {
+            cancelDelivery()
+            // Batch confirmations have separate identifiers and must survive.
+            center?.removePendingNotificationRequests(withIdentifiers: ["mochi.sync.issues"])
+            center?.removeDeliveredNotifications(withIdentifiers: ["mochi.sync.issues"])
+            return
+        }
+        if pendingAccount != account { cancelDelivery(); pendingAccount = account }
+        let keeping = Set(pending.keys)
+        pending.removeAll(keepingCapacity: true)
+        for issue in issues {
+            let group = issue.notificationGroup
+            if keeping.contains(group) || (!silent && !previous.contains(group)) {
+                pending[group] = issue
+            }
+        }
+        guard !pending.isEmpty else { cancelDelivery(); return }
+        guard delivery == nil else { return }
+        delivery = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            self?.deliver(account: account)
+        }
+    }
+
+    private func cancelDelivery() {
+        delivery?.cancel()
+        delivery = nil
+        pending.removeAll()
+        pendingAccount = nil
+    }
+
+    private func deliver(account: String) {
+        guard account == pendingAccount, let center else { return }
+        let now = Date()
+        let fresh = pending.values.filter { throttle.admits($0.notificationGroup, now: now) }
+        cancelDelivery()
+        guard let issue = fresh.first(where: { $0.isAuthorization }) ??
+                fresh.max(by: { $0.date < $1.date }) else { return }
         let content = UNMutableNotificationContent()
-        content.title = issue.isAuthorization ? "123 云盘授权需要处理" :
-            (issue.canOpenConflict ? "MochiMount 已保留冲突副本" : "MochiMount 传输遇到问题")
+        content.title = fresh.count > 1 ? "MochiMount 有 \(fresh.count) 项同步问题" :
+            (issue.isAuthorization ? "123 云盘授权需要处理" :
+            (issue.canOpenConflict ? "MochiMount 已保留冲突副本" : "MochiMount 传输遇到问题"))
         content.body = "打开同步问题查看详情。"
         content.userInfo = ["account": account, "issue": issue.id]
-        center.add(UNNotificationRequest(identifier: issue.id, content: content, trigger: nil)) { _ in }
+        center.add(UNNotificationRequest(identifier: "mochi.sync.issues", content: content, trigger: nil)) { _ in }
     }
 
     func clear() {
+        cancelDelivery()
         throttle.reset()
         center?.removeAllPendingNotificationRequests()
         center?.removeAllDeliveredNotifications()
@@ -60,6 +106,7 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func clearIssues() {
+        cancelDelivery()
         throttle.reset()
         guard let center else { return }
         Task {
@@ -72,7 +119,8 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list])
+        // The active app already shows the issue count and the affected rows.
+        completionHandler(notification.request.content.userInfo["issue"] == nil ? [.banner, .list] : [.list])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

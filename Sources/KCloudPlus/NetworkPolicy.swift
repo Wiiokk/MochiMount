@@ -41,8 +41,8 @@ enum NetworkMode: String, Codable, CaseIterable {
             .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
     }
     func update(expensive: Bool, online: Bool) {
-        self.expensive = expensive
-        self.online = online
+        if self.expensive != expensive { self.expensive = expensive }
+        if self.online != online { self.online = online }
     }
 }
 
@@ -66,7 +66,7 @@ struct ReceiptBackoff {
 }
 
 extension CloudTransferItem {
-    var awaitingReceipt: Bool { state == .running && isUpload && totalBytes != nil && bytesDone >= (totalBytes ?? 0) }
+    var awaitingReceipt: Bool { state == .running && transfersBytes && isUpload && totalBytes != nil && bytesDone >= (totalBytes ?? 0) }
     var stage: String {
         if state == .queued, let notBefore, notBefore > Date() {
             return (frozen == true ? "已锁定 · " : "定时 · ") + notBefore.formatted(date: .abbreviated, time: .shortened)

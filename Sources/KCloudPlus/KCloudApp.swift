@@ -89,7 +89,6 @@ private struct CloudCommands: Commands {
             Divider()
             Button("启用访达位置") { model.mount() }.disabled(model.isBusy || model.isMounted || !model.isConfigured)
             Button("在访达中打开") { model.openVolume() }.disabled(!model.isMounted)
-            Button("停用访达位置") { model.unmount() }.disabled(!model.isMounted || model.isBusy)
             Divider()
             Button("测试连接") { model.testConnection() }.disabled(model.isBusy || !model.isConfigured)
         }

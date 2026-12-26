@@ -3,6 +3,18 @@ import Foundation
 /// The system's contents file is a different inode from the visible file in every case.
 @main enum UploadOriginChecks {
     static func main() async throws {
+        let folderURL = URL(string: "https://example.invalid/webdav/folder")!
+        let created = Date(timeIntervalSince1970: 1000)
+        func folder(_ date: Date?) -> DAVEntry {
+            DAVEntry(url: folderURL, name: "folder", isDirectory: true, size: nil,
+                     createdAt: date, modifiedAt: nil, etag: nil)
+        }
+        let proofOfFolder = PendingFolderCreation(entry: folder(created), recorded: created)
+        precondition(proofOfFolder.matches(folder(created), target: folderURL, now: created))
+        precondition(!proofOfFolder.matches(folder(nil), target: folderURL, now: created))
+        precondition(!proofOfFolder.matches(folder(created.addingTimeInterval(1)), target: folderURL, now: created))
+        precondition(!proofOfFolder.matches(folder(created), target: folderURL, now: created.addingTimeInterval(901)))
+        precondition(!proofOfFolder.matches(folder(created), target: folderURL.appendingPathComponent("other"), now: created))
         let fm = FileManager.default
         let scratch = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let server = URL(string: CommandLine.arguments[2])!
@@ -137,7 +149,20 @@ import Foundation
         let registry = ProviderPendingWrites()
         let key = ProviderPendingWrites.Key(domain: "fixture", item: "system-template")
         let provisional = ProviderUploadOrigin()
+        precondition(registry.beginOperation(key.domain))
+        precondition(registry.beginOperation(key.domain))
+        registry.endOperation(key.domain)
+        precondition(!registry.beginRevoke(key.domain))
+        precondition(registry.beginRevoke("another"))
+        precondition(!registry.beginOperation("another"))
+        registry.endRevoke("another")
+        registry.endOperation(key.domain)
+        precondition(registry.beginRevoke(key.domain))
+        precondition(!registry.beginRevoke(key.domain))
+        precondition(!registry.beginOperation(key.domain))
+        registry.endRevoke(key.domain)
         registry.insert(provisional, for: key)
+        precondition(!registry.beginRevoke(key.domain))
         let inFlight = Task {
             defer { registry.remove(provisional, for: key) }
             try await Task.sleep(for: .seconds(5))
@@ -150,7 +175,11 @@ import Foundation
         registry.insert(replay, for: key)
         do { try replay.beginCommit(); fatalError("A concurrent replay cannot publish over a live delete") } catch is CancellationError {}
         registry.remove(replay, for: key)
+        precondition(!registry.beginRevoke(key.domain))
         registry.endDelete(key)
+        precondition(registry.beginRevoke(key.domain))
+        registry.endRevoke(key.domain)
+        print("Detaching excluded during active operations, writes and deletes, isolated by domain")
         let published = ProviderUploadOrigin()
         registry.insert(published, for: key)
         try published.beginCommit()
