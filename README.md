@@ -1,4 +1,10 @@
-# MochiMount
+# MochiMount v0.1 · Finder integration and live transfers
+
+This is a historical snapshot of build 5. Use the [current release](https://github.com/Wiiokk/MochiMount/releases/latest) for regular use. The numbered archive keeps the original features and build number. Earlier guides may refer to the original numbering. This package is locally signed and has not been notarized by Apple.
+
+[Current guide in eight languages](https://github.com/Wiiokk/MochiMount#readme) · [MIT license](LICENSE)
+
+## Original notes
 
 MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边栏中的 **123云盘**，可以直接浏览、上传、改名和删除文件。云端文件先显示为占位文件，打开时下载，也可以提前固定在本机。
 

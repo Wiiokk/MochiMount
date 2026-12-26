@@ -14,8 +14,19 @@ for asset in Resources/AppIcon.icns Resources/MochiMark.png Resources/MochiMenuT
     fi
 done
 
-swift build -c release --arch arm64 --product "$name"
-binary_dir="$(swift build -c release --arch arm64 --show-bin-path)"
+sdk_path="$(xcrun --show-sdk-path)"
+sdk_version="$(xcrun --show-sdk-version)"
+# Swift Build with the Command Line Tools can record the deployment target
+# as the SDK version, which makes macOS use the legacy window appearance.
+swift_build=(xcrun swift build --build-system native --sdk "$sdk_path" -c release --arch arm64
+    -Xswiftc -file-prefix-map -Xswiftc "$PWD=/MochiMount")
+"${swift_build[@]}" --product "$name"
+binary_dir="$("${swift_build[@]}" --show-bin-path)"
+linked_sdk="$(xcrun vtool -show-build "$binary_dir/$name" | awk '$1 == "sdk" { print $2 }')"
+if [[ "$linked_sdk" != "$sdk_version" ]]; then
+    echo "主程序的链接 SDK 为 ${linked_sdk:-未知}，预期为 $sdk_version。请检查构建设置。" >&2
+    exit 1
+fi
 mkdir -p "$version_dir"
 stage_dir="$(mktemp -d 'dist/.mochimount-package.XXXXXXXX')"
 stage_dir="$(cd "$stage_dir" && pwd)"
@@ -23,6 +34,7 @@ trap 'rm -rf "$stage_dir"' EXIT
 app="$stage_dir/$name.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_dir/$name" "$app/Contents/MacOS/$name"
+xcrun strip -S "$app/Contents/MacOS/$name"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/{AppIcon.icns,MochiMark.png,MochiMenuTemplate.pdf,VolumeFolder.png,container-migration.plist} "$app/Contents/Resources/"
 bash Scripts/embed-native-provider.sh "$app"
