@@ -77,20 +77,20 @@ private struct CloudCommands: Commands {
     let show: (String) -> Void
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
-            Button("关于 MochiMount") { BuildInfoPanel.show(model: model) }
+            Button(tr("关于 MochiMount")) { BuildInfoPanel.show(model: model) }
         }
         CommandGroup(replacing: .appSettings) {
-            Button("偏好设置…") { show("advanced") }
+            Button(tr("偏好设置…")) { show("advanced") }
                 .keyboardShortcut(",", modifiers: .command)
         }
-        CommandMenu("云盘") {
-            Button("搜索云盘…") { SearchWindow.show(model) }
+        CommandMenu(tr("云盘")) {
+            Button(tr("搜索云盘…")) { SearchWindow.show(model) }
                 .keyboardShortcut("f", modifiers: [.shift, .command])
             Divider()
-            Button("启用访达位置") { model.mount() }.disabled(model.isBusy || model.isMounted || !model.isConfigured)
-            Button("在访达中打开") { model.openVolume() }.disabled(!model.isMounted)
+            Button(tr("启用访达位置")) { model.mount() }.disabled(model.isBusy || model.isMounted || !model.isConfigured)
+            Button(tr("在访达中打开")) { model.openVolume() }.disabled(!model.isMounted)
             Divider()
-            Button("测试连接") { model.testConnection() }.disabled(model.isBusy || !model.isConfigured)
+            Button(tr("测试连接")) { model.testConnection() }.disabled(model.isBusy || !model.isConfigured)
         }
     }
 }

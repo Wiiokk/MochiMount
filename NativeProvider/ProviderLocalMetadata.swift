@@ -169,7 +169,7 @@ final class ProviderActivity: @unchecked Sendable {
             rows[i].cancellable = false
             rows[i].issueKind = rows[i].conflictItemID == nil ? "interrupted" : "conflictCopy"
             rows[i].retryKind = rows[i].direction == "download" && rows[i].itemID != nil ? "download" : nil
-            rows[i].message = "扩展重新启动，请在访达核对同步结果。" + rows[i].message
+            rows[i].message = tr("扩展重新启动，请在访达核对同步结果。") + rows[i].message
         }
         // Preserve the resolution before routine successful transfers roll off
         // the 60-entry history. Older releases only resolved these in the UI.
@@ -283,7 +283,7 @@ final class ProviderActivity: @unchecked Sendable {
                 guard row.operation == "delete", row.recoveryOnly == true, row.state == "failed",
                       row.resolvedBy == nil, let key = row.itemID, !key.isEmpty,
                       row.issueKind == "deletionRefused" ||
-                      row.message == "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。"
+                      row.message == MochiLanguage.refused
                 else { return nil }
                 return key
             })
@@ -304,7 +304,7 @@ final class ProviderActivity: @unchecked Sendable {
                 && rows[i].state == "failed" && rows[i].recoveryOnly == true {
                 guard !rows[i].message.contains("MochiMount-Recovery-") else { continue }
                 rows[i].state = "cancelled"
-                rows[i].message = "已保留云端原件。"
+                rows[i].message = tr("已保留云端原件。")
                 rows[i].issueKind = nil
                 changed = true
             }
@@ -372,7 +372,7 @@ final class ProviderActivity: @unchecked Sendable {
         row.retryKind = state == "failed" && row.itemID != nil ? retryKind : nil
         row.state = state
         row.cancellable = state == "running" && downloads[key]?[id] != nil
-        if let message {
+        if let message = message.map(MochiLanguage.journalMessage) {
             // A recovery checkpoint identifies the parked original. Keep it alongside the actual failure.
             row.message = state == "failed" && !row.message.isEmpty && row.message != message ? message + "\n" + row.message : message
         }
@@ -465,7 +465,7 @@ final class ProviderTransferProgress: @unchecked Sendable {
         lock.withLock {
             context.conflictItemID = copy.itemIdentifier.rawValue
             context.conflictName = copy.filename
-            warning = "云端原件自上次同步后已有修改。本机更改已保存为“" + copy.filename + "”。"
+            warning = tr("云端原件自上次同步后已有修改。本机更改已保存为“") + copy.filename + tr("”。")
             activity.record(domain: domain, id: row, name: name, direction: direction, message: warning,
                             context: context, issueKind: "conflictCopy")
         }
@@ -500,16 +500,16 @@ final class ProviderTransferProgress: @unchecked Sendable {
             let state = error == nil ? "succeeded" : (cancelled ? "cancelled" : "failed")
             let cause = error.map { error -> String in
                 let ns = error as NSError
-                guard ns.domain == NSFileProviderErrorDomain else { return error.localizedDescription }
+                guard ns.domain == NSFileProviderErrorDomain else { return MochiLanguage.journalMessage(error.localizedDescription) }
                 switch ns.code {
-                case NSFileProviderError.versionNoLongerAvailable.rawValue: return "传输期间云端文件版本已变化，请重新下载当前版本。"
-                case NSFileProviderError.noSuchItem.rawValue: return "找不到这个云端项目，它可能已被移走或删除。"
+                case NSFileProviderError.versionNoLongerAvailable.rawValue: return tr("传输期间云端文件版本已变化，请重新下载当前版本。")
+                case NSFileProviderError.noSuchItem.rawValue: return tr("找不到这个云端项目，它可能已被移走或删除。")
                 case NSFileProviderError.notAuthenticated.rawValue: return "访达授权已失效，请在连接设置中重新验证。"
                 case NSFileProviderError.filenameCollision.rawValue: return "目标文件夹中已有同名项目，请先在访达核对文件名。"
-                default: return error.localizedDescription
+                default: return MochiLanguage.journalMessage(error.localizedDescription)
                 }
             }
-            let message = sourceRemoved ? "源文件已移走或移除，本次上传已停止。" : (cancelled ? "已取消。" : (cause ?? warning))
+            let message = sourceRemoved ? tr("源文件已移走或移除，本次上传已停止。") : (cancelled ? tr("已取消。") : (cause ?? warning))
             let auth = error.map { error -> Bool in
                 let ns = error as NSError
                 if ns.domain == NSFileProviderErrorDomain, ns.code == NSFileProviderError.notAuthenticated.rawValue { return true }

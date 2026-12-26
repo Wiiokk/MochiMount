@@ -66,7 +66,7 @@ extension ProviderService {
                     }
                 }
                 reply(try JSONEncoder().encode(result), nil)
-            } catch { reply(nil, "无法读取本机访达索引。") }
+            } catch { reply(nil, tr("无法读取本机访达索引。")) }
         }
         NSXPCConnection.current()?.invalidationHandler = { work.cancel() }
     }

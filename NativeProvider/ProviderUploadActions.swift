@@ -11,14 +11,14 @@ extension ProviderService {
             let endpoint = try NativeProviderVault.read(domain: account).endpoint
             let target = try NativeProviderIndex(account: account).consumeVerification(id, endpoint: endpoint)
             reply(try JSONEncoder().encode(target), nil)
-        } catch { reply(nil, "找不到本次校验请求，请在访达中重新选择文件。") }
+        } catch { reply(nil, tr("找不到本次校验请求，请在访达中重新选择文件。")) }
     }
 
     func conflictLocations(identifier: String, reply: @escaping (Data?, String?) -> Void) {
         do {
             guard let id = UUID(uuidString: identifier),
                   let items = try ProviderActivity.shared.conflictItems(domain, id: id) else {
-                reply(nil, "找不到与这条问题记录对应的两个文件。")
+                reply(nil, tr("找不到与这条问题记录对应的两个文件。"))
                 return
             }
             let account = domain.identifier.rawValue
@@ -38,7 +38,7 @@ extension ProviderService {
             do {
                 guard let id = UUID(uuidString: identifier),
                       let target = try ProviderActivity.shared.uploadTargets(domain, ids: [id])[id] else {
-                    reply(nil, "已找不到可核对的上传记录。")
+                    reply(nil, tr("已找不到可核对的上传记录。"))
                     return
                 }
                 let key = domain.identifier.rawValue
@@ -75,7 +75,7 @@ extension ProviderService {
             do {
                 let ids = try JSONDecoder().decode([UUID].self, from: request)
                 guard ids.count <= UploadCopyResult.limit else {
-                    reply(nil, "请选择不超过 \(UploadCopyResult.limit) 个项目。")
+                    reply(nil, tr("请选择不超过 \(UploadCopyResult.limit) 个项目。"))
                     return
                 }
                 let results = try await ProviderUploadCopies.process(domain: domain, ids: ids, release: release)
@@ -102,7 +102,7 @@ enum ProviderUploadCopies {
         for id in ids {
             try Task.checkCancellation()
             guard let target = targets[id] else {
-                results.append(.init(id: id, state: .unavailable, message: "没有可确认的上传记录。"))
+                results.append(.init(id: id, state: .unavailable, message: tr("没有可确认的上传记录。")))
                 continue
             }
             do {
@@ -113,7 +113,7 @@ enum ProviderUploadCopies {
                 var state = stat()
                 guard components.count > folder.count, components.starts(with: folder), lstat(url.path, &state) == 0,
                       state.st_mode & S_IFMT == S_IFREG else {
-                    results.append(.init(id: id, state: .unavailable, message: "访达中没有可识别的本地文件。"))
+                    results.append(.init(id: id, state: .unavailable, message: tr("访达中没有可识别的本地文件。")))
                     continue
                 }
                 if state.st_flags & UInt32(SF_DATALESS) != 0 {
@@ -122,20 +122,20 @@ enum ProviderUploadCopies {
                 }
                 let bytes = max(0, Int64(state.st_blocks)) * 512
                 if try index.ancestors(of: target.item).contains(where: store.isPinned) {
-                    results.append(.init(id: id, state: .retained, bytes: bytes, message: "文件或上级文件夹已长期保留。"))
+                    results.append(.init(id: id, state: .retained, bytes: bytes, message: tr("文件或上级文件夹已长期保留。")))
                 } else if state.st_nlink > 1 {
-                    results.append(.init(id: id, state: .protected, bytes: bytes, message: "本机有共享链接，已保留副本。"))
+                    results.append(.init(id: id, state: .protected, bytes: bytes, message: tr("本机有共享链接，已保留副本。")))
                 } else if release {
                     try await verifyAndRelease(domain: domain, manager: manager, target: target, index: index, store: store,
                                                url: url, original: state)
                     var after = stat()
                     let status = lstat(url.path, &after)
                     if status == 0, after.st_flags & UInt32(SF_DATALESS) != 0 {
-                        results.append(.init(id: id, state: .released, bytes: bytes, message: "云端和本机 SHA-256 均与上传原件一致。"))
+                        results.append(.init(id: id, state: .released, bytes: bytes, message: tr("云端和本机 SHA-256 均与上传原件一致。")))
                     } else if status != 0, errno == ENOENT {
                         results.append(.init(id: id, state: .cloudOnly))
                     } else {
-                        results.append(.init(id: id, state: .protected, bytes: bytes, message: "访达仍保留本机数据。请关闭预览后再试。"))
+                        results.append(.init(id: id, state: .protected, bytes: bytes, message: tr("访达仍保留本机数据。请关闭预览后再试。")))
                     }
                 } else {
                     results.append(.init(id: id, state: .available, bytes: bytes))
@@ -231,25 +231,25 @@ enum ProviderUploadCopies {
             let pending = manager.enumeratorForPendingItems()
             defer { pending.invalidate() }
             let writes = try await SystemSetPage.all(from: pending)
-            guard !pending.isMaximumSizeReached else { throw blocked("访达返回的待同步清单不完整。") }
+            guard !pending.isMaximumSizeReached else { throw blocked(tr("访达返回的待同步清单不完整。")) }
             if let write = writes.first(where: { chain.contains($0.itemIdentifier) }) {
                 if attempt < 2 { try await Task.sleep(for: .milliseconds(650)); continue }
-                throw blocked(write.itemIdentifier == id ? "文件仍在访达待同步队列中。" : "上级目录仍有待同步操作。")
+                throw blocked(write.itemIdentifier == id ? tr("文件仍在访达待同步队列中。") : tr("上级目录仍有待同步操作。"))
             }
             let materialized = manager.enumeratorForMaterializedItems()
             defer { materialized.invalidate() }
             let rows = try await SystemSetPage.all(from: materialized)
             if let item = rows.first(where: { $0.itemIdentifier == id }) {
-                guard (item.uploadingError ?? nil) == nil else { throw blocked("访达报告文件上传失败。") }
-                guard item.isUploading != true else { throw blocked("访达仍在上传这个文件。") }
+                guard (item.uploadingError ?? nil) == nil else { throw blocked(tr("访达报告文件上传失败。")) }
+                guard item.isUploading != true else { throw blocked(tr("访达仍在上传这个文件。")) }
                 if rows.contains(where: { chain.contains($0.itemIdentifier) && $0.contentPolicy == .downloadEagerlyAndKeepDownloaded }) {
                     if attempt < 2 { try await Task.sleep(for: .milliseconds(650)); continue }
-                    throw blocked("访达尚未取消此文件或上级目录的保留策略。")
+                    throw blocked(tr("访达尚未取消此文件或上级目录的保留策略。"))
                 }
-                guard phase.allowsStatus(item.isUploaded) else { throw blocked("访达未确认完成，且缺少相符的原始上传指纹。") }
+                guard phase.allowsStatus(item.isUploaded) else { throw blocked(tr("访达未确认完成，且缺少相符的原始上传指纹。")) }
                 return
             }
-            if attempt == 2 { throw blocked("访达的本机下载清单尚未包含此文件。") }
+            if attempt == 2 { throw blocked(tr("访达的本机下载清单尚未包含此文件。")) }
             try await Task.sleep(for: .milliseconds(650))
         }
         throw UploadReleaseError.pending
@@ -257,7 +257,7 @@ enum ProviderUploadCopies {
 
     static func blocked(_ reason: String) -> NSError {
         NSError(domain: "MochiMount.ProtectedCopy", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: reason + "已保留本机副本，请稍后刷新。"])
+                userInfo: [NSLocalizedDescriptionKey: reason + tr("已保留本机副本，请稍后刷新。")])
     }
 
 }

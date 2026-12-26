@@ -15,23 +15,23 @@ enum HomeConnection: Equatable {
 
     var action: String {
         switch self {
-        case .setup: "连接 123云盘"
-        case .authorize: "重新验证授权"
-        case .repair: "重新检查连接"
-        case .enable: "启用访达位置"
-        case .approve: "前往访达启用"
-        case .ready: "在访达中打开"
+        case .setup: tr("连接 123云盘")
+        case .authorize: tr("重新验证授权")
+        case .repair: tr("重新检查连接")
+        case .enable: tr("启用访达位置")
+        case .approve: tr("前往访达启用")
+        case .ready: tr("在访达中打开")
         }
     }
 
     var label: String {
         switch self {
-        case .setup: "尚未连接"
-        case .authorize: "需验证授权"
-        case .repair: "需要检查"
-        case .enable: "等待启用"
-        case .approve: "等待授权"
-        case .ready(.idle): "访达已启用"
+        case .setup: tr("尚未连接")
+        case .authorize: tr("需验证授权")
+        case .repair: tr("需要检查")
+        case .enable: tr("等待启用")
+        case .approve: tr("等待授权")
+        case .ready(.idle): tr("访达已启用")
         case .ready(let health): health.title
         }
     }
@@ -71,7 +71,7 @@ struct TransferPresentation {
         if let evidence, evidence.needsAttention { title = evidence.title }
         else if complete, let review = job.reviewTitle { title = review }
         else if let evidence { title = evidence.title }
-        else if complete && job.canCheckUpload { title = "未保存回执" }
+        else if complete && job.canCheckUpload { title = tr("未保存回执") }
         else { title = job.stage }
     }
 }

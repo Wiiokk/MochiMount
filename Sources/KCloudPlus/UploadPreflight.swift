@@ -15,7 +15,7 @@ final class DropDirectory {
         let rootParts = root.standardizedFileURL.pathComponents
         let parts = destination.standardizedFileURL.pathComponents
         guard root.isFileURL, destination.isFileURL, parts.starts(with: rootParts) else {
-            throw CloudFailure("目标文件夹不在当前云盘位置。")
+            throw CloudFailure(tr("目标文件夹不在当前云盘位置。"))
         }
         var fd = open(root.standardizedFileURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw DropDirectory.systemError() }
@@ -101,10 +101,10 @@ struct DropReviewItem: Identifiable {
     }
     var warnings: [String] {
         var lines = [String]()
-        if emptyFileCount > 0 { lines.append("空文件 \(emptyFileCount)") }
-        if deepPaths > 0 { lines.append("长路径 \(deepPaths)") }
-        if suspectedDuplicates > 0 { lines.append("同名同大小 \(suspectedDuplicates)") }
-        if !tempFiles.isEmpty { lines.append((omitTemporary ? "跳过临时文件 " : "疑似临时文件 ") + String(tempFiles.count)) }
+        if emptyFileCount > 0 { lines.append(tr("空文件 \(emptyFileCount)")) }
+        if deepPaths > 0 { lines.append(tr("长路径 \(deepPaths)")) }
+        if suspectedDuplicates > 0 { lines.append(tr("同名同大小 \(suspectedDuplicates)")) }
+        if !tempFiles.isEmpty { lines.append((omitTemporary ? tr("跳过临时文件 ") : tr("疑似临时文件 ")) + String(tempFiles.count)) }
         return lines
     }
     var selected = true
@@ -160,7 +160,7 @@ struct UploadPreflight {
 
     static func nameError(_ name: String, endpoint: URL) -> String? {
         do {
-            guard name.utf8.count <= Int(NAME_MAX) else { throw CloudFailure("名称超出本机文件系统限制。") }
+            guard name.utf8.count <= Int(NAME_MAX) else { throw CloudFailure(tr("名称超出本机文件系统限制。")) }
             _ = try DAVFiles.safeChildURL(endpoint: endpoint, directory: endpoint, name: name)
             return nil
         } catch { return error.localizedDescription }
@@ -169,9 +169,9 @@ struct UploadPreflight {
     func nameProblem(for item: DropReviewItem) -> String? {
         if let error = Self.nameError(item.outputName, endpoint: endpoint) { return error }
         let key = Self.nameKey(item.outputName)
-        if item.update == nil && existingNames.contains(key) { return "目标已有同名项目，请改名或跳过。" }
+        if item.update == nil && existingNames.contains(key) { return tr("目标已有同名项目，请改名或跳过。") }
         if items.contains(where: { $0.id != item.id && $0.selected && $0.canSelect && Self.nameKey($0.outputName) == key }) {
-            return "另一个投递项目使用了相同名称。"
+            return tr("另一个投递项目使用了相同名称。")
         }
         return nil
     }
@@ -225,7 +225,7 @@ struct UploadPreflight {
                 row.existingFolderName = nil
                 row.existingFolderIdentity = nil
             }
-            if name != row.name || !row.renames.isEmpty { row.notice = "已调整投递副本名称，原件保持不变。" }
+            if name != row.name || !row.renames.isEmpty { row.notice = tr("已调整投递副本名称，原件保持不变。") }
             row.name = name
             row.issues = []
             row.selected = true
@@ -249,7 +249,7 @@ struct UploadPreflight {
             var row = DropReviewItem(source: source, name: source.lastPathComponent)
             let sourcePath = source.resolvingSymlinksInPath().standardizedFileURL.pathComponents
             if !source.isFileURL || destPath.starts(with: sourcePath) {
-                row.issues.append(.init(file: source, reason: "请选取本机文件，目标不能位于所选文件夹内。"))
+                row.issues.append(.init(file: source, reason: tr("请选取本机文件，目标不能位于所选文件夹内。")))
             } else {
                 try snapshot(source, endpoint: endpoint, into: &row)
             }
@@ -262,7 +262,7 @@ struct UploadPreflight {
             }
             if taken.contains(key) {
                 row.name = numbered(row.name, taken: taken, directory: row.isDirectory)
-                row.notice = "同名项目将保留，已建议新名称。"
+                row.notice = tr("同名项目将保留，已建议新名称。")
             }
             row.selected = row.canSelect
             if row.selected { taken.insert(nameKey(row.name)) }
@@ -286,7 +286,7 @@ struct UploadPreflight {
                 let stamp = try DropSourceStamp(file)
                 row.stamps[relative] = stamp
                 guard stamp.isFile || stamp.isDirectory else {
-                    throw CloudFailure("符号链接或特殊文件，请先在访达打包。")
+                    throw CloudFailure(tr("符号链接或特殊文件，请先在访达打包。"))
                 }
                 if stamp.isFile {
                     row.fileCount += 1
@@ -305,12 +305,12 @@ struct UploadPreflight {
                     throw DropDirectory.systemError()
                 }
                 let fork = getxattr(file.path, "com.apple.ResourceFork", nil, 0, 0, XATTR_NOFOLLOW)
-                if fork > 0 { throw CloudFailure("含资源分支，建议先在访达打包。") }
+                if fork > 0 { throw CloudFailure(tr("含资源分支，建议先在访达打包。")) }
                 if fork < 0 && errno != ENOATTR && errno != ENOTSUP { throw DropDirectory.systemError() }
                 if stamp.isDirectory {
                     let names = try FileManager.default.contentsOfDirectory(atPath: file.path)
                     if Set(names.map(nameKey)).count != names.count {
-                        throw CloudFailure("文件夹中存在仅大小写或字符组合不同的同名项，请先整理。")
+                        throw CloudFailure(tr("文件夹中存在仅大小写或字符组合不同的同名项，请先整理。"))
                     }
                     for name in names {
                         pending.append((file.appendingPathComponent(name), relative.isEmpty ? name : relative + "/" + name))
@@ -328,13 +328,13 @@ struct UploadPreflight {
         try validateDestination()
         guard let name = row.existingFolderName, let expected = row.existingFolderIdentity,
               try DropDirectory(root: domainRoot, destination: destination.appendingPathComponent(name)).identity == expected else {
-            throw CloudFailure("要更新的文件夹已移动或更换，请重新投递。")
+            throw CloudFailure(tr("要更新的文件夹已移动或更换，请重新投递。"))
         }
     }
 
     private func validateDestination() throws {
         guard try DropDirectory(root: domainRoot, destination: destination).identity == directoryIdentity else {
-            throw CloudFailure("目标文件夹已移动或更换，请重新选择。")
+            throw CloudFailure(tr("目标文件夹已移动或更换，请重新选择。"))
         }
     }
 
@@ -344,16 +344,16 @@ struct UploadPreflight {
         try Task.checkCancellation()
         guard item.update == nil, item.canSelect, let approved = items.first(where: { $0.id == item.id }), approved.selected,
               approved.name == item.name, approved.source == item.source, approved.stamps == item.stamps,
-              approved.renames == item.renames, approved.excludedFiles == item.excludedFiles, nameProblem(for: approved) == nil else { throw CloudFailure("请重新检查投递项目和目标名称。") }
+              approved.renames == item.renames, approved.excludedFiles == item.excludedFiles, nameProblem(for: approved) == nil else { throw CloudFailure(tr("请重新检查投递项目和目标名称。")) }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("MochiMount-Drop-" + UUID().uuidString, isDirectory: true)
         guard !temp.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with:
                 item.source.resolvingSymlinksInPath().standardizedFileURL.pathComponents) else {
-            throw CloudFailure("该文件夹包含暂存位置，请选择其中的文件或子文件夹。")
+            throw CloudFailure(tr("该文件夹包含暂存位置，请选择其中的文件或子文件夹。"))
         }
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: temp) }
         let staged = temp.appendingPathComponent("payload")
-        let changed = CloudFailure("源文件在检查后发生变化，请重新投递。")
+        let changed = CloudFailure(tr("源文件在检查后发生变化，请重新投递。"))
         var current = DropReviewItem(source: item.source, name: item.name)
         try Self.snapshot(item.source, endpoint: endpoint, into: &current)
         func matches(_ row: DropReviewItem) -> Bool {
@@ -400,12 +400,12 @@ struct UploadPreflight {
         try Task.checkCancellation()
 
         let directory = try DropDirectory(root: domainRoot, destination: destination)
-        guard directory.identity == directoryIdentity else { throw CloudFailure("目标文件夹已移动或更换，请重新选择。") }
+        guard directory.identity == directoryIdentity else { throw CloudFailure(tr("目标文件夹已移动或更换，请重新选择。")) }
         let result = renameatx_np(AT_FDCWD, staged.path, directory.descriptor, item.name, UInt32(RENAME_EXCL))
         if result != 0 {
             let code = errno
-            if code == EEXIST || code == ENOTEMPTY { throw CloudFailure("投递期间出现同名项目。请重新投递并改名。") }
-            if code == EXDEV { throw CloudFailure("目标与暂存目录位于不同宗卷，无法一次提交；请使用访达拷贝。") }
+            if code == EEXIST || code == ENOTEMPTY { throw CloudFailure(tr("投递期间出现同名项目。请重新投递并改名。")) }
+            if code == EXDEV { throw CloudFailure(tr("目标与暂存目录位于不同宗卷，无法一次提交；请使用访达拷贝。")) }
             throw DropDirectory.systemError(code)
         }
         return destination.appendingPathComponent(item.name)

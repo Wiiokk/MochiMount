@@ -34,7 +34,7 @@ struct NativeIssueRecord: Decodable {
               let index = rows.firstIndex(where: { $0.id == id }),
               !rows[..<index].contains(where: { $0.itemID == itemID && $0.direction == direction }),
               ![NSFileProviderItemIdentifier.rootContainer, .workingSet, .trashContainer].contains(.init(itemID)) else {
-            throw CloudFailure("此记录已更新或无法安全重试，请在访达查看当前项目。")
+            throw CloudFailure(tr("此记录已更新或无法安全重试，请在访达查看当前项目。"))
         }
         return (.init(itemID), retryKind == "upload")
     }
@@ -43,11 +43,11 @@ struct NativeIssueRecord: Decodable {
 extension DomainManager {
     static func actOnIssue(account: String, id: UUID, retry: Bool, conflict: Bool) async throws {
         guard let domain = try await domain(account), domain.userEnabled, !domain.isDisconnected,
-              let manager = NSFileProviderManager(for: domain) else { throw CloudFailure("此账号的访达位置当前不可用。") }
+              let manager = NSFileProviderManager(for: domain) else { throw CloudFailure(tr("此账号的访达位置当前不可用。")) }
         guard let snapshot = try await activity(account: account),
               let rows = try? JSONDecoder().decode([NativeIssueRecord].self, from: snapshot),
               let row = rows.first(where: { $0.id == id }), row.isIssue else {
-            throw CloudFailure("访达已无法验证这条同步记录，请刷新问题中心。")
+            throw CloudFailure(tr("访达已无法验证这条同步记录，请刷新问题中心。"))
         }
         if retry {
             let target = try row.retryTarget(in: rows)
@@ -56,7 +56,7 @@ extension DomainManager {
                 // Ask only for contents that File Provider still lists as a failed pending upload.
                 guard try await pendingUpload(account: account, target: target.id),
                       try await hasVisibleFile(target.id, manager: manager) else {
-                    throw CloudFailure("系统当前未报告此文件有失败的待上传更改，请在访达核对同步状态。")
+                    throw CloudFailure(tr("系统当前未报告此文件有失败的待上传更改，请在访达核对同步状态。"))
                 }
                 try await manager.requestModification(of: .contents, forItemWithIdentifier: target.id, options: [])
             } else { try await manager.requestDownloadForItem(withIdentifier: target.id) }
@@ -73,7 +73,7 @@ extension DomainManager {
             } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             return
         }
-        throw CloudFailure(conflict ? "访达尚未找到此冲突副本，请刷新所在文件夹后重试。" : "项目及原文件夹均无法在访达定位，可能已被移走。")
+        throw CloudFailure(conflict ? tr("访达尚未找到此冲突副本，请刷新所在文件夹后重试。") : tr("项目及原文件夹均无法在访达定位，可能已被移走。"))
     }
 
     private static func hasVisibleFile(_ id: NSFileProviderItemIdentifier, manager: NSFileProviderManager) async throws -> Bool {

@@ -14,20 +14,20 @@ enum ManagedUploadError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .stage("发送文件数据", .http(400)):
-            return "云端拒绝了文件数据（HTTP 400）。请保留本地文件，检查网络后重试。"
-        case .stage(let name, let failure): return "在“\(name)”阶段，\(failure.localizedDescription)"
-        case .rename(let reason): return "\(reason) 可在传输中心选择“更名后重试…”，本地文件名会保留。"
-        case .localFile: return "无法读取选中的本地文件。"
-        case .sourceRemoved: return "源文件已移走或移除，本次上传已停止。"
-        case .changed: return "上传期间本地文件发生了变化，请重新选择文件。"
-        case .temporaryCollision: return "远端暂存名称发生冲突，请重新上传。"
-        case .verification: return "服务器报告的暂存文件大小与本地不符或未提供大小，本次上传未提交。"
+        case .stage(tr("发送文件数据"), .http(400)):
+            return tr("云端拒绝了文件数据（HTTP 400）。请保留本地文件，检查网络后重试。")
+        case .stage(let name, let failure): return tr("在“\(name)”阶段，\(failure.localizedDescription)")
+        case .rename(let reason): return tr("\(reason) 可在传输中心选择“更名后重试…”，本地文件名会保留。")
+        case .localFile: return tr("无法读取选中的本地文件。")
+        case .sourceRemoved: return tr("源文件已移走或移除，本次上传已停止。")
+        case .changed: return tr("上传期间本地文件发生了变化，请重新选择文件。")
+        case .temporaryCollision: return tr("远端暂存名称发生冲突，请重新上传。")
+        case .verification: return tr("服务器报告的暂存文件大小与本地不符或未提供大小，本次上传未提交。")
         case .finalVerification(let reason):
-            return ["服务器已接受最终文件，但未能确认其大小。", reason, "请刷新目录后核对结果。"].compactMap { $0 }.joined()
+            return [tr("服务器已接受最终文件，但未能确认其大小。"), reason, tr("请刷新目录后核对结果。")].compactMap { $0 }.joined()
         case .cleanup(let failure, let temporaryName):
-            let reason = failure is CancellationError ? "上传已取消。" : failure.localizedDescription
-            return "\(reason) 未能确认暂存文件已清理，可在当前云盘目录检查 \(temporaryName)。"
+            let reason = failure is CancellationError ? tr("上传已取消。") : failure.localizedDescription
+            return tr("\(reason) 未能确认暂存文件已清理，可在当前云盘目录检查 \(temporaryName)。")
         }
     }
 }
@@ -138,7 +138,7 @@ enum ManagedUpload {
 
     static func retryableStagingFailure(_ error: ManagedUploadError) -> Bool {
         switch error {
-        case .stage("发送文件数据", .http(400)), .verification: return true
+        case .stage(tr("发送文件数据"), .http(400)), .verification: return true
         default: return false
         }
     }
@@ -157,10 +157,10 @@ enum ManagedUpload {
         }
         let original = try localMetadata(file)
         let expected = original.size
-        guard try await inspect(destination, stage: "检查目标名称") == nil else { throw DAVFileError.exists }
+        guard try await inspect(destination, stage: tr("检查目标名称")) == nil else { throw DAVFileError.exists }
         let temporaryName = stagingName(for: attempt)
         let temporary = try DAVFiles.safeChildURL(endpoint: credentials.endpoint, directory: directory, name: temporaryName)
-        guard try await inspect(temporary, stage: "检查暂存名称") == nil else { throw ManagedUploadError.temporaryCollision }
+        guard try await inspect(temporary, stage: tr("检查暂存名称")) == nil else { throw ManagedUploadError.temporaryCollision }
         try Task.checkCancellation()
         var journal = InterruptedUpload(attempt: attempt, target: destination)
         try await checkpoint?(journal)
@@ -172,7 +172,7 @@ enum ManagedUpload {
         // The server commits the user's chosen name with a single non-overwriting MOVE.
         var stagingMayExist = true
         var stagedTag: String?
-        var phase = "发送文件数据"
+        var phase = tr("发送文件数据")
         do {
             progress(0, expected)
             let code = try await StreamedDAVUpload(total: expected, progress: progress).put(file, at: temporary, credentials: credentials)
@@ -187,7 +187,7 @@ enum ManagedUpload {
             default: throw DAVProbeError.http(code)
             }
 
-            phase = "核对暂存文件"
+            phase = tr("核对暂存文件")
             let latest = try localMetadata(file)
             guard latest.size == expected, latest.modified == original.modified else { throw ManagedUploadError.changed }
             var observed: DAVEntry?
@@ -202,9 +202,9 @@ enum ManagedUpload {
             }
             stagedTag = staged.etag
             // Catch name conflicts early for servers such as 123 which report an unhelpful 500 from MOVE.
-            phase = "复核目标名称"
+            phase = tr("复核目标名称")
             guard try await DAVFiles.metadata(at: destination, credentials: credentials) == nil else { throw DAVFileError.exists }
-            phase = "记录云端确认依据"
+            phase = tr("记录云端确认依据")
             let proof = try await fingerprint(file)
             let current = try localMetadata(file)
             guard proof.bytes == expected, current == original else { throw ManagedUploadError.changed }
@@ -216,7 +216,7 @@ enum ManagedUpload {
 
             // Once the commit starts, finish it even if the user presses Cancel. A cancelled network
             // request at this point could hide a successful MOVE and encourage an accidental retry.
-            phase = "提交云端文件名"
+            phase = tr("提交云端文件名")
             try await Task.detached {
                 do {
                     try await DAVFiles.moveWithoutReplacing(temporary, to: destination, credentials: credentials)
@@ -487,11 +487,11 @@ enum UploadReleaseError: LocalizedError {
     case noBaseline, versionChanged, localMismatch, cloudMismatch, pending
     var errorDescription: String? {
         switch self {
-        case .noBaseline: return "缺少本次上传的 SHA-256 指纹，已保留副本。"
-        case .versionChanged: return "文件版本已变化或缺少版本记录，已保留副本。"
-        case .localMismatch: return "本机副本与上传原件不同，已保留副本。"
-        case .cloudMismatch: return "云端 SHA-256 与上传原件不同，已保留副本。"
-        case .pending: return "存在待同步操作或无法确认同步状态，已保留副本。"
+        case .noBaseline: return tr("缺少本次上传的 SHA-256 指纹，已保留副本。")
+        case .versionChanged: return tr("文件版本已变化或缺少版本记录，已保留副本。")
+        case .localMismatch: return tr("本机副本与上传原件不同，已保留副本。")
+        case .cloudMismatch: return tr("云端 SHA-256 与上传原件不同，已保留副本。")
+        case .pending: return tr("存在待同步操作或无法确认同步状态，已保留副本。")
         }
     }
 }

@@ -8,7 +8,7 @@ extension DomainManager {
 
     static func offlineTarget(account: String, folder: String, item: String, retry: Bool) async throws {
         guard let domain = try await domain(account), domain.userEnabled, !domain.isDisconnected,
-              let manager = NSFileProviderManager(for: domain) else { throw CloudFailure("当前账号的访达位置不可用。") }
+              let manager = NSFileProviderManager(for: domain) else { throw CloudFailure(tr("当前账号的访达位置不可用。")) }
         // The extension owns the index and pin record. Validate ancestry again on every action.
         try await message(domain) { proxy, done in
             proxy.offlineTarget(folder: folder, item: item, retry: retry, reply: done)

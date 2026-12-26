@@ -27,7 +27,7 @@ enum NativeProviderVault {
             if active[domain] == login { return }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            try QuietKeychain.save(try encoder.encode(login), label: "MochiMount · 访达位置授权", service: service, account: domain)
+            try QuietKeychain.save(try encoder.encode(login), label: tr("MochiMount · 访达位置授权"), service: service, account: domain)
             active[domain] = login
         }
     }

@@ -6,7 +6,7 @@ struct FolderUpdateReview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("更新“" + (row.existingFolderName ?? row.name) + "”").font(.headline)
+            Text(tr("更新“") + (row.existingFolderName ?? row.name) + "”").font(.headline)
             if let update = row.update {
                 Text(summary(update)).font(Workbench.note).foregroundStyle(Workbench.stone)
                 let pending = update.entries.filter { $0.canVerify && $0.remoteProof == nil }
@@ -15,7 +15,7 @@ struct FolderUpdateReview: View {
                         let sum = partial.addingReportingOverflow(max(0, entry.remote?.size ?? 0))
                         return sum.overflow ? Int64.max : sum.partialValue
                     }
-                    Text("核对全部待确认文件需下载" + (pending.contains { $0.remote?.size == nil } ? "至少 " : "约 ") + WorkspaceFormat.bytes(volume) + "。仅云端项目会保留，替换与增强校验会额外回读。")
+                    Text(tr("核对全部待确认文件需下载") + (pending.contains { $0.remote?.size == nil } ? tr("至少 ") : tr("约 ")) + WorkspaceFormat.bytes(volume) + tr("。仅云端项目会保留，替换与增强校验会额外回读。"))
                         .font(Workbench.note).foregroundStyle(Workbench.stone)
                 }
                 Divider()
@@ -23,21 +23,21 @@ struct FolderUpdateReview: View {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(update.entries) { entry in
                             HStack(alignment: .top, spacing: 8) {
-                                Toggle("投递 " + entry.path, isOn: Binding(get: { entry.selected }, set: {
+                                Toggle(tr("投递 ") + entry.path, isOn: Binding(get: { entry.selected }, set: {
                                     session.selectDifference(entry.path, selected: $0)
                                 })).toggleStyle(.checkbox).labelsHidden()
-                                    .accessibilityLabel("投递 " + entry.path)
+                                    .accessibilityLabel(tr("投递 ") + entry.path)
                                     .disabled(!entry.canSelect || session.comparisonBusy)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(entry.path).lineLimit(2).truncationMode(.middle).help(entry.path)
-                                    Text(entry.kind.rawValue + " · " + entry.explanation)
+                                    Text(MochiLanguage.label(entry.kind.rawValue) + tr(" · ") + entry.explanation)
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 if entry.canVerify && entry.remoteProof == nil {
-                                    Button("核对内容") { session.verifyDifference(entry.path) }
+                                    Button(tr("核对内容")) { session.verifyDifference(entry.path) }
                                         .controlSize(.small).disabled(session.comparisonBusy)
-                                        .help("读取这一个云端文件，计算并比较 SHA-256")
+                                        .help(tr("读取这一个云端文件，计算并比较 SHA-256"))
                                 }
                             }
                         }
@@ -55,6 +55,6 @@ struct FolderUpdateReview: View {
 
     private func summary(_ update: FolderUpdate) -> String {
         let counts = Dictionary(grouping: update.entries, by: \.kind)
-        return FolderUpdate.Kind.allCases.map { $0.rawValue + " " + String(counts[$0]?.count ?? 0) }.joined(separator: " · ")
+        return FolderUpdate.Kind.allCases.map { MochiLanguage.label($0.rawValue) + " " + String(counts[$0]?.count ?? 0) }.joined(separator: tr(" · "))
     }
 }

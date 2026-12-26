@@ -17,25 +17,25 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     os.environ["CFFIXED_USER_HOME"] = str(root)
     issues = root / "issues"
     broker_sources = ["FinderTrash", "CacheDiskUsage", "FinderOfflineReadiness", "UploadEvidence", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "DAVProbe"]
-    subprocess.run(["swiftc", "-parse-as-library",
+    subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in broker_sources),
                     *(str(repo / "NativeBroker" / (name + ".swift")) for name in ["DomainManager", "DomainActivity", "DomainIssues"]),
                     str(repo / "NativeProvider/ProviderLocalMetadata.swift"), str(repo / "NativeProvider/SystemSetPage.swift"),
                     str(repo / "Tests/NativeProvider/IssueChecks.swift"),
                     "-o", str(issues)], check=True)
     subprocess.run([issues], check=True)
-    # Compile the actual file-information release path, including the bookmark
-    # and readback helpers in Retention.swift, with a local fixture as main.
-    inspector = root / "inspector"
+    # Link each fixture against the full provider. Neither registers a domain.
     shared = list(dict.fromkeys(sources + broker_sources + ["NativeRetentionStore"]))
-    subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
-                    *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in shared),
-                    *map(str, sorted((repo / "NativeProvider").glob("*.swift"))),
-                    str(repo / "Tests/NativeProvider/InspectorReleaseChecks.swift"),
-                    "-o", str(inspector)], check=True)
-    subprocess.run([inspector], check=True)
+    for fixture in ["InspectorReleaseChecks", "RepairStatusChecks"]:
+        executable = root / fixture
+        subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-swift-version", "5", "-parse-as-library",
+                        *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in shared),
+                        *map(str, sorted((repo / "NativeProvider").glob("*.swift"))),
+                        str(repo / "Tests/NativeProvider" / (fixture + ".swift")),
+                        "-o", str(executable)], check=True)
+        subprocess.run([executable], check=True)
     check = root / "checks"
-    subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
+    subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-swift-version", "5", "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (name + ".swift")) for name in sources),
                     str(repo / "NativeProvider/FolderImport.swift"), str(repo / "NativeProvider/ProviderUploadOrigin.swift"),
                     str(repo / "NativeProvider/ProtectedTrash.swift"), str(repo / "Tests/NativeProvider/ProtectedTrashChecks.swift"),
@@ -44,13 +44,13 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
     provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages", "ProviderLastUse", "SystemSetPage", "ProviderCacheDisk"]
     for name in ["ItemChecks", "EnumerationChecks", "DirectoryRepairChecks", "CacheEnumerationChecks"]:
         executable = root / name
-        subprocess.run(["swiftc", "-parse-as-library",
+        subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-parse-as-library",
                         *(str(repo / "Sources/KCloudPlus" / (value + ".swift")) for value in item_sources),
                         *(str(repo / "NativeProvider" / (value + ".swift")) for value in provider_sources),
                         str(repo / "Tests/NativeProvider" / (name + ".swift")), "-o", str(executable)], check=True)
         subprocess.run([executable], check=True)
     download = root / "downloads"
-    subprocess.run(["swiftc", "-parse-as-library",
+    subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-parse-as-library",
                     *(str(repo / "Sources/KCloudPlus" / (value + ".swift")) for value in [*item_sources, "LocalCacheDownload"]),
                     *(str(repo / "NativeProvider" / (value + ".swift")) for value in ["ProviderItem", "ProviderLocalMetadata", "ProviderDownload"]),
                     str(repo / "Tests/NativeProvider/DownloadChecks.swift"), "-o", str(download)], check=True)
@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
             server.terminate()
             server.wait(timeout=5)
     metadata = root / "metadata"
-    subprocess.run(["swiftc", "-parse-as-library", str(repo / "NativeProvider/ProviderLocalMetadata.swift"),
+    subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-parse-as-library", str(repo / "NativeProvider/ProviderLocalMetadata.swift"),
                     str(repo / "Sources/KCloudPlus/UploadEvidence.swift"), str(repo / "Sources/KCloudPlus/DAVProbe.swift"),
                     str(repo / "Tests/NativeProvider/MetadataChecks.swift"), "-o", str(metadata)], check=True)
     key = str(uuid.uuid4())

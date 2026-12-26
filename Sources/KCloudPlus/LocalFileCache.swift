@@ -248,7 +248,7 @@ actor LocalFileCache {
         let directory = accountPath.appendingPathComponent(try itemKey(remote, under: endpoint), isDirectory: true)
         guard existingDirectory(directory) else { return .init(id: id, state: .cloudOnly) }
         guard let lock = try tryLock(directory) else {
-            return .init(id: id, state: .protected, message: "应用正在使用本地副本。")
+            return .init(id: id, state: .protected, message: tr("应用正在使用本地副本。"))
         }
         var heldLock: Int32? = lock
         defer { if let heldLock { release(heldLock) } }
@@ -256,12 +256,12 @@ actor LocalFileCache {
             return .init(id: id, state: .cloudOnly)
         }
         guard try itemKey(record.entry.url, under: endpoint) == directory.lastPathComponent else {
-            return .init(id: id, state: .protected, message: "本机索引无法确认副本身份。")
+            return .init(id: id, state: .protected, message: tr("本机索引无法确认副本身份。"))
         }
         let bytes = max(0, Int64(local.st_blocks)) * 512
         guard record.pinned == false else { return .init(id: id, state: .retained, bytes: bytes) }
         guard Identity(local) == record.file, local.st_nlink == 1 else {
-            return .init(id: id, state: .protected, bytes: bytes, message: "副本有本地更改或其他链接，已保留。")
+            return .init(id: id, state: .protected, bytes: bytes, message: tr("副本有本地更改或其他链接，已保留。"))
         }
         guard let verify else { return .init(id: id, state: .available, bytes: bytes) }
         guard verify.remote == remote, verify.credentials.connectionID == account, verify.credentials.endpoint == endpoint,
@@ -282,7 +282,7 @@ actor LocalFileCache {
               final.st_nlink == 1, (final.st_flags & UInt32(SF_DATALESS)) == 0 else { throw UploadReleaseError.pending }
         try unlinkVerified(file)
         try fm.removeItem(at: manifest(directory))
-        return .init(id: id, state: .released, bytes: bytes, message: "云端和本机 SHA-256 均与上传原件一致。")
+        return .init(id: id, state: .released, bytes: bytes, message: tr("云端和本机 SHA-256 均与上传原件一致。"))
     }
 
     func status(_ entry: DAVEntry, credentials: DAVAccessCredentials) async throws -> LocalCacheStatus? {
@@ -344,16 +344,16 @@ actor LocalFileCache {
                     let incoming = name.hasPrefix("incoming-") && UUID(uuidString: String(name.dropFirst(9))) != nil
                     if incoming || (member.pathExtension == "part" && DownloadCheckpoint.transferID(for: member) != nil),
                        let status = fileStat(member) {
-                        allocation.add(status, as: .protected, reason: "下载中或保留的断点")
+                        allocation.add(status, as: .protected, reason: tr("下载中或保留的断点"))
                     } else if name.hasPrefix("version-"), UUID(uuidString: String(name.dropFirst(8))) != nil, existingDirectory(member) {
                         for payload in try fm.contentsOfDirectory(at: member, includingPropertiesForKeys: nil) {
                             guard let info = fileStat(payload) else { allocation.partial = true; continue }
                             if let record = current, name == "version-" + record.generation.uuidString, payload.lastPathComponent == record.localName {
                                 let clean = access != nil && Identity(info) == record.file && (info.st_flags & UInt32(SF_DATALESS)) == 0
                                 let kind: CacheAllocation.Kind = record.pinned ? .held : (clean ? .reclaimable : .protected)
-                                allocation.add(info, as: kind, reason: kind == .protected ? (access == nil ? "副本正在使用" : "副本有本地更改") : nil)
+                                allocation.add(info, as: kind, reason: kind == .protected ? (access == nil ? tr("副本正在使用") : tr("副本有本地更改")) : nil)
                             } else {
-                                allocation.add(info, as: .protected, reason: "保留的旧版本或索引异常")
+                                allocation.add(info, as: .protected, reason: tr("保留的旧版本或索引异常"))
                             }
                         }
                     }

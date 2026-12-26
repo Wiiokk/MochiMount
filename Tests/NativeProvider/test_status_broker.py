@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix="mm-status-test.") as d:
     root = Path(d).resolve()
     binary = root / "fixture"
     host = root / "Probe.app"
-    subprocess.run(["swiftc", "-parse-as-library", *(repo / "Sources/KCloudPlus" / (name + ".swift") for name in sources),
+    subprocess.run(["swiftc", str(repo / "Sources/KCloudPlus/MochiLanguage.swift"), "-parse-as-library", *(repo / "Sources/KCloudPlus" / (name + ".swift") for name in sources),
                     repo / "NativeBroker/Status.swift", repo / "Tests/NativeProvider/BrokerStatusChecks.swift",
                     "-o", binary], check=True)
     helper = sign(host / "Contents/Library/LoginItems/Status.app", "KCloudDomainBroker",

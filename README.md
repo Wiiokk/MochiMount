@@ -1,148 +1,81 @@
-# MochiMount
+<p align="center">
+  <img src="docs/images/icon.png" width="96" height="96" alt="">
+</p>
+<h1 align="center">MochiMount</h1>
+<p align="center"><strong>Your 123Pan files, right in Finder.</strong></p>
+<p align="center">
+  <a href="https://github.com/Wiiokk/MochiMount/releases/tag/v1.0">Download v1.0</a> ·
+  <a href="docs/v1.0.md">Release notes</a> ·
+  <a href="CHANGELOG.md">Version history</a> ·
+  <a href="LICENSE">MIT</a>
+</p>
 
-MochiMount 把 123 云盘的 WebDAV 授权目录接入 Mac 访达。打开侧边栏中的 **123云盘**，可以直接浏览、上传、改名和删除文件。云端文件先显示为占位文件，打开时下载，也可以提前固定在本机。
+**English** · [简体中文](docs/i18n/README.zh-Hans.md) · [繁體中文](docs/i18n/README.zh-Hant.md) · [日本語](docs/i18n/README.ja.md) · [한국어](docs/i18n/README.ko.md) · [Deutsch](docs/i18n/README.de.md) · [Français](docs/i18n/README.fr.md) · [Español](docs/i18n/README.es.md) · [Português (Brasil)](docs/i18n/README.pt-BR.md)
 
-**v1.1 · 构建 38 · Apple Silicon · macOS 14 或更高版本。** 主程序与内置组件均为原生 arm64。界面使用 SwiftUI 和 AppKit，在 macOS 26 和后续版本采用原生 Liquid Glass 窗口和工具栏。
+Open a cloud file in its usual Mac app. Keep a project on your laptop for the train. Before you put the original away, read the copy back from 123Pan and check that the bytes match.
+
+MochiMount connects **123Pan (123云盘)** to macOS through WebDAV and Apple's File Provider framework. You get one location in Finder, on-demand downloads and a menu bar view of transfers. It runs natively on **Apple silicon with macOS 14 or later**. No Rosetta, kernel driver or separate system daemon is required.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-104-dark.png">
-  <img src="docs/images/overview-104.png" alt="我的云盘首页，显示连接状态、同步提示、本机缓存和最近传输" width="850">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/v1/en-dark.png">
+  <img src="docs/images/v1/en-light.png" width="960" alt="MochiMount on macOS showing a sample video upload, two completed downloads and local storage use">
 </picture>
 
-*我的云盘 · v1.0.4 界面，使用示例数据拍摄*
+## Start with a small folder
 
-[下载 v1.1 安装包](https://github.com/Wiiokk/MochiMount/releases/download/v1.1/MochiMount-v1.1-arm64.zip) · [更新与核验方法](docs/v1.1.md) · [历史版本](https://github.com/Wiiokk/MochiMount/releases)
+1. Download `MochiMount-v1.0-arm64.zip` and `SHA256SUMS.txt` from the [v1.0 release](https://github.com/Wiiokk/MochiMount/releases/tag/v1.0) into the same folder. In Terminal, run the following command from that folder and look for `OK`.
 
-## 这次更新
+   ```sh
+   shasum -a 256 -c SHA256SUMS.txt
+   ```
 
-- **访达目录修复**　对旧索引中断开关联的目录，用系统原始标识、父级、名称和云端清单核对。恢复目录关联时只读取云端元数据，不删除文件，不重建访达位置。
-- **缺项保护**　云端清单遗漏有内容的文件夹时，分批独立核对。未核实的目录保留原记录。延迟到达的旧删除请求不能沿用到重新出现的同名目录。
-- **菜单栏常驻**　隐藏登录启动时不主动显示主窗口和程序坞运行图标。打开主窗口后显示图标，关闭最后一个窗口后收起。最小化时保留图标。
-- **后台稳定性**　只读状态查询复用受限进程。连续查询失败后逐步延长重试间隔。修复切换侧栏和分组时在界面更新中重复发布状态的问题。
+2. Unzip the app, move it to `/Applications` or `~/Applications` and open it. **The build uses a local signature and has no Apple notarization.** macOS may block it. If you cannot verify its origin, leave your security settings intact and review the source before building locally.
+3. In **Connections**, choose **Get App Password**. On the [123Pan WebDAV page](https://www.123pan.com/thirdPartyMount/?source_page=tool), authorize a test folder with only the permissions you need. Enter the account and **app password** shown there. The default endpoint is `https://webdav.123pan.cn/webdav`. The app password goes into your login Keychain.
+4. Choose **Test & Save**, then **My Drive** → **Enable Finder Location**. Approve the extension in Finder if prompted. Open **123云盘** in the sidebar and try copying a small file. Uploading requires write access.
 
-## 常用操作
+Upgrading an existing Mac? Wait for both transfer queues to settle, quit the old app and replace it in place. Leave the Finder location and Keychain intact. If macOS asks you to authenticate again, choose **Same Folder** only after confirming the account **and** authorized folder still match. Cancel if uncertain.
 
-| 入口 | 用法 |
+## Working in Finder
+
+| I want to… | What to do |
 | --- | --- |
-| 左键点菜单栏麻薯 | 查看双向传输、切换隐私模式、搜索和检查健康状态。右键打开完整菜单。 |
-| 偏好设置 → 更多工具 → 整包核对 | 核对源清单、空目录与文件。勾选「保存本机 SHA-256」后可按内容比对。补传时需重选本机原件。 |
-| 访达右键 → MochiMount 文件信息 | 查看本机状态和核验依据，长期保留、释放本机副本或回读内容。 |
-| 更多工具 → 自动备份 | 为本机文件夹或外接盘建立追加式计划。可手动、定时、接入磁盘或修改后检查，导出索引定位最新备份。 |
-| 更多工具 → 整理与历史 | 列出同大小、近似名称、大文件和空目录，批量改名前查看预览。操作历史可逐项尝试撤销。 |
-| 最近删除 → 异常写入保护 | 复核短时间集中删除、覆盖等风险，也可手动暂停。保护仅作用于这台 Mac 接入的操作。 |
-| 偏好设置 → 存储与传输 | 选择小文件优先、大文件夜间启动和当日流量阈值，仅影响应用上传队列。 |
-| 最近删除 → 历史版本 | 给重要文件夹单独开启覆盖保护。旧版可恢复为新副本，保留当前文件。 |
-| 本机存储 | 检查离线就绪情况，按目录和大小查看访达缓存，设置容量目标与排除目录，查找本机重复下载。 |
-| 云盘 → 搜索云盘 | 用 ⇧⌘F 搜索本机已索引的名称和路径，支持拼音首字母和后缀。 |
-| 选择文件上传 → 同名文件夹 | 选「比较并更新已有文件夹」，按文件确认新增和更新。只有云端存在的项目会保留。比较文件内容需要读取云端数据。 |
-| 访达右键文件夹 → 开启删除保护 | 该目录内通过 MochiMount 访达位置删除的内容可保留 7 天。在菜单栏的最近删除中恢复。可批量恢复、避让同名文件或另选目录。保留期间占用云端空间。 |
-| 最近删除 → 增强校验 | 可单独为已保护的文件夹启用。在本机上传到该目录和子目录后，重新下载云端文件并核对 SHA-256。每上传 1 GB 至少额外下载 1 GB。 |
-| 应用文件浏览器 → 前往访达删除 | 核对账号、保护范围和目标后在访达选中项目。在访达核对名称，按 ⌘⌫ 完成删除。 |
-| 访达右键 → 关注此文件夹 | 在菜单栏查看最近变化，或定位到访达。运行期间每 5 分钟比较直接子项，两次检查之间的中间操作可能合并。 |
-| 访达右键 → 统计云端文件夹大小 | 递归查看总大小、各直接子目录用量和最大的文件。只读取目录信息，可随时停止。遇到无权读取或大小未知的项目会标出统计范围，可仅重试失败的目录。 |
-| 访达右键 → 保留到指定日期 | 为选中的项目设置离线期限。到期后恢复普通缓存策略，系统按需回收空间。 |
-| 本机存储 → 最近上传 | 批量校验并释放已确认的本地下载，查看未释放项目的原因。 |
-| 传输队列 → 上传批次 | 为选定的一批任务开启完成通知，或允许传输时在外接电源下保持唤醒。显示器可以休眠。访达批次按开启时已上报的项目跟踪。 |
-| 菜单栏 → 重新连接 123 云盘 | 更新后钥匙串需要重新授权时，在原连接输入应用密码。验证后刷新访达位置并继续检查待传输项目。 |
+| Work offline | Control-click a file and choose **Keep Downloaded** or **Keep Until Date…**. Let the download finish before disconnecting. **Stop Keeping Downloaded** returns it to normal cache management. |
+| Reclaim space | Use **Remove Local Finder Copies** or Finder’s Remove Download. Check **Local Storage** for recent uploads. By default, the app requests eviction after 24 idle hours. macOS controls the timing. |
+| Check a large upload | Open **Transfers** → **Upload Batches**. For a complete project, save a source manifest with **Save Local SHA-256** and run **Batch Check**. |
+| Limit accidental changes | Start in **Read-Only Mode**. For writable projects you can opt into **Enable Deletion Protection (7 Days)**. Check **Recently Deleted** for protected items. They use cloud space. |
+| Start quietly | In **Settings** enable **Open MochiMount at login** and **Hide main window at login**. **Enable Finder location when MochiMount opens** is a separate option. |
 
-## 安装并连接 123 云盘
+**Deleting a file can remove it from the cloud and other devices.** To save disk space, remove the download. Moving a file across volumes may create a copy while the original keeps syncing. Keep an independent backup of important files.
 
-1. 解压 `MochiMount-v1.1-arm64.zip`，将 `MochiMount.app` 放进「应用程序」或当前用户的「应用程序」目录，再打开应用。升级前请等传输结束并退出旧版，在原路径替换应用。已有连接正常时可直接使用访达。此安装包采用本地签名，尚未通过 Apple 公证。
-2. 打开「连接管理」，点击「获取应用密码」。在 123 云盘选择允许访问的目录与读写权限，将 WebDAV 授权页显示的账号和应用密码填回 MochiMount。默认地址为 `https://webdav.123pan.cn/webdav`，也可以填写服务商为该账号提供的地址。[123 云盘第三方挂载管理](https://www.123pan.com/thirdPartyMount/?source_page=tool)
-3. 点击「测试并保存」，回到「我的云盘」点击「启用访达位置」。首次打开访达侧边栏的「123云盘」时，按系统横幅中的「启用」。随后可在这里打开云端文件，或把本机文件拖进去上传。
-4. 需要开机使用时，到「偏好设置」选择「登录 Mac 时启动 MochiMount」及「打开 MochiMount 时启用访达位置」。默认开启「登录时隐藏主窗口」，登录后可从菜单栏或「应用程序」重新打开主页。关闭这个选项后，下次登录会显示主窗口。关闭主窗口后，菜单栏仍会显示上传与下载状态。
+## Did my upload get there?
 
-应用密码存入登录钥匙串。密码轮换后，可在「连接管理」为同一账号重新保存。若 macOS 已锁定钥匙串，或应用签名变化导致旧条目无法读取，界面会提示重新输入 123 应用密码。安装到当前用户的「应用程序」目录即可使用，无需管理员权限、第三方驱动或 Rosetta。系统按需启动访达扩展；注册组件复用只读查询通道，空闲后退出。
+- **An empty queue** means there is no known outstanding work in that snapshot. Finder can queue incoming and outgoing changes.
+- **Size matched at upload** means the server reported the expected byte count at upload time. **Check Cloud Again** refreshes metadata.
+- **Verify Cloud Copy** downloads the whole file again. With the original SHA-256 available, a match can be shown as **Content verified**. Otherwise, compare the returned digest with your original. For a 1 GB file, budget another 1 GB of download traffic.
 
-使用早期 KCloud+ WebDAV 卷的用户，请先等待旧传输结束，在访达推出旧卷并退出旧应用，再启用 MochiMount。改名沿用原有技术标识，主应用 Bundle ID 为 `app.kcloudplus.desktop`。在「偏好设置」启用「只读模式」可限制访达和应用内的写入；关闭后，实际可写范围由 123 的授权目录决定。
+If the network drops, keep the source file. App downloads can resume when the server confirms the version and range. Retried uploads send the file again. Finder schedules its own operations. Check the destination before retrying an interrupted transfer.
 
-### 偏好设置
+## What changed in 1.0
 
-支持搜索设置项，可管理登录项、断线检查、本机空间、网络、快捷键与隐私，也可加密导出和导入设置。选项更改后自动保存，失败会提示并恢复原值。关闭只读模式需要确认。云端授权与访达位置分别显示状态。
+**Build 41** separates current Finder work, items that need attention and past events in **Sync Issues**. An incomplete check stays unknown and will be tried again. Old folder links are repaired only when the available identities agree. After checking the source and destination, **Clear** archives a reviewed issue and matching earlier retries. It never turns a refused write into a successful upload.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
-  <img src="docs/images/settings.png" alt="MochiMount 偏好设置，显示启动、恢复、缓存和磁盘选项" width="850">
-</picture>
+The app, menu bar, Finder actions and prompts follow the preferred languages in macOS. The nine language options above include both Chinese scripts. English is the fallback. The sidebar location keeps the name **123云盘** across languages.
 
-*偏好设置 · 演示连接*
+## Build from source
 
-## 在访达省下本机空间
-
-![访达中的 123云盘位置](docs/images/finder.png)
-
-| 想做什么 | 在访达中的操作 |
-| --- | --- |
-| 查看文件信息 | 直接浏览占位文件。应用会读取云端文件的字节数、创建时间和修改时间。服务端缺少的值在应用内显示为「—」。 |
-| 出门前下载 | 右键文件或文件夹，选择「长期保留」，在「本机存储」的「出发前检查」查看就绪情况、预估流量和未就绪项目。可分批补齐，每个保留项目每轮最多处理 8192 项。 |
-| 核对重要文件 | 右键单个文件，选择「验证云端副本」。MochiMount 从 123 重新下载文件，并将 SHA-256 与这台 Mac 上传时保存的指纹比较。 |
-| 取消固定 | 右键「取消长期保留」。已经下载的内容仍可打开。 |
-| 立即释放本机空间 | 取消自身或上级文件夹的固定，再使用访达的「移除下载」。文件会回到云端占位状态。 |
-| 查看传输进度 | 打开仅云端文件会启动下载，把本机文件拷入会启动上传。菜单栏和「传输队列」显示对应的方向与进度。 |
-| 智能解压 | 右键压缩包，选择「用 Bandizip 智能解压」。Bandizip 根据包内结构决定是否新建同名文件夹，遇到同名文件会为解出的内容加编号。 |
-| 智能压缩 | 右键选择一个或多个文件或文件夹，点「用 Bandizip 智能压缩」。Bandizip 分别生成同名 ZIP，遇到重名时加编号。 |
-
-这两个操作需要在系统或个人的「应用程序」目录安装 Bandizip 或 Bandizip 365，并具有云盘目录的读写权限。输出位于原文件所在的云盘目录，完成后可在「传输队列」核对上传进度。macOS 会按需下载源文件，Bandizip 可能在首次使用某个目录时请求访问权限。
-
-主程序运行时，每 15 分钟检查一次普通下载。默认闲置 24 小时后向系统请求释放，也可在设置中延长到 3 天、7 天或 30 天。已固定的项目继续保留。macOS 会决定实际回收时间，打开中或待同步的文件可能延后释放。「应用离线库」另提供应用内下载、固定、打开与释放，可在该页管理本机副本。
-
-「本机存储」按数据块显示长期保留、可尝试释放和受保护的空间，并列出访达缓存与应用离线副本的占用。「批量移除下载」可释放近 7 天上传文件的本机副本，支持勾选。云端文件、原始本地文件和受保护的副本保留。APFS 克隆和快照可能共享数据块，实际腾出的空间由系统决定。低空间阈值可在「偏好设置」调整。
-
-## 上传与下载
-
-### 从菜单栏投递
-
-启用可写的访达位置后，直接把文件拖入访达中的「123云盘」，或者右键点菜单栏麻薯，在「选择文件上传」中选择目标和源文件。可按账号收藏多个目录，开启菜单栏隐私模式时收起目录菜单。首次投递如果出现系统目录选择器，请选中当前「123云盘」根目录。MochiMount 会为该账号保存目录授权。
-
-投递前会列出源项目、大小、同名项和需要先处理的文件。可以修正名称或跳过整个项目。需要逐项核验内容时，先选「保存本机 SHA-256」。确认后，MochiMount 将选中的内容复制到访达位置；本机原件保留。提示已投递后，请在「传输队列」查看 123 云盘的上传确认。直接拖入访达时仍使用 macOS 原有的上传流程。
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/preflight-dark.png">
-  <img src="docs/images/preflight.png" alt="投递前检查中为同名文件改名，并跳过无法直接上传的快捷方式" width="640">
-</picture>
-
-*投递前检查 · 演示数据*
-
-「传输队列」以青铜色和向上箭头标识上传，以青色和向下箭头标识下载。顶部的两条速率曲线使用相同刻度，展示近 30 秒的实际吞吐。活动任务显示实际已传字节，可获知总大小、传输速度时，还会显示百分比和预计剩余时间。上传字节全部发送后会等待服务端确认。单纯打开已经下载好的文件不会产生网络下载任务。
-
-在任务详情或右键菜单中，可以暂停和继续应用发起的上传与下载、取消任务，以及删除已结束的记录。上传继续时会重新发送文件。应用内下载可保留断点，继续时会复核版本及服务端响应。同名文件被替换或服务器无法提供可验证的分段时，会从头下载。删除记录只影响 MochiMount 中的列表。访达下载可取消本次请求。访达上传由 macOS 管理，若要撤回，请在「123云盘」中移出或删除原项目。跨卷普通拖拽会复制文件，留在云盘中的原件仍会继续同步。
-
-123 云盘返回最终文件及匹配的大小后，上传详情显示「上传时大小一致」及当时的确认时间。首页、传输队列和本机存储会显示最新核对结果。「内容已验证」表示核对过文件内容。若曾检测到内容不一致，仅凭之后的大小或版本信息无法消除这条警告。可按「重新核对云端」读取当前文件的大小和可用版本信息。网络恢复时会尝试补查最近 7 天因临时网络故障无法核实的回执，每批至多 12 项，分批继续，仅获取元数据。需要内容级核对时，在访达选择「验证云端副本」。验证需要一次完整下载。较早版本或其他设备上传的文件可能没有本机指纹，窗口会显示读回的 SHA-256 供手动对照。
-
-菜单栏和传输队列提供「上传批次」。应用内每次选中的文件按同批保存，访达的项目按目标目录和相近时间汇总，计数随系统上报更新。批次支持筛选待处理项和批量重试可处理项。切断网络或重开应用后，待恢复的上传会先核对云端。若提交结果不明，会比较文件内容后再认定成功。退出时可保留上传任务，下一次启动后继续处理。
-
-队列的「清理已结束任务」批量移除成功及已取消的记录，失败项留待检查。菜单栏的「同步问题」显示待处理数量，可查看原因并定位访达原件、所在文件夹或冲突副本。问题列表支持多选和「清除」，清除的记录可从更多菜单查阅。明确已失去本机源文件的上传显示为已取消。可在「偏好设置」开启失败通知。
-
-![传输队列中的内容核验、大小回执和文件详情](docs/images/transfers.png)
-
-*传输队列 · 演示数据*
-
-## 连接和诊断设置
-
-在应用菜单打开「关于 MochiMount」，或点「偏好设置 → 更多工具 → 诊断记录」中的「版本自检」，可核对主程序构建号、启动位置及当前账号实际响应的访达扩展。扩展未启用或无法识别时，窗口会显示相应状态。
-
-正常连接时，可选择每 1、3 或 10 分钟检查一次，默认 3 分钟。网络变化和休眠唤醒会触发额外检查，连接中断后自动退避重试。「诊断记录」可以导出文本摘要，内容包括系统和程序版本、访达状态、最近检查、重试时间和错误计数。摘要不包含账号、密码、服务地址、路径或文件名。
-
-## 容量、冲突与标签
-
-- **容量**　「应用文件浏览器」使用 WebDAV 返回的已用和可用空间计算总量。123 缺少配额字段时显示「服务端未提供容量」。也可手动输入独立的开放平台 access token；核对账号后，界面分别显示已用、永久和临时空间。访达所在 APFS 宗卷的信息由 macOS 提供。
-- **文件冲突**　新上传先写入临时文件，核对大小后提交文件名。编辑时遇到云端并发修改，会保留本地更改或生成冲突副本。保护旧版本的校验可能增加下载流量。应用内上传失败后，可在「传输队列」按原名或更名重试。
-- **对照冲突副本**　在「同步问题」中选中有冲突副本的记录，可以比较两份文件的名称、大小与时间。预览按需读取云端内容，可将选中的一份另存为新文件，原件和冲突副本都保留。
-- **Finder 元数据**　颜色标签及支持的文件夹图标随项目标识保存在这台 Mac。含非空资源分支的文件会提示先压缩再上传。单个目录的 WebDAV 元数据响应上限为 32 MiB。
-
-可选开放平台功能的接入条件见[123 开放平台功能评估](docs/123开放平台功能评估.md)，其中列出了云端内容指纹、分享和恢复接口的使用范围。
-
-## 构建与验证
-
-在 Apple Silicon Mac 上安装 Swift 工具链与 macOS SDK。原生集成测试还需要 Python 3 和系统自带的 Apache WebDAV 模块。
+Use an Apple silicon Mac with a current Swift toolchain, macOS SDK and Python 3.
 
 ```sh
-./Scripts/test.sh
-python3 Tests/NativeProvider/test_writes.py
-python3 Tests/NativeProvider/test_status_broker.py
-python3 Tests/NativeProvider/test_upload_origin.py
-bash Scripts/test-working-set.sh
-./Scripts/build-app.sh
+git clone https://github.com/Wiiokk/MochiMount.git
+cd MochiMount
+git switch --detach v1.0
+bash Scripts/test.sh
+bash Scripts/test-localizations.sh
+bash Scripts/build-app.sh
 ```
 
-构建产物为 `dist/v1.1/MochiMount.app` 和 `dist/MochiMount-v1.1-arm64.zip`。打包时会校验主程序的链接 SDK。首版的真实访达上传、离线读取、扩展重启和模拟回归结果见 [v0.1 验收记录](docs/v0.1-验收记录.md)。
+The packaged app is at `dist/v1.0/MochiMount.app`. Run the packaged app to test Finder integration. A standalone Swift executable lacks the bundled extension and language resources.
+
+MochiMount is an independent project. You need WebDAV access from 123Pan. The service controls account permissions and availability. The MIT license permits modification and commercial use with the copyright and permission notices retained.
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)

@@ -9,7 +9,7 @@ with tempfile.TemporaryDirectory(prefix="mochimount-origin-") as tmp:
     executable = scratch / "checks"
     shared = ["DAVFiles", "DAVSharedTypes", "DAVProbe", "Pan123WebDAV", "ManagedUpload", "ProviderDAVWrites", "ProviderRecovery", "LocalCacheDownload", "UploadEvidence",
               "CacheDiskUsage", "FinderOfflineReadiness", "FinderTrash", "NativeProviderBridge", "NativeProviderVault", "QuietKeychain", "NativeRetentionStore"]
-    sources = [*(repo / "Sources/KCloudPlus" / (name + ".swift") for name in shared),
+    sources = [repo / "Sources/KCloudPlus/MochiLanguage.swift", *(repo / "Sources/KCloudPlus" / (name + ".swift") for name in shared),
                *sorted((repo / "NativeProvider").glob("*.swift"))]
     for main, program in [("OfflineReadinessChecks", scratch / "readiness"), ("UploadOriginChecks", executable)]:
         subprocess.run(["swiftc", "-parse-as-library", "-swift-version", "5", *map(str, sources),

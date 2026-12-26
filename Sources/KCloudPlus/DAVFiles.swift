@@ -77,18 +77,18 @@ enum DAVFileError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .invalidPath: return "地址不在当前授权目录内，或包含无法安全解析的路径。"
-        case .invalidName: return "请输入一个有效名称，不能使用斜线、控制字符、单独的点或双点。"
-        case .malformed: return "服务器返回的目录元数据不完整或格式不正确。"
-        case .oversized: return "目录元数据超过单次读取上限。请使用更小的授权目录，或在访达中打开。"
-        case .exists: return "同名项目已存在，请更换名称。"
-        case .stale: return "项目已被更改，请刷新目录后重试。"
-        case .locked: return "该项目已被锁定，请结束正在进行的操作后重试。"
-        case .denied: return "服务端拒绝本次写入。请核对授权文件夹及其读写权限。"
-        case .partialDelete: return "服务端报告部分删除未完成，请刷新目录检查结果。"
-        case .pendingDelete: return "删除结果尚未确认。请稍后刷新目录，避免重复删除。"
-        case .unsupported(let method): return "此 WebDAV 服务或代理未允许 \(method) 操作。"
-        case .unexpected(let code): return "WebDAV 服务返回了非预期的 HTTP \(code)。"
+        case .invalidPath: return tr("地址不在当前授权目录内，或包含无法安全解析的路径。")
+        case .invalidName: return tr("请输入一个有效名称，不能使用斜线、控制字符、单独的点或双点。")
+        case .malformed: return tr("服务器返回的目录元数据不完整或格式不正确。")
+        case .oversized: return tr("目录元数据超过单次读取上限。请使用更小的授权目录，或在访达中打开。")
+        case .exists: return tr("同名项目已存在，请更换名称。")
+        case .stale: return tr("项目已被更改，请刷新目录后重试。")
+        case .locked: return tr("该项目已被锁定，请结束正在进行的操作后重试。")
+        case .denied: return tr("服务端拒绝本次写入。请核对授权文件夹及其读写权限。")
+        case .partialDelete: return tr("服务端报告部分删除未完成，请刷新目录检查结果。")
+        case .pendingDelete: return tr("删除结果尚未确认。请稍后刷新目录，避免重复删除。")
+        case .unsupported(let method): return tr("此 WebDAV 服务或代理未允许 \(method) 操作。")
+        case .unexpected(let code): return tr("WebDAV 服务返回了非预期的 HTTP \(code)。")
         }
     }
 }

@@ -125,7 +125,7 @@ struct NativeRetentionStore {
 
     func setDeadline(_ id: NSFileProviderItemIdentifier, until: Date?, name: String?, isDirectory: Bool?) throws {
         try Self.lock.withLock {
-            if let until, until <= clock() { throw NSError(domain: "MochiMount.Retention", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择今天或之后的保留日期。"]) }
+            if let until, until <= clock() { throw NSError(domain: "MochiMount.Retention", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("请选择今天或之后的保留日期。")]) }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             var item = try readRecord(id) ?? Record(identifier: id.rawValue, pinned: false, accessed: clock())
             item.keepUntil = until
@@ -208,7 +208,7 @@ struct NativeRetentionStore {
                  evict: (NSFileProviderItemIdentifier) async throws -> Void,
                  download: (NSFileProviderItemIdentifier) async throws -> Void) async throws {
         let retained = NSError(domain: "MochiMount.Retention", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "请先取消此项目或上级文件夹的保留设置，再释放访达本地副本。"
+            NSLocalizedDescriptionKey: tr("请先取消此项目或上级文件夹的保留设置，再释放访达本地副本。")
         ])
         guard allowsRelease(try ancestors(id), automatic: false) else { throw retained }
         let previous = Self.lock.withLock { record(id) }
@@ -220,13 +220,13 @@ struct NativeRetentionStore {
             let explanation: String
             switch (failure.domain, failure.code) {
             case (NSPOSIXErrorDomain, Int(EBUSY)):
-                explanation = "文件正在使用。请关闭预览或打开它的应用，再释放本地副本。"
+                explanation = tr("文件正在使用。请关闭预览或打开它的应用，再释放本地副本。")
             case (NSFileProviderErrorDomain, NSFileProviderError.unsyncedEdits.rawValue):
-                explanation = "本地修改尚未上传。请等待访达同步完成，再释放本地副本。"
+                explanation = tr("本地修改尚未上传。请等待访达同步完成，再释放本地副本。")
             case (NSFileProviderErrorDomain, NSFileProviderError.nonEvictable.rawValue):
-                explanation = "访达仍在保留此项目。请检查项目和上级文件夹的保留设置，待访达更新后再试。"
+                explanation = tr("访达仍在保留此项目。请检查项目和上级文件夹的保留设置，待访达更新后再试。")
             case (NSFileProviderErrorDomain, NSFileProviderError.nonEvictableChildren.rawValue):
-                explanation = "文件夹中有项目正在使用、尚未同步或被长期保留。请处理这些项目后再试。"
+                explanation = tr("文件夹中有项目正在使用、尚未同步或被长期保留。请处理这些项目后再试。")
             default: throw error
             }
             throw NSError(domain: failure.domain, code: failure.code, userInfo: [

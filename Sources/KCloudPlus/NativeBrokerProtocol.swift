@@ -91,10 +91,10 @@ enum BrokerStatusIO {
         case lost, timeout, malformed, busy
         var errorDescription: String? {
             switch self {
-            case .lost: return "访达状态连接已中断。"
-            case .timeout: return "访达状态查询超时。"
-            case .malformed: return "访达状态响应不完整或不匹配。"
-            case .busy: return "访达状态查询繁忙，请稍后再试。"
+            case .lost: return tr("访达状态连接已中断。")
+            case .timeout: return tr("访达状态查询超时。")
+            case .malformed: return tr("访达状态响应不完整或不匹配。")
+            case .busy: return tr("访达状态查询繁忙，请稍后再试。")
             }
         }
     }

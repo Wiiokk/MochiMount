@@ -17,38 +17,38 @@ import SwiftUI
             HStack(spacing: 8) {
                 CloudBrandMark(side: 34)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("123云盘").font(Workbench.section)
-                    Text(cloud.connectionHealth.title + " · " + (workspace.finderStatusStale ? "进度待更新" : cloud.nativeFinderEnabled ? "访达已启用" : "访达未启用"))
+                    Text(tr("123云盘")).font(Workbench.section)
+                    Text(cloud.connectionHealth.title + tr(" · ") + (workspace.finderStatusStale ? tr("进度待更新") : cloud.nativeFinderEnabled ? tr("访达已启用") : tr("访达未启用")))
                         .font(Workbench.meta).foregroundStyle(Workbench.stone)
                 }
                 Spacer()
-                symbol(policy.privateMenu ? "eye.slash" : "eye", policy.privateMenu ? "显示菜单栏中的文件名" : "隐藏菜单栏中的文件名", enabled: policy.privateMenu) { policy.privateMenu.toggle() }
-                symbol("magnifyingglass", "搜索已浏览的文件") { open("search") }
-                symbol("ellipsis.circle", "更多操作") { open("menu") }
+                symbol(policy.privateMenu ? "eye.slash" : "eye", policy.privateMenu ? tr("显示菜单栏中的文件名") : tr("隐藏菜单栏中的文件名"), enabled: policy.privateMenu) { policy.privateMenu.toggle() }
+                symbol("magnifyingglass", tr("搜索已浏览的文件")) { open("search") }
+                symbol("ellipsis.circle", tr("更多操作")) { open("menu") }
             }
             if !cloud.isConfigured {
-                Text("先连接 123云盘，再从访达打开文件。")
+                Text(tr("先连接 123云盘，再从访达打开文件。"))
                     .font(Workbench.note).foregroundStyle(Workbench.stone)
-                Button("设置连接") { open("connection") }.buttonStyle(MochiButtonStyle())
+                Button(tr("设置连接")) { open("connection") }.buttonStyle(MochiButtonStyle())
             } else {
                 summary
                 notices
                 Divider()
                 HStack(spacing: 9) {
                     Button { open("transfers") } label: {
-                        Label(queued > 0 ? "\(queued) 项等待" : "传输队列", systemImage: "arrow.up.arrow.down")
+                        Label(queued > 0 ? tr("\(queued) 项等待") : tr("传输队列"), systemImage: "arrow.up.arrow.down")
                     }.buttonStyle(.plain).font(Workbench.note)
                     if workspace.hasPanelPause || active.contains(where: { $0.canPause && !$0.awaitingReceipt }) {
                         symbol(workspace.hasPanelPause ? "play.circle" : "pause.circle",
-                               workspace.hasPanelPause ? "继续刚才暂停的应用任务" : "暂停应用传输") { workspace.togglePanelPause() }
+                               workspace.hasPanelPause ? tr("继续刚才暂停的应用任务") : tr("暂停应用传输")) { workspace.togglePanelPause() }
                     }
                     Spacer()
                     if policy.finishing {
-                        Button("取消自动退出") { policy.finishing = false }.mochiSecondaryControl().controlSize(.small)
+                        Button(tr("取消自动退出")) { policy.finishing = false }.mochiSecondaryControl().controlSize(.small)
                     } else {
-                        symbol("gearshape", "偏好设置") { open("advanced") }
+                        symbol("gearshape", tr("偏好设置")) { open("advanced") }
                     }
-                    Button(cloud.nativeFinderEnabled ? "打开访达" : "我的云盘") {
+                    Button(cloud.nativeFinderEnabled ? tr("打开访达") : tr("我的云盘")) {
                         open(cloud.nativeFinderEnabled ? "finder" : "overview")
                     }.buttonStyle(MochiButtonStyle()).controlSize(.small)
                 }
@@ -69,12 +69,21 @@ import SwiftUI
                 Spacer(minLength: 0)
             } else {
                 VStack(alignment: .leading, spacing: 14) {
-                    Label("当前没有传输任务", systemImage: "tray").font(Workbench.label)
+                    Button { open("issues") } label: {
+                        HStack(spacing: 6) {
+                            let warning = workspace.queueNeedsAttention
+                            Label(workspace.queueSummary, systemImage: warning ? "exclamationmark.circle" : "arrow.triangle.2.circlepath")
+                                .font(Workbench.label).lineLimit(1)
+                                .foregroundStyle(warning ? Workbench.warning : Workbench.ink)
+                            Spacer(minLength: 2)
+                            Image(systemName: "chevron.right").font(Workbench.meta).foregroundStyle(Workbench.stone)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(workspace.queueDetail)
                     Divider()
                     HStack(spacing: 10) {
-                        daily("今日上传", symbol: "arrow.up.right", bytes: workspace.trafficToday.upload)
+                        daily(tr("今日上传"), symbol: "arrow.up.right", bytes: workspace.trafficToday.upload)
                         Divider().frame(height: 33)
-                        daily("今日下载", symbol: "arrow.down.left", bytes: workspace.trafficToday.download)
+                        daily(tr("今日下载"), symbol: "arrow.down.left", bytes: workspace.trafficToday.download)
                     }
                 }
                 .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading).mochiPaper()
@@ -95,25 +104,25 @@ import SwiftUI
         let backup = backups.overview(for: cloud.savedConnectionID)
         HStack(spacing: 12) {
             if workspace.safetyReason != nil {
-                Button("写入已暂停") { open("trash") }
-                    .foregroundStyle(Workbench.warning).help("查看访达写入保护记录")
+                Button(tr("写入已暂停")) { open("trash") }
+                    .foregroundStyle(Workbench.warning).help(tr("查看访达写入保护记录"))
             }
-            if issues > 0 {
-                Button("同步问题 \(issues)") { open("issues") }.foregroundStyle(Workbench.warning)
+            if issues > 0 || workspace.queueNeedsAttention {
+                Button(workspace.queueNeedsAttention ? tr("检查后台") : tr("同步问题 \(issues)")) { open("issues") }.foregroundStyle(Workbench.warning)
             }
             if waiting > 0 {
-                Button("待核对 \(waiting)") { open("transfers") }.foregroundStyle(Workbench.warning)
+                Button(tr("待核对 \(waiting)")) { open("transfers") }.foregroundStyle(Workbench.warning)
             }
             if backup.active || backup.warning {
-                Button(backup.warning ? "备份需检查" : "正在备份") { open("backup") }
+                Button(backup.warning ? tr("备份需检查") : tr("正在备份")) { open("backup") }
             }
-            if workspace.safetyReason == nil && issues == 0 && waiting == 0 && !backup.active && !backup.warning {
-                Button("本机存储") { open("storage") }
+            if workspace.safetyReason == nil && issues == 0 && !workspace.queueNeedsAttention && waiting == 0 && !backup.active && !backup.warning {
+                Button(tr("本机存储")) { open("storage") }
                 Spacer()
                 if let eta = workspace.pendingEstimate, !active.isEmpty {
-                    Text("约剩 " + eta).foregroundStyle(Workbench.stone)
+                    Text(tr("约剩 ") + eta).foregroundStyle(Workbench.stone)
                 } else {
-                    Button("连接诊断") { open("diagnostics") }
+                    Button(tr("连接诊断")) { open("diagnostics") }
                 }
             }
         }
@@ -142,7 +151,7 @@ import SwiftUI
                         Text("\(Int((fraction * 100).rounded(.down)))%")
                             .font(Workbench.meta.monospacedDigit()).foregroundStyle(Workbench.stone)
                     }
-                    Text(!policy.online && job.state == .queued ? "等待网络" : job.stage)
+                    Text(!policy.online && job.state == .queued ? tr("等待网络") : job.stage)
                         .font(Workbench.meta).foregroundStyle(Workbench.stone).fixedSize()
                 }
                 if job.state == .running && job.transfersBytes {
@@ -162,12 +171,12 @@ import SwiftUI
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("待核对的上传", systemImage: "checklist").font(Workbench.title)
+                Label(tr("待核对的上传"), systemImage: "checklist").font(Workbench.title)
                 Spacer()
-                if checking { Button("停止补查") { task?.cancel() } }
-                else { Button("补查所有暂未核实项") { run() }.disabled(candidates.isEmpty) }
+                if checking { Button(tr("停止补查")) { task?.cancel() } }
+                else { Button(tr("补查所有暂未核实项")) { run() }.disabled(candidates.isEmpty) }
             }
-            Text("补查只读取云端版本和大小。内容不一致时，请在访达使用“验证云端副本”。")
+            Text(tr("补查只读取云端版本和大小。内容不一致时，请在访达使用“验证云端副本”。"))
                 .font(Workbench.note).foregroundStyle(Workbench.stone)
             List(workspace.reviewRows, id: \.0) { id, name, status in
                 HStack {
@@ -178,17 +187,17 @@ import SwiftUI
                     Spacer()
                     if workspace.checkingUploadIDs.contains(id) { ProgressView().controlSize(.small) }
                     else if workspace.cloudUploadChecks[id]?.result != .contentMismatch {
-                        Button("重新核对") { workspace.checkCloudUpload(id) }.disabled(checking)
+                        Button(tr("重新核对")) { workspace.checkCloudUpload(id) }.disabled(checking)
                     }
                     if workspace.jobs.contains(where: { $0.id == id }) {
-                        Button("定位任务") { workspace.requestedTransferID = id; dismiss() }
+                        Button(tr("定位任务")) { workspace.requestedTransferID = id; dismiss() }
                     }
                 }.padding(.vertical, 4)
-            }.listStyle(.inset).overlay { if workspace.reviewIDs.isEmpty { Text("没有待核对的上传").foregroundStyle(.secondary) } }
+            }.listStyle(.inset).overlay { if workspace.reviewIDs.isEmpty { Text(tr("没有待核对的上传")).foregroundStyle(.secondary) } }
             HStack {
-                Text("\(workspace.reviewIDs.count) 项").font(Workbench.note)
+                Text(tr("\(workspace.reviewIDs.count) 项")).font(Workbench.note)
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button(tr("完成")) { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }.padding(20).frame(width: 570, height: 420).background(Workbench.background)
          .onDisappear { task?.cancel() }

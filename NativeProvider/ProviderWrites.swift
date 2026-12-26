@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 extension ProviderService {
     func transferActivity(reply: @escaping (Data?, String?) -> Void) {
         do { reply(try ProviderActivity.shared.snapshot(domain), nil) }
-        catch { reply(nil, "无法读取原生访达传输记录。") }
+        catch { reply(nil, tr("无法读取原生访达传输记录。")) }
     }
 }
 
@@ -78,7 +78,7 @@ extension NativeProvider {
         let fork = url.appendingPathComponent("..namedfork/rsrc")
         if let size = try? fork.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
             throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.cannotSynchronize.rawValue,
-                          userInfo: [NSLocalizedDescriptionKey: "文件含资源分支，WebDAV 无法完整保存。请在访达压缩后上传，本地文件已保留。"])
+                          userInfo: [NSLocalizedDescriptionKey: tr("文件含资源分支，WebDAV 无法完整保存。请在访达压缩后上传，本地文件已保留。")])
         }
         return url
     }
@@ -107,7 +107,7 @@ extension NativeProvider {
                 try enforceWritable()
                 let c = try credentials()
                 let dir = try self.url(for: itemTemplate.parentItemIdentifier, using: c)
-                job.setDestinationName(itemTemplate.parentItemIdentifier == .rootContainer ? "授权目录" : dir.lastPathComponent)
+                job.setDestinationName(itemTemplate.parentItemIdentifier == .rootContainer ? tr("授权目录") : dir.lastPathComponent)
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: itemTemplate.filename)
                 try ProtectedTrash(c).guardUserPath(target)
                 let importPath = FolderImports.Path(account: domain.identifier.rawValue,
@@ -188,7 +188,7 @@ extension NativeProvider {
                 guard let remote else { throw ProviderWriteError.missingContents }
                 if let uploadedProof, !verified, try await ProtectedTrash(c).needsVerification(at: target,
                     lookup: { try self.index.protectedFolderURL($0, endpoint: c.endpoint) }) {
-                    job.checkpoint("正在回读云端文件，核对 SHA-256。")
+                    job.checkpoint(tr("正在回读云端文件，核对 SHA-256。"))
                     // Once committed, finish verification even if Finder cancels the original request.
                     guard try await Task.detached(operation: {
                         try await ManagedUpload.matches(remote, proof: uploadedProof, credentials: c)
@@ -352,7 +352,7 @@ extension NativeProvider {
                                                                  record: { _, proof in
                                                                      job.recordProof(proof)
                                                                      do { try self.index.recordUpload(proof, for: id) }
-                                                                     catch { job.setWarning("新版本已提交，但本机未能保存上传指纹。") }
+                                                                     catch { job.setWarning(tr("新版本已提交，但本机未能保存上传指纹。")) }
                                                                  }, recovery: { job.checkpoint($0) }, beforeCommit: { try self.enforceWritable(); try origin.beginCommit() },
                                                                  warning: { job.setWarning($0) }, progress: { job.update($0, $1) })
                 } else if moving {
@@ -370,7 +370,7 @@ extension NativeProvider {
                     do {
                         try index.rememberRename(id, at: result.url, endpoint: c.endpoint,
                                                  from: old.itemVersion.contentVersion, to: saved.itemVersion.contentVersion)
-                    } catch { job.setWarning("已改名，但未能保存版本衔接记录。请待访达刷新后再改名。") }
+                    } catch { job.setWarning(tr("已改名，但未能保存版本衔接记录。请待访达刷新后再改名。")) }
                 }
                 job.identify(saved)
                 origin.recordReceipt(id: saved.itemIdentifier.rawValue, version: saved.itemVersion.contentVersion)
@@ -426,7 +426,7 @@ extension NativeProvider {
             defer { ProviderPendingWrites.shared.endOperation(account) }
             let note = UUID()
             let cached = try? index.cachedEntry(for: identifier)
-            var name = cached.map { "删除“" + $0.entry.name + "”" } ?? "访达删除操作"
+            var name = cached.map { tr("删除“") + $0.entry.name + "”" } ?? tr("访达删除操作")
             var context = ProviderIssueContext(itemID: cached == nil ? nil : identifier.rawValue, parentID: cached?.parent.rawValue, operation: "delete")
             do {
                 guard identifier != .rootContainer else { throw DAVFileError.invalidPath }
@@ -467,7 +467,7 @@ extension NativeProvider {
                     return
                 }
                 let old = try item(remote, using: c)
-                name = "删除“" + old.filename + "”"
+                name = tr("删除“") + old.filename + "”"
                 context = .init(itemID: old.itemIdentifier.rawValue, parentID: old.parentItemIdentifier.rawValue, operation: "delete")
                 let trash = ProtectedTrash(providerCredentials: c, deletionProgress: progress)
                 if try previousRefusal || trash.blocksRemoval(remote.url) {
@@ -512,7 +512,7 @@ extension NativeProvider {
                             // unproven or changed import. Preserve the cloud item on ambiguity.
                             if case ProviderWriteError.recovery = error { throw error }
                             activity.record(domain: domain, id: note, name: name, state: "failed",
-                                message: "已停止文件夹上传。未能安全清理全部云端内容，请核对原目录。" + error.localizedDescription,
+                                message: tr("已停止文件夹上传。未能安全清理全部云端内容，请核对原目录。") + error.localizedDescription,
                                 recoveryOnly: true, context: context)
                             completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: old))
                             signal([old.parentItemIdentifier])

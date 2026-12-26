@@ -86,7 +86,7 @@ struct CollectionSearchField: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill").frame(width: 24, height: 28).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(Workbench.stone)
-                    .accessibilityLabel("清除筛选").help("清除筛选")
+                    .accessibilityLabel(tr("清除筛选")).help(tr("清除筛选"))
             }
         }
         .padding(.leading, 9).padding(.trailing, 5).frame(minHeight: 28)
@@ -100,6 +100,16 @@ struct CollectionSearchField: View {
 
 extension View {
     func mochiSecondaryControl() -> some View { buttonStyle(MochiButtonStyle(paper: true)) }
+
+    /// A segmented control on macOS uses the longest title for every segment.
+    /// Measure it at its intrinsic width so it can never cover the next control.
+    /// Both presentations keep the same selection binding and accessibility label.
+    func mochiAdaptivePicker(minimum: CGFloat = 0) -> some View {
+        ViewThatFits(in: .horizontal) {
+            self.pickerStyle(.segmented).fixedSize().frame(minWidth: minimum, alignment: .leading)
+            self.pickerStyle(.menu).fixedSize()
+        }
+    }
     func mochiGlassSurface(interactive: Bool = false) -> some View { modifier(MochiGlassSurface(interactive: interactive)) }
     func mochiPaper(cornerRadius: CGFloat = 12) -> some View { modifier(PaperSurface(radius: cornerRadius)) }
 
@@ -362,10 +372,10 @@ struct FinderEntryControl: View {
 
     private var needsApproval: Bool { model.nativeFinderRegistered && !model.nativeFinderEnabled }
     private var title: String {
-        if model.authorizationFailureDate != nil { return "重新验证授权" }
-        if model.finderNeedsRepair { return "重试访达连接" }
-        if needsApproval { return "前往访达启用" }
-        return model.isMounted ? "在访达中打开" : "启用访达位置"
+        if model.authorizationFailureDate != nil { return tr("重新验证授权") }
+        if model.finderNeedsRepair { return tr("重试访达连接") }
+        if needsApproval { return tr("前往访达启用") }
+        return model.isMounted ? tr("在访达中打开") : tr("启用访达位置")
     }
     private var symbol: String { model.isMounted || needsApproval ? "macwindow" : "externaldrive.badge.plus" }
 

@@ -4,17 +4,17 @@ import UserNotifications
 
 private extension FinderOfflineFolder {
     var statusLabel: String {
-        if !finished { return "正在扫描" }
-        if problems > 0 { return "\(problems) 项需检查" }
-        if isReady { return localOnly == true ? "本机已就绪" : "已可离线使用" }
-        if files == ready && waitingDirectories > 0 { return "等待目录就绪" }
-        return "正在准备"
+        if !finished { return tr("正在扫描") }
+        if problems > 0 { return tr("\(problems) 项需检查") }
+        if isReady { return localOnly == true ? tr("本机已就绪") : tr("已可离线使用") }
+        if files == ready && waitingDirectories > 0 { return tr("等待目录就绪") }
+        return tr("正在准备")
     }
 
     var byteSummary: String {
-        let qualifier = bytesComplete ? "" : "至少 "
-        let available = unknownSizes > 0 ? "已知就绪大小" : "已就绪"
-        return "\(available) \(WorkspaceFormat.bytes(readyBytes)) · 总计\(qualifier)\(WorkspaceFormat.bytes(knownBytes)) · 待就绪\(qualifier)\(WorkspaceFormat.bytes(remainingBytes))"
+        let qualifier = bytesComplete ? "" : tr("至少 ")
+        let available = unknownSizes > 0 ? tr("已知就绪大小") : tr("已就绪")
+        return tr("\(available) \(WorkspaceFormat.bytes(readyBytes)) · 总计\(qualifier)\(WorkspaceFormat.bytes(knownBytes)) · 待就绪\(qualifier)\(WorkspaceFormat.bytes(remainingBytes))")
     }
 }
 
@@ -31,7 +31,7 @@ private extension FinderOfflineFolder {
         let queue = OfflineQueue(folders)
         guard queue.count > 0, task == nil else { return }
         self.account = account
-        message = "正在准备 \(queue.count) 项下载…"
+        message = tr("正在准备 \(queue.count) 项下载…")
         task = Task {
             defer { task = nil; revision += 1 }
             let permitted = notify && Bundle.main.bundleURL.pathExtension == "app"
@@ -43,14 +43,14 @@ private extension FinderOfflineFolder {
                 for (i, batch) in queue.batches.enumerated() {
                     try Task.checkCancellation()
                     guard NetworkPolicy.shared.online else { throw URLError(.notConnectedToInternet) }
-                    message = "第 \(i + 1) / \(queue.batches.count) 批 · 已请求 \(requested) 项 · 跳过 \(skipped) 项"
+                    message = tr("第 \(i + 1) / \(queue.batches.count) 批 · 已请求 \(requested) 项 · 跳过 \(skipped) 项")
                     let report = try await NativeProviderHost.cacheTool(account: account, .init(action: .fill, folder: batch.folder, targets: batch.targets))
                     requested += report.accepted ?? 0
                     skipped += report.skipped ?? 0
                 }
                 revision += 1
-                let summary = "访达已接收 \(requested) 项 · 跳过 \(skipped) 项。"
-                message = summary + (notify && !canNotify ? "系统通知未开启，请查看本机检查结果。" : "以本机检查结果为准。")
+                let summary = tr("访达已接收 \(requested) 项 · 跳过 \(skipped) 项。")
+                message = summary + (notify && !canNotify ? tr("系统通知未开启，请查看本机检查结果。") : tr("以本机检查结果为准。"))
                 guard canNotify else { return }
                 let deadline = Date().addingTimeInterval(24 * 3600)
                 while Date() < deadline {
@@ -59,24 +59,24 @@ private extension FinderOfflineFolder {
                     guard !snapshot.scanning else { continue }
                     let present = snapshot.folders.filter { targets.contains($0.id) }
                     guard present.count == targets.count, snapshot.error == nil else {
-                        message = "保留项目发生变化或检查失败，已停止通知。请重新检查。"
+                        message = tr("保留项目发生变化或检查失败，已停止通知。请重新检查。")
                         return
                     }
                     guard present.allSatisfy(\.isReady) else {
-                        message = summary + "正在等待本机副本就绪，可切换到其他页面。"
+                        message = summary + tr("正在等待本机副本就绪，可切换到其他页面。")
                         continue
                     }
                     let content = UNMutableNotificationContent()
-                    content.title = "出发前检查完成"
-                    content.body = "按上次清单，本次所选的 \(targets.count) 项均已在本机就绪。"
+                    content.title = tr("出发前检查完成")
+                    content.body = tr("按上次清单，本次所选的 \(targets.count) 项均已在本机就绪。")
                     try Task.checkCancellation()
                     try await UNUserNotificationCenter.current().add(.init(identifier: "departure-" + UUID().uuidString, content: content, trigger: nil))
-                    message = "本次所选项目均已在本机就绪。"
+                    message = tr("本次所选项目均已在本机就绪。")
                     return
                 }
-                message = "等待已超过 24 小时，请重新检查未就绪的项目。"
+                message = tr("等待已超过 24 小时，请重新检查未就绪的项目。")
             } catch {
-                message = Task.isCancelled ? "已停止后续请求与通知。访达已接收的下载仍会继续。" : "已请求 \(requested) 项。\(error.localizedDescription)"
+                message = Task.isCancelled ? tr("已停止后续请求与通知。访达已接收的下载仍会继续。") : tr("已请求 \(requested) 项。\(error.localizedDescription)")
             }
         }
     }
@@ -112,33 +112,33 @@ private extension FinderOfflineFolder {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Label("出发前检查", systemImage: "suitcase").font(Workbench.section)
-                if scanning { ProgressView().controlSize(.small).accessibilityLabel("检查中") }
+                Label(tr("出发前检查"), systemImage: "suitcase").font(Workbench.section)
+                if scanning { ProgressView().controlSize(.small).accessibilityLabel(tr("检查中")) }
                 Spacer()
-                Button("仅查本机") { refresh(local: true) }.mochiSecondaryControl()
-                Button("联网检查") {
+                Button(tr("仅查本机")) { refresh(local: true) }.mochiSecondaryControl()
+                Button(tr("联网检查")) {
                     if network.deferBackground { state.approveScan = true } else { refresh(local: false) }
                 }.mochiSecondaryControl().disabled(!network.online)
             }.controlSize(.small)
             if let failure = state.failure ?? state.snapshot?.error {
                 Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(Workbench.warning)
             } else if let snapshot = state.snapshot, folders.isEmpty && !snapshot.scanning {
-                Text("在访达中为文件或文件夹选择「长期保留」或「保留到指定日期」，联网检查后即可离线复查。").font(Workbench.note).foregroundStyle(Workbench.stone)
+                Text(tr("在访达中为文件或文件夹选择「长期保留」或「保留到指定日期」，联网检查后即可离线复查。")).font(Workbench.note).foregroundStyle(Workbench.stone)
             } else if folders.isEmpty {
-                Text("正在读取访达的保留记录…").font(Workbench.note).foregroundStyle(Workbench.stone)
+                Text(tr("正在读取访达的保留记录…")).font(Workbench.note).foregroundStyle(Workbench.stone)
             } else {
                 HStack {
                     let ready = folders.filter(\.isReady).count
-                    Text("\(ready) / \(folders.count) 项就绪").font(Workbench.label).monospacedDigit()
+                    Text(tr("\(ready) / \(folders.count) 项就绪")).font(Workbench.label).monospacedDigit()
                     Spacer()
                     if run.task != nil && run.account == account {
-                        Button("停止后续请求与通知") { run.task?.cancel() }.mochiSecondaryControl()
+                        Button(tr("停止后续请求与通知")) { run.task?.cancel() }.mochiSecondaryControl()
                     } else if !queue.isEmpty {
-                        Button("补齐全部…") { state.review = queue }.buttonStyle(MochiButtonStyle()).disabled(busy || !network.online)
+                        Button(tr("补齐全部…")) { state.review = queue }.buttonStyle(MochiButtonStyle()).disabled(busy || !network.online)
                     }
                 }.controlSize(.small)
-                Text(folders.contains { $0.localOnly == true } ? "按已保存的清单检查本机副本，无法确认云端最新版本。" :
-                     "检查本机副本和云端目录、大小。文件内容请另用「验证云端副本」。")
+                Text(folders.contains { $0.localOnly == true } ? tr("按已保存的清单检查本机副本，无法确认云端最新版本。") :
+                     tr("检查本机副本和云端目录、大小。文件内容请另用「验证云端副本」。"))
                     .font(Workbench.note).foregroundStyle(Workbench.stone)
                 let sorted = folders.sorted { !$0.isReady && $1.isReady }
                 ForEach(state.showAll ? sorted : Array(sorted.prefix(4))) { folder in
@@ -153,31 +153,31 @@ private extension FinderOfflineFolder {
                     }
                 }
                 if sorted.count > 4 {
-                    Button(state.showAll ? "收起" : "查看全部 \(sorted.count) 项") { state.showAll.toggle() }
+                    Button(state.showAll ? tr("收起") : tr("查看全部 \(sorted.count) 项")) { state.showAll.toggle() }
                         .mochiSecondaryControl().controlSize(.small)
                 }
             }
             if let date = state.snapshot?.checkedAt {
-                Text("最近检查 " + date.formatted(date: .abbreviated, time: .standard)).font(Workbench.meta).foregroundStyle(Workbench.stone)
+                Text(tr("最近检查 ") + date.formatted(date: .abbreviated, time: .standard)).font(Workbench.meta).foregroundStyle(Workbench.stone)
             }
             if run.account == account && !run.message.isEmpty { Text(run.message).font(Workbench.note).foregroundStyle(Workbench.stone) }
             if let message = state.actionMessage { Text(message).font(Workbench.note).foregroundStyle(Workbench.stone) }
         }
         .padding(18).frame(maxWidth: .infinity, alignment: .leading).mochiPaper()
-        .alert("现在读取云端目录？", isPresented: $state.approveScan) {
-            Button("取消", role: .cancel) {}
-            Button("联网检查") { refresh(local: false) }
-        } message: { Text("当前策略已延后后台检查。本次会主动联网更新离线清单。") }
-        .alert("补齐离线文件？", isPresented: Binding(get: { !state.review.isEmpty }, set: { if !$0 { state.review = [] } }), presenting: state.review) { items in
-            Button("取消", role: .cancel) {}
-            Button("请求下载") { run.start(items, account: account, notify: false) }
-            Button("补齐并通知我") { run.start(items, account: account, notify: true) }
+        .alert(tr("现在读取云端目录？"), isPresented: $state.approveScan) {
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("联网检查")) { refresh(local: false) }
+        } message: { Text(tr("当前策略已延后后台检查。本次会主动联网更新离线清单。")) }
+        .alert(tr("补齐离线文件？"), isPresented: Binding(get: { !state.review.isEmpty }, set: { if !$0 { state.review = [] } }), presenting: state.review) { items in
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("请求下载")) { run.start(items, account: account, notify: false) }
+            Button(tr("补齐并通知我")) { run.start(items, account: account, notify: true) }
         } message: { items in
             let plan = OfflineQueue(items)
-            let bytes = plan.estimate == 0 && plan.partial ? "流量待定" : "预计" + (plan.partial ? "至少 " : "") + WorkspaceFormat.bytes(plan.estimate)
-            Text("共 \(plan.count) 项，分 \(plan.batches.count) 批请求下载。\(bytes)，实际流量由访达调度决定。" +
-                 (network.deferBackground ? "当前已推迟后台传输，继续将主动请求下载。" : "") +
-                 "通知按本机清单核对，请保持应用运行。")
+            let bytes = plan.estimate == 0 && plan.partial ? tr("流量待定") : tr("预计") + (plan.partial ? tr("至少 ") : "") + WorkspaceFormat.bytes(plan.estimate)
+            Text(tr("共 \(plan.count) 项，分 \(plan.batches.count) 批请求下载。\(bytes)，实际流量由访达调度决定。") +
+                 (network.deferBackground ? tr("当前已推迟后台传输，继续将主动请求下载。") : "") +
+                 tr("通知按本机清单核对，请保持应用运行。"))
         }
         .onChange(of: run.revision) { _, _ in if account == run.account { refresh(local: true) } }
         .onChange(of: network.deferBackground) { _, value in if value { refresh(local: true) } }
@@ -235,43 +235,43 @@ private struct OfflineFolderRow: View {
                     Text("\(percent)%").monospacedDigit().font(.body.weight(.semibold))
                 }
                 if !folder.retryTargets.isEmpty {
-                    Button("补齐…", action: fill).controlSize(.small).mochiSecondaryControl().disabled(busy || scanning || !online)
+                    Button(tr("补齐…"), action: fill).controlSize(.small).mochiSecondaryControl().disabled(busy || scanning || !online)
                 }
                 if folder.isReady {
                     Label(folder.statusLabel, systemImage: "checkmark.circle.fill").foregroundStyle(Workbench.verified).font(Workbench.note)
                 } else {
-                    Text(!scanning && !folder.finished ? "未完成检查" : folder.statusLabel)
+                    Text(!scanning && !folder.finished ? tr("未完成检查") : folder.statusLabel)
                         .foregroundStyle(folder.problems > 0 ? Workbench.warning : Workbench.stone).font(Workbench.note)
                 }
             }
             HStack {
                 if folder.isReady {
                     Text(folder.singleFile == true ? WorkspaceFormat.bytes(folder.readyBytes) :
-                        "\(folder.files) 个文件 · " + WorkspaceFormat.bytes(folder.readyBytes)).monospacedDigit()
+                        tr("\(folder.files) 个文件 · ") + WorkspaceFormat.bytes(folder.readyBytes)).monospacedDigit()
                 }
                 if let date = folder.manifestDate {
-                    Text((folder.localOnly == true ? "本机清单 · " : "联网检查 · ") + date.formatted(date: .abbreviated, time: .shortened))
+                    Text((folder.localOnly == true ? tr("本机清单 · ") : tr("联网检查 · ")) + date.formatted(date: .abbreviated, time: .shortened))
                 }
             }.font(Workbench.meta).foregroundStyle(Workbench.stone)
             if let warning = folder.inventoryWarning { Text(warning).font(Workbench.note).foregroundStyle(Workbench.warning) }
-            if folder.overflow == true { Text("本次最多补齐 8,192 项，完成后可继续检查并补齐。").font(Workbench.note).foregroundStyle(Workbench.stone) }
+            if folder.overflow == true { Text(tr("本次最多补齐 8,192 项，完成后可继续检查并补齐。")).font(Workbench.note).foregroundStyle(Workbench.stone) }
             if let until = folder.keepUntil {
-                Text("离线保留至 " + until.addingTimeInterval(-1).formatted(date: .abbreviated, time: .omitted))
+                Text(tr("离线保留至 ") + until.addingTimeInterval(-1).formatted(date: .abbreviated, time: .omitted))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !folder.isReady, folder.files > 0 {
                 ProgressView(value: Double(folder.ready), total: Double(folder.files)).tint(Workbench.storageFreeable)
-                    .accessibilityLabel("文件就绪进度")
-                Text("\(folder.ready) / \(folder.files) 个\(folder.finished && folder.unreadDirectories == 0 ? "" : "已发现")文件就绪")
+                    .accessibilityLabel(tr("文件就绪进度"))
+                Text(tr("\(folder.ready) / \(folder.files) 个\(folder.finished && folder.unreadDirectories == 0 ? "" : tr("已发现"))文件就绪"))
                     .font(.callout).monospacedDigit()
                 Text(folder.byteSummary).font(Workbench.note).monospacedDigit().foregroundStyle(Workbench.stone)
-                    .help("按完整文件计算。下载中的文件在访达保留完成后计入就绪大小。")
+                    .help(tr("按完整文件计算。下载中的文件在访达保留完成后计入就绪大小。"))
             }
             if folder.unknownSizes + folder.unreadDirectories > 0 {
-                Text("\(folder.unknownSizes) 个文件大小未知 · \(folder.unreadDirectories) 个目录未能完整读取").font(.caption).foregroundStyle(.secondary)
+                Text(tr("\(folder.unknownSizes) 个文件大小未知 · \(folder.unreadDirectories) 个目录未能完整读取")).font(.caption).foregroundStyle(.secondary)
             }
             if folder.detailCount > 0 {
-                DisclosureGroup("查看待处理项目（\(folder.detailCount)）") {
+                DisclosureGroup(tr("查看待处理项目（\(folder.detailCount)）")) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(folder.details.sorted { $0.isProblem && !$1.isProblem }) { detail in
                             HStack {
@@ -280,12 +280,12 @@ private struct OfflineFolderRow: View {
                                     Text(detail.message).foregroundStyle(.secondary).textSelection(.enabled)
                                 }
                                 Spacer()
-                                Button(detail.targetsParent ? "定位上级" : "定位") { action(detail.target, false) }
-                                if detail.canRetry { Button("请求下载…") { action(detail.target, true) }.disabled(!online) }
+                                Button(detail.targetsParent ? tr("定位上级") : tr("定位")) { action(detail.target, false) }
+                                if detail.canRetry { Button(tr("请求下载…")) { action(detail.target, true) }.disabled(!online) }
                             }.buttonStyle(MochiButtonStyle(paper: true)).controlSize(.small).disabled(busy)
                         }
                         if folder.detailCount > folder.details.count {
-                            Text("显示其中 \(folder.details.count) 项，优先显示异常。").foregroundStyle(.secondary)
+                            Text(tr("显示其中 \(folder.details.count) 项，优先显示异常。")).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
                 }.font(Workbench.note)

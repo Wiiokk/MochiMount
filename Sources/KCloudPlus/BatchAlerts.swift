@@ -24,11 +24,11 @@ struct BatchCompletionNotice: Codable, Equatable {
 
     init(batch: UploadBatch, results: [UploadBatch.Result]?) {
         let unknown = results?.contains(.unknown) ?? true
-        title = (unknown ? "上传批次待核实 · " : "上传批次结束 · ") + batch.targetName
+        title = (unknown ? tr("上传批次待核实 · ") : tr("上传批次结束 · ")) + batch.targetName
         if let results {
-            let counts = Dictionary(grouping: results, by: { $0 }).map { "\($0.value.count) 项\($0.key.title)" }.sorted()
-            body = counts.joined(separator: " · ")
-        } else { body = "部分任务已移除或替换，请在批次详情查看结果。" }
+            let counts = Dictionary(grouping: results, by: { $0 }).map { tr("\($0.value.count) 项\($0.key.title)") }.sorted()
+            body = counts.joined(separator: tr(" · "))
+        } else { body = tr("部分任务已移除或替换，请在批次详情查看结果。") }
     }
 }
 
@@ -64,7 +64,7 @@ final class BatchAlerts: ObservableObject {
     private var deliveries: [DeliveryKey: Task<Void, Never>] = [:]
     private var retryAfter: [DeliveryKey: Date] = [:]
     private var activeAccount: String?
-    private let permissionMessage = "系统通知已关闭，可在系统设置中允许 MochiMount 通知。"
+    private let permissionMessage = tr("系统通知已关闭，可在系统设置中允许 MochiMount 通知。")
 
     init(defaults: UserDefaults = .standard, notifications: BatchNotificationClient = .system) {
         self.defaults = defaults
@@ -135,7 +135,7 @@ final class BatchAlerts: ObservableObject {
         }
         if pluggedIn {
             if assertion == nil {
-                assertion = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "MochiMount 正在传输所选批次")
+                assertion = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: tr("MochiMount 正在传输所选批次"))
             }
         } else { endAssertion() }
     }
@@ -186,7 +186,7 @@ final class BatchAlerts: ObservableObject {
                 save()
             } catch {
                 guard !Task.isCancelled else { return }
-                feedback = "提醒暂未送达，稍后将重试。" + error.localizedDescription
+                feedback = tr("提醒暂未送达，稍后将重试。") + error.localizedDescription
                 retryAfter[target] = Date().addingTimeInterval(60)
             }
         }
@@ -204,16 +204,16 @@ struct BatchAlertControls: View {
         VStack(alignment: .leading, spacing: 6) {
             if batch.pendingCount > 0 {
                 HStack(spacing: 14) {
-                    Toggle("完成时提醒", isOn: Binding(get: { rule?.notify == true }, set: {
+                    Toggle(tr("完成时提醒"), isOn: Binding(get: { rule?.notify == true }, set: {
                         alerts.configure(batch, account: account, notify: $0, awake: rule?.awake == true)
                     }))
-                    Toggle("接电传输时保持唤醒", isOn: Binding(get: { rule?.awake == true }, set: {
+                    Toggle(tr("接电传输时保持唤醒"), isOn: Binding(get: { rule?.awake == true }, set: {
                         alerts.configure(batch, account: account, notify: rule?.notify == true, awake: $0)
                     }))
                 }.toggleStyle(.checkbox)
             }
             if rule != nil, batch.origin == .finder {
-                Text("仅跟踪开启时的 \(rule?.members.count ?? 0) 个访达项目。").font(.caption).foregroundStyle(.secondary)
+                Text(tr("仅跟踪开启时的 \(rule?.members.count ?? 0) 个访达项目。")).font(.caption).foregroundStyle(.secondary)
             }
             if !alerts.feedback.isEmpty { Text(alerts.feedback).font(.caption).foregroundStyle(.secondary) }
         }.padding(.horizontal, 14).padding(.vertical, 8)

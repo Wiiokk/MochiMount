@@ -30,15 +30,15 @@ private struct ComparisonRequest: Identifiable {
             HStack(spacing: 12) {
                 FileGlyph(name: issue.name, directory: false, side: 38)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("比较冲突版本").font(.title2.weight(.semibold)).foregroundStyle(Workbench.ink)
+                    Text(tr("比较冲突版本")).font(.title2.weight(.semibold)).foregroundStyle(Workbench.ink)
                         .accessibilityAddTraits(.isHeader)
                     Text(issue.name).font(.callout).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle).help(issue.name)
                 }
                 Spacer()
                 Button { review.refreshID = UUID() } label: { Image(systemName: "arrow.clockwise") }
-                    .mochiSecondaryControl().help("重新读取两份文件的云端信息")
-                    .accessibilityLabel("刷新版本信息").disabled(review.loading || review.request != nil)
+                    .mochiSecondaryControl().help(tr("重新读取两份文件的云端信息"))
+                    .accessibilityLabel(tr("刷新版本信息")).disabled(review.loading || review.request != nil)
             }
             ScrollView {
                 HStack(alignment: .top, spacing: 10) {
@@ -48,20 +48,20 @@ private struct ComparisonRequest: Identifiable {
             if review.loading || review.request != nil {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text(review.loading ? "正在读取云端文件信息…" : "正在读取所选版本…")
-                    if review.request != nil { Button("取消") { review.request = nil }.controlSize(.small) }
+                    Text(review.loading ? tr("正在读取云端文件信息…") : tr("正在读取所选版本…"))
+                    if review.request != nil { Button(tr("取消")) { review.request = nil }.controlSize(.small) }
                 }.font(.callout)
             } else if !review.message.isEmpty {
                 Label(review.message, systemImage: "info.circle").font(.callout).textSelection(.enabled)
             }
             VStack(alignment: .leading, spacing: 10) {
                 Divider()
-                Text("比较的是当前云端文件。另存会创建新文件。")
+                Text(tr("比较的是当前云端文件。另存会创建新文件。"))
                     .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 10) {
                     Spacer()
-                    Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).mochiSecondaryControl()
-                    Button("保留两份并清除记录") {
+                    Button(tr("关闭")) { dismiss() }.keyboardShortcut(.cancelAction).mochiSecondaryControl()
+                    Button(tr("保留两份并清除记录")) {
                         workspace.clearIssues([issue.eventKey])
                         if workspace.syncIssues.contains(where: { $0.eventKey == issue.eventKey }) {
                             review.message = workspace.issueActionMessage
@@ -95,9 +95,9 @@ private struct ComparisonRequest: Identifiable {
                     Text(file.name).fontWeight(.medium).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                 }
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
-                    GridRow { Text("大小"); Text(WorkspaceFormat.bytes(file.size)).monospacedDigit() }
+                    GridRow { Text(tr("大小")); Text(WorkspaceFormat.bytes(file.size)).monospacedDigit() }
                     GridRow {
-                        Text("修改")
+                        Text(tr("修改"))
                         Text(file.modifiedAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
                             .help(file.modifiedAt?.formatted(date: .complete, time: .standard) ?? "—")
                     }
@@ -108,10 +108,10 @@ private struct ComparisonRequest: Identifiable {
                         VStack(alignment: .leading, spacing: 6) { fileActions(file, side: side) }
                     }.controlSize(.small).mochiSecondaryControl().disabled(review.request != nil || review.loading)
                 } else {
-                    Text("123 未提供可核对的版本信息，请在访达中查看。").font(.caption).foregroundStyle(.secondary)
+                    Text(tr("123 未提供可核对的版本信息，请在访达中查看。")).font(.caption).foregroundStyle(.secondary)
                 }
             } else {
-                Text(review.files[side]?.message ?? "正在读取…").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(review.files[side]?.message ?? tr("正在读取…")).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -120,11 +120,11 @@ private struct ComparisonRequest: Identifiable {
     }
 
     @ViewBuilder private func fileActions(_ file: DAVEntry, side: ConflictSide) -> some View {
-        Button("预览", systemImage: "eye") {
+        Button(tr("预览"), systemImage: "eye") {
             review.request = ComparisonRequest(side: side, file: file, saveTo: nil)
-        }.help("从 123 云盘读取并用快速查看预览")
-        Button("另存…") { chooseDestination(for: file, side: side) }
-            .help("另存此版本").accessibilityLabel("另存" + side.title)
+        }.help(tr("从 123 云盘读取并用快速查看预览"))
+        Button(tr("另存…")) { chooseDestination(for: file, side: side) }
+            .help(tr("另存此版本")).accessibilityLabel(tr("另存") + side.title)
     }
 
     private func load() async {
@@ -148,7 +148,7 @@ private struct ComparisonRequest: Identifiable {
     }
 
     private func currentLocations(_ credentials: DAVAccessCredentials) async throws -> ConflictLocations {
-        guard let id = issue.jobID else { throw CloudFailure("这条记录缺少文件标识。") }
+        guard let id = issue.jobID else { throw CloudFailure(tr("这条记录缺少文件标识。")) }
         let result = try await NativeProviderHost.conflictLocations(account: credentials.connectionID, id: id)
         try Task.checkCancellation()
         try validateAccount(credentials)
@@ -158,20 +158,20 @@ private struct ComparisonRequest: Identifiable {
     private func validateAccount(_ credentials: DAVAccessCredentials) throws {
         let live = try workspace.conflictCredentials(for: issue)
         guard credentials.connectionID == live.connectionID, credentials.endpoint == live.endpoint else {
-            throw CloudFailure("云盘连接已经变化，请重新打开比较窗口。")
+            throw CloudFailure(tr("云盘连接已经变化，请重新打开比较窗口。"))
         }
     }
 
     private func chooseDestination(for file: DAVEntry, side: ConflictSide) {
         let panel = NSSavePanel()
-        panel.title = "另存\(side.title)"
+        panel.title = tr("另存\(side.title)")
         let name = (review.files[.original]?.entry?.name ?? file.name) as NSString
         let suffix = name.pathExtension
-        panel.nameFieldStringValue = name.deletingPathExtension + "（选用版本）" + (suffix.isEmpty ? "" : "." + suffix)
+        panel.nameFieldStringValue = name.deletingPathExtension + tr("（选用版本）") + (suffix.isEmpty ? "" : "." + suffix)
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard !FileManager.default.fileExists(atPath: url.path) else {
-            review.message = "请选择一个新文件名，目标位置已有同名文件。"
+            review.message = tr("请选择一个新文件名，目标位置已有同名文件。")
             return
         }
         review.request = ComparisonRequest(side: side, file: file, saveTo: url)
@@ -189,7 +189,7 @@ private struct ComparisonRequest: Identifiable {
                 try await snapshot.saveNewFile(at: target) {
                     try await MainActor.run { try validateAccount(credentials) }
                 }
-                review.message = "已另存到 \(target.path)"
+                review.message = tr("已另存到 \(target.path)")
             } else {
                 review.previewSnapshot = snapshot
                 review.preview = snapshot.file

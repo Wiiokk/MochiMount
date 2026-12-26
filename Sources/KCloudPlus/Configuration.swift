@@ -34,7 +34,7 @@ struct MountPreferences: Codable, Equatable {
     static let defaultHealthIntervalSeconds = 180
     static let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("KCloud+", isDirectory: true).path
-    var volumeName = "123 云盘"
+    var volumeName = tr("123 云盘")
     var directory = defaultDirectory
     var readOnly = false
     var mountOnLaunch = false
@@ -55,11 +55,11 @@ struct MountPreferences: Codable, Equatable {
         guard !clean.volumeName.isEmpty, clean.volumeName != ".", clean.volumeName != "..",
               clean.volumeName.utf8.count <= 220,
               clean.volumeName.rangeOfCharacter(from: CharacterSet(charactersIn: "/:").union(.controlCharacters)) == nil else {
-            throw CloudFailure("请输入有效的磁盘名称。名称不能含斜线、冒号或换行。")
+            throw CloudFailure(tr("请输入有效的磁盘名称。名称不能含斜线、冒号或换行。"))
         }
         let path = (directory.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         guard path.hasPrefix("/"), !path.contains("\0") else {
-            throw CloudFailure("请选择本地挂载目录，或输入以 / 开头的绝对路径。")
+            throw CloudFailure(tr("请选择本地挂载目录，或输入以 / 开头的绝对路径。"))
         }
         clean.directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
         clean.finderCacheHours = FinderCacheRetention.validated(finderCacheHours)

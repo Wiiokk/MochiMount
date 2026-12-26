@@ -8,17 +8,17 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
         case waiting, missing, wrongType, wrongSize, wrongContent, unknown, present, size, verified, skipped, stopped
         var label: String {
             switch self {
-            case .waiting: "等待同步"
-            case .missing: "云端未找到"
-            case .wrongType: "名称或类型冲突"
-            case .wrongSize: "大小不一致"
-            case .wrongContent: "内容不一致"
-            case .unknown: "暂时无法核实"
-            case .present: "文件夹已找到"
-            case .size: "大小一致"
-            case .verified: "内容已验证"
-            case .skipped: "已跳过"
-            case .stopped: "未确认投递"
+            case .waiting: tr("等待同步")
+            case .missing: tr("云端未找到")
+            case .wrongType: tr("名称或类型冲突")
+            case .wrongSize: tr("大小不一致")
+            case .wrongContent: tr("内容不一致")
+            case .unknown: tr("暂时无法核实")
+            case .present: tr("文件夹已找到")
+            case .size: tr("大小一致")
+            case .verified: tr("内容已验证")
+            case .skipped: tr("已跳过")
+            case .stopped: tr("未确认投递")
             }
         }
         var good: Bool { self == .size || self == .verified || self == .present }
@@ -39,7 +39,7 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
         var unconfirmed: Bool?
         var evidence: String {
             guard let date = contentChecked else { return "" }
-            return (mismatch == true ? "上次内容不一致" : "上次内容一致") + " · " +
+            return (mismatch == true ? tr("上次内容不一致") : tr("上次内容一致")) + tr(" · ") +
                 date.formatted(date: .abbreviated, time: .shortened)
         }
         var isFolder: Bool { stamp?.isDirectory == true }
@@ -58,7 +58,7 @@ struct DeliveryManifest: Identifiable, Codable, Sendable {
     var fileCount: Int { items.filter { !$0.isFolder && $0.result != .skipped }.count }
     var missingProofCount: Int { items.filter { !$0.isFolder && $0.result != .skipped && $0.proof == nil }.count }
     var hasContentProof: Bool { items.contains { $0.proof != nil } }
-    var title: String { items.first { $0.result != .skipped }?.path.first ?? "投递清单" }
+    var title: String { items.first { $0.result != .skipped }?.path.first ?? tr("投递清单") }
     var pending: Int { items.filter { $0.result.needsReview }.count }
     var grouped: [Result: Int] { items.reduce(into: [:]) { $0[$1.result, default: 0] += 1 } }
     var totalBytes: Int64 {
@@ -340,7 +340,7 @@ extension DeliveryManifest {
     }
 
     func repairPlan(_ branch: Item, original: URL, destination: URL, root: URL, endpoint: URL) async throws -> UploadPreflight {
-        let stale = CloudFailure("原件或投递清单有变化，请重新投递并检查差异。")
+        let stale = CloudFailure(tr("原件或投递清单有变化，请重新投递并检查差异。"))
         try validate()
         guard branch.result == .missing, let leaf = branch.path.last, !BrowserSafety.possibleVault(target + branch.path),
               items.contains(where: { $0.id == branch.id && $0.parent == branch.parent && $0.original == branch.original &&
@@ -378,7 +378,7 @@ extension DeliveryManifest {
         }
         plan.items[0] = row
         guard plan.nameProblem(for: row) == nil else {
-            throw CloudFailure("访达已有同名项目，可能仍在同步。未重复投递。")
+            throw CloudFailure(tr("访达已有同名项目，可能仍在同步。未重复投递。"))
         }
         return plan
     }

@@ -63,7 +63,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         let controller = NSHostingController(rootView: UploadPreflightReview(session: self))
         controller.sizingOptions = []
         let window = NSWindow(contentViewController: controller)
-        window.title = "投递前检查"
+        window.title = tr("投递前检查")
         window.backgroundColor = NSColor(Workbench.background)
         window.setContentSize(.init(width: 638, height: 525))
         window.minSize = .init(width: 520, height: 405)
@@ -83,7 +83,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                 try Task.checkCancellation()
                 phase = .review
             } catch {
-                detail = error is CancellationError ? "检查已取消。" : error.localizedDescription
+                detail = error is CancellationError ? tr("检查已取消。") : error.localizedDescription
                 phase = .done
             }
             finishTask()
@@ -140,7 +140,7 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
         comparisonError = nil
         guard row.update == nil else { return }
         comparisonBusy = true
-        detail = "正在读取云端目录…"
+        detail = tr("正在读取云端目录…")
         task = Task {
             do {
                 try plan.validateDestination(forUpdate: row)
@@ -187,14 +187,14 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
               let j = update.entries.firstIndex(where: { $0.path == path }) else { return }
         comparisonBusy = true
         comparisonError = nil
-        detail = "正在核对 “\(path)” 的云端内容…"
+        detail = tr("正在核对 “\(path)” 的云端内容…")
         task = Task {
             do {
                 let c = try workspace.dropCredentials(account: account)
                 let verified = try await update.verify(update.entries[j], source: row, credentials: c)
                 try Task.checkCancellation()
                 plan?.items[i].update?.entries[j] = verified
-            } catch { comparisonError = path + " · " + error.localizedDescription }
+            } catch { comparisonError = path + tr(" · ") + error.localizedDescription }
             comparisonBusy = false
             finishTask()
         }
@@ -213,15 +213,15 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
             do {
                 try await workspace.validateDropDomain(account: account, root: domainRoot)
                 let protection = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
-                guard protection.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
-                detail = keepProofs ? "正在计算本机内容指纹…" : "正在记录文件与空目录…"
+                guard protection.globalWriteHold == nil else { throw CloudFailure(tr("已暂停写入，请在「最近删除」中复核。")) }
+                detail = keepProofs ? tr("正在计算本机内容指纹…") : tr("正在记录文件与空目录…")
                 let record = try await DeliveryManifest.prepare(plan, account: account, batch: batch, hashContents: keepProofs)
                 try await DeliveryArchive.shared.save(record)
                 manifest = record
                 reportID = record.id
                 for (index, row) in selected.enumerated() {
                     try Task.checkCancellation()
-                    detail = "正在准备 \(index + 1)/\(selected.count) · \(row.outputName)"
+                    detail = tr("正在准备 \(index + 1)/\(selected.count) · \(row.outputName)")
                     do {
                         let priorFailures = errors.count
                         if let update = row.update {
@@ -233,12 +233,12 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                             }
                             await ProviderRecovery.recover(c, authorize: authorize)
                             let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
-                            guard rules.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                            guard rules.globalWriteHold == nil else { throw CloudFailure(tr("已暂停写入，请在「最近删除」中复核。")) }
                             guard try BrowserSafety.relative(update.root.url, endpoint: c.endpoint).first != rules.reservedDirectory else {
-                                throw CloudFailure("不能覆盖云端恢复区。")
+                                throw CloudFailure(tr("不能覆盖云端恢复区。"))
                             }
                             try await update.deliver(source: row, credentials: c, rules: rules, validate: authorize, announce: { path in
-                                self.detail = "正在更新 " + row.outputName + "/" + path
+                                self.detail = tr("正在更新 ") + row.outputName + "/" + path
                             }, completed: { result in
                                 let folder = self.destination.appendingPathComponent(row.outputName, isDirectory: true)
                                 if !self.updatedFolders.contains(folder) { self.updatedFolders.append(folder) }
@@ -253,19 +253,19 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                                         contentChecked = checked
                                         try self.workspace.recordFolderUpdate(entry, proof: proof, batch: batch, account: self.account, verified: checked)
                                     }
-                                    catch { self.errors.append(path + " 已提交，但保存上传指纹失败。") }
+                                    catch { self.errors.append(path + tr(" 已提交，但保存上传指纹失败。")) }
                                 }
                                 manifest?.acknowledge(result, parent: row.id, verified: contentChecked)
                                 if let saved = manifest {
                                     do { try await DeliveryArchive.shared.save(saved) }
-                                    catch { self.errors.append("无法保存增量提交检查点。") }
+                                    catch { self.errors.append(tr("无法保存增量提交检查点。")) }
                                 }
                             }, report: { self.errors.append($0) })
                         } else {
                             let url = try await plan.deliver(row) { [self] in
                                 try await workspace.validateDropDomain(account: account, root: domainRoot)
                                 let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
-                                guard rules.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                                guard rules.globalWriteHold == nil else { throw CloudFailure(tr("已暂停写入，请在「最近删除」中复核。")) }
                                 let path = try DropDestinations.components(of: plan.destination, in: domainRoot) + [row.outputName]
                                 guard path.first != rules.reservedDirectory else { throw DAVFileError.invalidPath }
                             }
@@ -275,21 +275,21 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
                         }
                         if priorFailures == errors.count { submitted.insert(row.id) }
                     } catch is CancellationError { throw CancellationError() }
-                    catch { errors.append("\(row.outputName) · \(error.localizedDescription)") }
+                    catch { errors.append(tr("\(row.outputName) · \(error.localizedDescription)")) }
                 }
                 detail = deliverySummary
                 let excluded = plan.items.count - selected.count
-                if excluded > 0 { detail += "，跳过 \(excluded) 个顶层项目" }
-                if !errors.isEmpty { detail += "，\(errors.count) 条提示" }
+                if excluded > 0 { detail += tr("，跳过 \(excluded) 个顶层项目") }
+                if !errors.isEmpty { detail += tr("，\(errors.count) 条提示") }
             } catch {
-                detail = error is CancellationError ? "已停止。"+deliverySummary : error.localizedDescription
+                detail = error is CancellationError ? tr("已停止。")+deliverySummary : error.localizedDescription
             }
             if var record = manifest {
                 record.markSubmitted(submitted)
                 do {
                     try await DeliveryArchive.shared.save(record)
                     DeliveryDesk.submitted(record, workspace: workspace)
-                } catch { errors.append("无法更新整包核对清单。\(error.localizedDescription)") }
+                } catch { errors.append(tr("无法更新整包核对清单。\(error.localizedDescription)")) }
             }
             if updatedCount + createdDirectoryCount > 0 {
                 workspace.refresh()
@@ -303,10 +303,10 @@ final class DropPreflightPresenter: NSObject, NSWindowDelegate, ObservableObject
 
     private var deliverySummary: String {
         var parts: [String] = []
-        if !delivered.isEmpty { parts.append("已交给访达同步 \(delivered.count) 项") }
-        if updatedCount > 0 { parts.append("云端已更新 \(updatedCount) 个文件") }
-        if createdDirectoryCount > 0 { parts.append("已创建 \(createdDirectoryCount) 个云端文件夹") }
-        return parts.isEmpty ? "本次未提交项目" : parts.joined(separator: "，")
+        if !delivered.isEmpty { parts.append(tr("已交给访达同步 \(delivered.count) 项")) }
+        if updatedCount > 0 { parts.append(tr("云端已更新 \(updatedCount) 个文件")) }
+        if createdDirectoryCount > 0 { parts.append(tr("已创建 \(createdDirectoryCount) 个云端文件夹")) }
+        return parts.isEmpty ? tr("本次未提交项目") : parts.joined(separator: "，")
     }
 
 }
@@ -319,7 +319,7 @@ private struct UploadPreflightReview: View {
     @ViewState private var confirmsReplacement = false
 
     private var folders: [String] {
-        ["123云盘"] + session.destination.standardizedFileURL.pathComponents
+        [tr("123云盘")] + session.destination.standardizedFileURL.pathComponents
             .dropFirst(session.domainRoot.standardizedFileURL.pathComponents.count)
     }
 
@@ -354,11 +354,11 @@ private struct UploadPreflightReview: View {
             controls
         }
         .background(Workbench.background)
-        .alert("确认替换所选的云端文件？", isPresented: $confirmsReplacement) {
-            Button("取消", role: .cancel) { }
-            Button("替换并投递", role: .destructive) { session.deliver(confirmingReplacements: true) }
+        .alert(tr("确认替换所选的云端文件？"), isPresented: $confirmsReplacement) {
+            Button(tr("取消"), role: .cancel) { }
+            Button(tr("替换并投递"), role: .destructive) { session.deliver(confirmingReplacements: true) }
         } message: {
-            Text("已勾选替换 \(replacementCount) 个文件。提交时将再次核对原件内容。云端已变化的文件将跳过并报告。")
+            Text(tr("已勾选替换 \(replacementCount) 个文件。提交时将再次核对原件内容。云端已变化的文件将跳过并报告。"))
         }
     }
 
@@ -377,8 +377,8 @@ private struct UploadPreflightReview: View {
             }
             .frame(width: 66, height: 50).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text("投递到").font(.caption).foregroundStyle(.secondary)
-                Text(folders.last ?? "123云盘").font(.system(size: 20, weight: .semibold))
+                Text(tr("投递到")).font(.caption).foregroundStyle(.secondary)
+                Text(folders.last ?? tr("123云盘")).font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(Workbench.ink).lineLimit(1).truncationMode(.middle)
                     .accessibilityAddTraits(.isHeader)
                 if folders.count > 1 {
@@ -391,7 +391,7 @@ private struct UploadPreflightReview: View {
             if let plan = session.plan, session.phase == .review {
                 let bytes = plan.plannedBytes
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text("已检查 \(plan.items.count) 项").font(.callout.weight(.medium))
+                    Text(tr("已检查 \(plan.items.count) 项")).font(.callout.weight(.medium))
                     Text(WorkspaceFormat.bytes(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }.accessibilityElement(children: .combine)
             }
@@ -408,13 +408,13 @@ private struct UploadPreflightReview: View {
                 ForEach([1, 2, 5, 10, 20, 50, 100], id: \.self) { value in
                     Button("\(value) MB/s") { session.estimatedMB = value }
                 }
-            } label: { Text("按 \(session.estimatedMB) MB/s") }
-                .menuStyle(.borderlessButton).fixedSize().help("按所选网络速率估算上传用时，不含排队和回读")
-            Text("约 " + (seconds < 1 ? "1 秒内" : (TransferReadout.eta(seconds) ?? "较长时间"))).monospacedDigit()
+            } label: { Text(tr("按 \(session.estimatedMB) MB/s")) }
+                .menuStyle(.borderlessButton).fixedSize().help(tr("按所选网络速率估算上传用时，不含排队和回读"))
+            Text(tr("约 ") + (seconds < 1 ? tr("1 秒内") : (TransferReadout.eta(seconds) ?? tr("较长时间")))).monospacedDigit()
             Spacer(minLength: 2)
             if let available = session.freeBytes {
-                Text("本机可用 " + WorkspaceFormat.bytes(available)).foregroundStyle(available < planned ? Workbench.warning : Workbench.stone)
-                    .help(available < planned ? "可用空间小于所选总量。请确认能容纳投递暂存副本。" : "投递会先生成本机暂存副本。")
+                Text(tr("本机可用 ") + WorkspaceFormat.bytes(available)).foregroundStyle(available < planned ? Workbench.warning : Workbench.stone)
+                    .help(available < planned ? tr("可用空间小于所选总量。请确认能容纳投递暂存副本。") : tr("投递会先生成本机暂存副本。"))
             }
         }.font(Workbench.meta).foregroundStyle(Workbench.stone).padding(.horizontal, 16).padding(.bottom, 9)
     }
@@ -424,17 +424,17 @@ private struct UploadPreflightReview: View {
         case .scanning, .delivering:
             VStack(spacing: 12) {
                 ProgressView().controlSize(.regular)
-                Text(session.phase == .scanning ? "正在检查所选文件…" : session.detail).lineLimit(2)
-                if session.stopped { Text("正在结束当前文件操作…").font(.caption).foregroundStyle(.secondary) }
+                Text(session.phase == .scanning ? tr("正在检查所选文件…") : session.detail).lineLimit(2)
+                if session.stopped { Text(tr("正在结束当前文件操作…")).font(.caption).foregroundStyle(.secondary) }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         case .review:
             if let plan = session.plan {
                 HStack(spacing: 12) {
-                    Toggle("保存本机 SHA-256", isOn: $session.keepProofs).toggleStyle(.checkbox)
-                        .help("读取本机源文件并保存指纹。投递后可在整包核对中手动下载云端文件并比对。")
+                    Toggle(tr("保存本机 SHA-256"), isOn: $session.keepProofs).toggleStyle(.checkbox)
+                        .help(tr("读取本机源文件并保存指纹。投递后可在整包核对中手动下载云端文件并比对。"))
                     Spacer()
-                    Button("修正名称") { session.plan?.repairNames() }.mochiSecondaryControl()
-                        .help("修正非法字符和重名，只调整投递副本。")
+                    Button(tr("修正名称")) { session.plan?.repairNames() }.mochiSecondaryControl()
+                        .help(tr("修正非法字符和重名，只调整投递副本。"))
                 }.font(Workbench.note).padding(.horizontal, 16).padding(.vertical, 9)
                 estimate(plan)
                 Divider()
@@ -457,13 +457,13 @@ private struct UploadPreflightReview: View {
                 Label(session.detail, systemImage: success ? "tray.and.arrow.up" : "info.circle")
                     .font(.headline).foregroundStyle(success ? Workbench.verified : Workbench.ink).textSelection(.enabled)
                 if !session.delivered.isEmpty || session.updatedCount > 0 {
-                    Text("投递后会分批核对云端目录。请在整包核对完成前保留原件。").foregroundStyle(.secondary)
+                    Text(tr("投递后会分批核对云端目录。请在整包核对完成前保留原件。")).foregroundStyle(.secondary)
                 }
                 if let report = session.reportID {
-                    Button("查看整包核对…") { DeliveryDesk.show(workspace: session.workspace, report: report) }.mochiSecondaryControl()
+                    Button(tr("查看整包核对…")) { DeliveryDesk.show(workspace: session.workspace, report: report) }.mochiSecondaryControl()
                 }
                 if !session.delivered.isEmpty || !session.updatedFolders.isEmpty {
-                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(session.delivered + session.updatedFolders) }
+                    Button(tr("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting(session.delivered + session.updatedFolders) }
                         .buttonStyle(MochiButtonStyle())
                 }
                 if !session.errors.isEmpty {
@@ -483,37 +483,37 @@ private struct UploadPreflightReview: View {
             if let plan = session.plan, session.phase == .review {
                 let skipped = plan.items.filter { !$0.canSelect || !$0.selected }.count
                 if skipped > 0 {
-                    Label("跳过 \(skipped) 项", systemImage: "minus.circle")
+                    Label(tr("跳过 \(skipped) 项"), systemImage: "minus.circle")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
             switch session.phase {
             case .scanning, .review:
-                Button("取消") { session.close() }.keyboardShortcut(.cancelAction)
+                Button(tr("取消")) { session.close() }.keyboardShortcut(.cancelAction)
                     .mochiSecondaryControl()
                 if let plan = session.plan, session.phase == .review {
                     let selected = plan.items.filter { $0.canSelect && $0.selected && $0.update?.selected.isEmpty != true }
                     Button {
                         if replacementCount > 0 { confirmsReplacement = true } else { session.deliver() }
-                    } label: { Label("投递 \(selected.count) 项", systemImage: "tray.and.arrow.down") }
+                    } label: { Label(tr("投递 \(selected.count) 项"), systemImage: "tray.and.arrow.down") }
                         .keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
                         .disabled(selected.isEmpty || selected.contains { plan.nameProblem(for: $0) != nil })
                 }
             case .differences:
                 if session.comparisonBusy {
-                    Button("取消检查") { session.stopComparison() }.mochiSecondaryControl()
+                    Button(tr("取消检查")) { session.stopComparison() }.mochiSecondaryControl()
                 } else {
-                    Button("另存为副本") { session.finishComparison(keep: false) }.mochiSecondaryControl()
+                    Button(tr("另存为副本")) { session.finishComparison(keep: false) }.mochiSecondaryControl()
                     if let row = session.plan?.items.first(where: { $0.id == session.differenceID }), let update = row.update {
-                        Button("采用所选差异（\(update.selected.count)）") { session.finishComparison(keep: true) }
+                        Button(tr("采用所选差异（\(update.selected.count)）")) { session.finishComparison(keep: true) }
                             .keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
                     }
                 }
             case .delivering:
-                Button("停止后续投递") { session.stop() }.buttonStyle(MochiButtonStyle()).disabled(session.stopped)
+                Button(tr("停止后续投递")) { session.stop() }.buttonStyle(MochiButtonStyle()).disabled(session.stopped)
             case .done:
-                Button("完成") { session.close() }.keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
+                Button(tr("完成")) { session.close() }.keyboardShortcut(.defaultAction).buttonStyle(MochiButtonStyle())
             }
         }.padding(.horizontal, 16).padding(.vertical, 14)
     }
@@ -523,7 +523,7 @@ private struct UploadPreflightReview: View {
             Toggle(isOn: Binding(get: { row.selected }, set: { session.setSelected($0, for: row.id) })) {
                 Text(row.source.lastPathComponent)
             }
-            .labelsHidden().accessibilityLabel("投递 " + row.source.lastPathComponent)
+            .labelsHidden().accessibilityLabel(tr("投递 ") + row.source.lastPathComponent)
             .toggleStyle(.checkbox).disabled(!row.canSelect).padding(.top, 6)
             FileGlyph(name: row.source.lastPathComponent, directory: row.isDirectory, side: 32)
             VStack(alignment: .leading, spacing: 6) {
@@ -536,24 +536,24 @@ private struct UploadPreflightReview: View {
                         }
                     Spacer(minLength: 3)
                     if row.canSelect || row.bytes > 0 {
-                        Text(row.isDirectory ? "\(row.fileCount) 个文件" : WorkspaceFormat.bytes(row.bytes))
+                        Text(row.isDirectory ? tr("\(row.fileCount) 个文件") : WorkspaceFormat.bytes(row.bytes))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                     }
                 }
                 if !row.warnings.isEmpty {
-                    Label(row.warnings.joined(separator: "  ·  "), systemImage: "exclamationmark.circle")
+                    Label(row.warnings.joined(separator: tr("  ·  ")), systemImage: "exclamationmark.circle")
                         .font(Workbench.note).foregroundStyle(Workbench.warning).fixedSize(horizontal: false, vertical: true)
                 }
                 if !row.tempFiles.isEmpty, row.isDirectory, row.update == nil, row.selected {
-                    Toggle("仅在投递副本中排除临时文件", isOn: Binding(get: { row.omitTemporary }, set: { session.omitTemporary($0, for: row.id) }))
+                    Toggle(tr("仅在投递副本中排除临时文件"), isOn: Binding(get: { row.omitTemporary }, set: { session.omitTemporary($0, for: row.id) }))
                         .toggleStyle(.checkbox).font(Workbench.note)
                         .help(row.tempFiles.sorted().prefix(15).joined(separator: "\n"))
                 }
                 if let name = row.existingFolderName, row.canSelect {
-                    Button(row.update == nil ? "比较并更新已有文件夹…" : "查看投递差异…") { session.showDifferences(row.id) }
+                    Button(row.update == nil ? tr("比较并更新已有文件夹…") : tr("查看投递差异…")) { session.showDifferences(row.id) }
                         .buttonStyle(.link)
                     if let update = row.update {
-                        Text("更新“" + name + "” · 已选 \(update.selected.count) 项").font(.caption).foregroundStyle(.secondary)
+                        Text(tr("更新“") + name + tr("” · 已选 \(update.selected.count) 项")).font(.caption).foregroundStyle(.secondary)
                         if let problem = plan.nameProblem(for: row) {
                             Label(problem, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
                         }
@@ -561,16 +561,16 @@ private struct UploadPreflightReview: View {
                 }
                 if row.selected && row.canSelect && row.update == nil {
                     HStack(spacing: 7) {
-                        Text("存为").font(.caption).foregroundStyle(.secondary)
-                        TextField("云端名称", text: Binding(get: { row.name }, set: { session.setName($0, for: row.id) }))
-                            .textFieldStyle(.roundedBorder).accessibilityLabel("云端名称，" + row.source.lastPathComponent)
+                        Text(tr("存为")).font(.caption).foregroundStyle(.secondary)
+                        TextField(tr("云端名称"), text: Binding(get: { row.name }, set: { session.setName($0, for: row.id) }))
+                            .textFieldStyle(.roundedBorder).accessibilityLabel(tr("云端名称，") + row.source.lastPathComponent)
                     }
                     if let message = plan.nameProblem(for: row) ?? row.notice {
                         Label(message, systemImage: "info.circle").font(.caption)
                             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     if !row.renames.isEmpty {
-                        DisclosureGroup("查看 \(row.renames.count) 处子项名称调整") {
+                        DisclosureGroup(tr("查看 \(row.renames.count) 处子项名称调整")) {
                             ForEach(row.renames.keys.sorted(), id: \.self) { path in
                                 Text(path + " → " + row.mapped(path)).textSelection(.enabled)
                             }
@@ -583,17 +583,17 @@ private struct UploadPreflightReview: View {
                             ForEach(row.issues) { issue in
                                 HStack {
                                     let prefixCount = row.source.deletingLastPathComponent().pathComponents.count
-                                    Text(issue.file.pathComponents.dropFirst(prefixCount).joined(separator: "/") + " · " + issue.reason)
+                                    Text(issue.file.pathComponents.dropFirst(prefixCount).joined(separator: "/") + tr(" · ") + issue.reason)
                                         .font(.caption).textSelection(.enabled)
                                     Spacer()
-                                    Button("定位") { NSWorkspace.shared.activateFileViewerSelecting([issue.file]) }
+                                    Button(tr("定位")) { NSWorkspace.shared.activateFileViewerSelecting([issue.file]) }
                                         .controlSize(.small).buttonStyle(MochiButtonStyle())
                                 }
                             }
-                            if row.additionalIssueCount > 0 { Text("另有 \(row.additionalIssueCount) 个问题。").font(.caption) }
+                            if row.additionalIssueCount > 0 { Text(tr("另有 \(row.additionalIssueCount) 个问题。")).font(.caption) }
                         }
                     } label: {
-                        Text("跳过此项 · " + first.reason).font(.caption)
+                        Text(tr("跳过此项 · ") + first.reason).font(.caption)
                             .foregroundStyle(Workbench.ink).fixedSize(horizontal: false, vertical: true)
                     }
                 }

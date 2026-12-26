@@ -21,7 +21,7 @@ import SwiftUI
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 472, height: 516),
                           styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         super.init()
-        window.title = "MochiMount 文件信息"
+        window.title = tr("MochiMount 文件信息")
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         let view = NSHostingView(rootView: FileInfoView(cloud: cloud, workspace: workspace, ticket: ticket, account: cloud.savedConnectionID))
@@ -64,11 +64,11 @@ import SwiftUI
                     FileGlyph(name: info.path.last ?? "", directory: info.directory, side: 44)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(info.path.last ?? "").font(Workbench.title).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                        Text((["123云盘"] + Array(info.path.dropLast())).joined(separator: " › "))
+                        Text(([tr("123云盘")] + Array(info.path.dropLast())).joined(separator: " › "))
                             .lineLimit(1).truncationMode(.middle).font(Workbench.note).foregroundStyle(Workbench.stone)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     Button { reload() } label: { Image(systemName: "arrow.clockwise") }
-                        .mochiSecondaryControl().help("刷新文件信息").disabled(busy)
+                        .mochiSecondaryControl().help(tr("刷新文件信息")).disabled(busy)
                 }.padding(20)
                 ScrollView {
                     VStack(spacing: 14) {
@@ -78,11 +78,11 @@ import SwiftUI
                 }
             } else if current && notice.isEmpty {
                 Spacer()
-                ProgressView("正在读取访达记录…")
+                ProgressView(tr("正在读取访达记录…"))
                 Spacer()
             } else {
                 Spacer()
-                Label(current ? notice : "连接已切换，请在访达中重新选择。", systemImage: "exclamationmark.circle")
+                Label(current ? notice : tr("连接已切换，请在访达中重新选择。"), systemImage: "exclamationmark.circle")
                     .font(Workbench.label).padding(20)
                 Spacer()
             }
@@ -95,35 +95,35 @@ import SwiftUI
                     ProgressView().controlSize(.small)
                     Text(progress).font(Workbench.note)
                     Spacer()
-                    Button("停止等待") { task?.cancel() }.mochiSecondaryControl()
+                    Button(tr("停止等待")) { task?.cancel() }.mochiSecondaryControl()
                 } else if current, let info {
-                    Button(info.permanent ? "取消长期保留" : "长期保留") { reload(info.permanent ? .unpin : .retain) }
+                    Button(info.permanent ? tr("取消长期保留") : tr("长期保留")) { reload(info.permanent ? .unpin : .retain) }
                         .mochiSecondaryControl().disabled(info.inherited && !info.permanent)
                     if info.cachedRow?.selectable == true {
-                        Button("移除下载…") { confirmation = .release }.mochiSecondaryControl()
+                        Button(tr("移除下载…")) { confirmation = .release }.mochiSecondaryControl()
                     }
                     Spacer()
-                    Button("在访达定位") { reload(reveal: true) }.buttonStyle(MochiButtonStyle())
+                    Button(tr("在访达定位")) { reload(reveal: true) }.buttonStyle(MochiButtonStyle())
                 }
             }.padding(.horizontal, 20).frame(minHeight: 58)
         }.foregroundStyle(Workbench.ink).background(Workbench.background)
         .onAppear { if info == nil, task == nil { reload() } }
         .onDisappear { task?.cancel() }
         .onChange(of: cloud.savedConnectionID) { _, _ in if !current { task?.cancel() } }
-        .alert(confirmation?.rawValue ?? "", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+        .alert(MochiLanguage.label(confirmation?.rawValue ?? ""), isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
                presenting: confirmation) { action in
-            Button("取消", role: .cancel) { }
-            Button("继续") { reload(operation: action) }
+            Button(tr("取消"), role: .cancel) { }
+            Button(tr("继续")) { reload(operation: action) }
         } message: { action in
-            Text((action == .release ? "核验本机与云端内容后只移除访达下载。云端文件会保留。" : "下载并计算云端 SHA-256。") +
-                 "需要读取 " + (info?.size.map(WorkspaceFormat.bytes) ?? "完整文件") + "。")
+            Text((action == .release ? tr("核验本机与云端内容后只移除访达下载。云端文件会保留。") : tr("下载并计算云端 SHA-256。")) +
+                 tr("需要读取 ") + (info?.size.map(WorkspaceFormat.bytes) ?? tr("完整文件")) + tr("。"))
         }
     }
 
     private func stateCard(_ value: CacheInspectorSnapshot) -> some View {
         VStack(spacing: 10) {
             HStack {
-                Label(value.directory ? "文件夹" : value.local.map { $0 ? "已下载" : "仅在云端" } ?? "状态待确认",
+                Label(value.directory ? tr("文件夹") : value.local.map { $0 ? tr("已下载") : tr("仅在云端") } ?? tr("状态待确认"),
                       systemImage: value.directory ? "folder" : value.local == true ? "checkmark.circle" : "icloud")
                     .foregroundStyle(value.local == true ? Workbench.verified : Workbench.accent)
                 Spacer()
@@ -131,48 +131,48 @@ import SwiftUI
             }.font(Workbench.section)
             Divider()
             if !value.directory {
-                line("本机占用", value.allocated.map(WorkspaceFormat.bytes) ?? (value.local == false ? "未下载" : "未知"))
+                line(tr("本机占用"), value.allocated.map(WorkspaceFormat.bytes) ?? (value.local == false ? tr("未下载") : tr("未知")))
             }
-            if let date = value.modified { line("云端修改 · 索引", date.formatted()) }
-            if let access = value.accessed { line("最近访问", access.formatted()) }
-            line("保留策略", retention(value))
+            if let date = value.modified { line(tr("云端修改 · 索引"), date.formatted()) }
+            if let access = value.accessed { line(tr("最近访问"), access.formatted()) }
+            line(tr("保留策略"), retention(value))
             if value.recentUses >= 3 && !value.inherited && !value.permanent && value.until == nil {
-                Label("近七天常用，建议长期保留。", systemImage: "pin").font(Workbench.note)
+                Label(tr("近七天常用，建议长期保留。"), systemImage: "pin").font(Workbench.note)
                     .foregroundStyle(Workbench.accent).frame(maxWidth: .infinity, alignment: .leading)
             }
         }.padding(16).mochiPaper()
     }
     private func retention(_ value: CacheInspectorSnapshot) -> String {
-        if value.permanent { return "长期保留" }
-        if value.inherited { return "由上级文件夹保留" }
-        if let until = value.until { return "保留至 " + until.formatted() }
-        if value.excluded { return "排除自动清理" }
+        if value.permanent { return tr("长期保留") }
+        if value.inherited { return tr("由上级文件夹保留") }
+        if let until = value.until { return tr("保留至 ") + until.formatted() }
+        if value.excluded { return tr("排除自动清理") }
         let hours = value.smart?.hours(name: value.path.last ?? "", fallback: cloud.savedFinderCacheHours, frequent: value.recentUses >= 3)
             ?? cloud.savedFinderCacheHours
-        return value.directory ? "依照文件策略" : "闲置 \(hours) 小时后可清理"
+        return value.directory ? tr("依照文件策略") : tr("闲置 \(hours) 小时后可清理")
     }
     private func safetyCard(_ value: CacheInspectorSnapshot) -> some View {
         VStack(spacing: 10) {
-            line("删除保护", protection.map { $0.protects(value.path, directory: value.directory) ? "已开启" : "未开启" } ?? "暂不可用")
+            line(tr("删除保护"), protection.map { $0.protects(value.path, directory: value.directory) ? tr("已开启") : tr("未开启") } ?? tr("暂不可用"))
             if let rules = protection {
                 let count = rules.items.count { $0.isVersion == true && $0.ready && $0.path == value.path && $0.expires > Date() }
                 let cap = rules.versionRule(for: value.path)?.history?.count
-                line("历史版本", (cap.map { "保留 \($0) 版" } ?? "未开启") + (value.directory ? "" : " · 现有 \(count) 版"))
+                line(tr("历史版本"), (cap.map { tr("保留 \($0) 版") } ?? tr("未开启")) + (value.directory ? "" : tr(" · 现有 \(count) 版")))
             }
             if !value.directory {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         if let digest, let checked {
-                            Text(baseline.map { $0.fingerprint == digest ? "内容与上传时一致" : "内容与上传时不同" } ?? "已计算云端指纹")
+                            Text(baseline.map { $0.fingerprint == digest ? tr("内容与上传时一致") : tr("内容与上传时不同") } ?? tr("已计算云端指纹"))
                                 .foregroundStyle(baseline?.fingerprint == digest ? Workbench.verified : Workbench.ink)
                             Text(checked.formatted()).font(Workbench.meta).foregroundStyle(Workbench.stone)
                         } else {
-                            Text(baseline == nil ? "暂无原件指纹" : "可与上传时原件核对")
+                            Text(baseline == nil ? tr("暂无原件指纹") : tr("可与上传时原件核对"))
                         }
                     }.font(Workbench.label)
                     Spacer()
-                    Button(baseline == nil ? "计算云端指纹…" : "核验内容…") { confirmation = .verify }
+                    Button(baseline == nil ? tr("计算云端指纹…") : tr("核验内容…")) { confirmation = .verify }
                         .mochiSecondaryControl().disabled(busy)
                 }
                 if let digest {
@@ -194,7 +194,7 @@ import SwiftUI
         var reply = try await NativeProviderHost.cacheTool(account: account, .init(action: .release, row: row))
         guard reply.needsReadPermission == true else { return reply }
         try Task.checkCancellation()
-        let denied = CloudFailure("访达扩展无法读取这份下载，已保留副本。请在系统设置中检查文件访问权限。")
+        let denied = CloudFailure(tr("访达扩展无法读取这份下载，已保留副本。请在系统设置中检查文件访问权限。"))
         guard current, let root = cloud.mountedPath, let protection else { throw denied }
         let expected = try BrowserSafety.finderSelection(path, in: URL(fileURLWithPath: root), rules: protection)
         for askUser in [false, true] {
@@ -202,12 +202,12 @@ import SwiftUI
             guard current, root == cloud.mountedPath else { throw FileCacheError.remoteChanged }
             let selected: URL
             if askUser {
-                progress = "等待授权…"
+                progress = tr("等待授权…")
                 let picker = NSOpenPanel()
-                picker.title = "授权读取下载副本"
-                picker.message = "扩展没有读取权限。请选择「" + row.name + "」本身，授权只用于本次移除前的核验。"
+                picker.title = tr("授权读取下载副本")
+                picker.message = tr("扩展没有读取权限。请选择「") + row.name + tr("」本身，授权只用于本次移除前的核验。")
                 picker.directoryURL = expected.deletingLastPathComponent()
-                picker.prompt = "授权并继续核验"
+                picker.prompt = tr("授权并继续核验")
                 picker.allowsMultipleSelection = false
                 picker.canChooseDirectories = false
                 picker.resolvesAliases = false
@@ -217,17 +217,17 @@ import SwiftUI
             try Task.checkCancellation()
             guard current, root == cloud.mountedPath,
                   selected.standardizedFileURL.pathComponents == expected.standardizedFileURL.pathComponents else {
-                throw CloudFailure("选择的不是原来的访达文件，已保留副本。")
+                throw CloudFailure(tr("选择的不是原来的访达文件，已保留副本。"))
             }
             let granted = selected.startAccessingSecurityScopedResource()
             defer { if granted { selected.stopAccessingSecurityScopedResource() } }
             var info = stat()
             guard lstat(selected.path, &info) == 0 else { continue }
-            guard row.sameInspectorFile(info) else { throw CloudFailure("本机文件已变化，请刷新文件信息后重试。") }
+            guard row.sameInspectorFile(info) else { throw CloudFailure(tr("本机文件已变化，请刷新文件信息后重试。")) }
             // A normal bookmark carries ephemeral IPC scope. This URL and its
             // grant live only for this request. File Provider hashes it itself.
             guard let bookmark = try? selected.bookmarkData(options: []) else { continue }
-            progress = "正在核验本机和云端内容…"
+            progress = tr("正在核验本机和云端内容…")
             reply = try await NativeProviderHost.cacheTool(account: account, .init(action: .release, row: row, readBookmark: bookmark))
             if reply.needsReadPermission != true { return reply }
         }
@@ -237,7 +237,7 @@ import SwiftUI
     private func reload(_ action: CacheToolRequest.Action = .inspect, reveal: Bool = false, operation: Operation? = nil) {
         guard !busy, current, let account else { return }
         notice = ""
-        progress = operation == nil ? "正在更新访达状态…" : "正在回读云端文件…"
+        progress = operation == nil ? tr("正在更新访达状态…") : tr("正在回读云端文件…")
         task = Task {
             defer { task = nil }
             do {
@@ -248,7 +248,7 @@ import SwiftUI
                 guard !BrowserSafety.possibleVault(path) else { throw FileCacheError.unsafe }
                 if operation == .release, let cached = info?.cachedRow {
                     let result = try await release(cached, account: account, path: path, id: id)
-                    if result.released != true { notice = "访达暂未确认释放，请稍后刷新。" }
+                    if result.released != true { notice = tr("访达暂未确认释放，请稍后刷新。") }
                     workspace.refreshCacheUsage()
                 }
                 guard current else { throw FileCacheError.remoteChanged }
@@ -263,7 +263,7 @@ import SwiftUI
                 if reveal, let root = cloud.mountedPath, let protection {
                     let url = try BrowserSafety.finderSelection(path, in: URL(fileURLWithPath: root), rules: protection)
                     NSWorkspace.shared.activateFileViewerSelecting([url])
-                } else if reveal { notice = "暂时无法在访达定位，请重新检查连接。" }
+                } else if reveal { notice = tr("暂时无法在访达定位，请重新检查连接。") }
                 if operation == .verify {
                     let c = try cloud.accessCredentials()
                     guard c.connectionID == account, let entry = try await DAVFiles.metadata(at: target.remote, credentials: c),
@@ -275,7 +275,7 @@ import SwiftUI
                     checked = Date()
                     if let baseline { workspace.recordContentCheck(target: target, account: account, baseline: baseline, readback: proof) }
                 }
-            } catch is CancellationError { notice = "已停止等待，刷新可查看当前状态。" }
+            } catch is CancellationError { notice = tr("已停止等待，刷新可查看当前状态。") }
             catch { notice = error.localizedDescription }
         }
     }

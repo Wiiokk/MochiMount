@@ -21,7 +21,7 @@ enum DomainManager {
     static func enable(account: String, endpoint: URL) async throws -> URL {
         try DAVProbe.validateEndpoint(endpoint)
         guard Bundle.main.builtInPlugInsURL.map({ FileManager.default.fileExists(atPath: $0.appendingPathComponent("KCloudProvider.appex").path) }) == true else {
-            throw CloudFailure("此构建未包含访达位置扩展，请打开完整的 MochiMount 应用。")
+            throw CloudFailure(tr("此构建未包含访达位置扩展，请打开完整的 MochiMount 应用。"))
         }
         let id = identifier(account)
         UserDefaults.standard.set(endpoint.absoluteString, forKey: id.rawValue + ".endpoint")
@@ -40,7 +40,7 @@ enum DomainManager {
             }
         }
         let now = try await state(account: account)
-        guard let root = now.root else { throw CloudFailure("系统未能创建访达位置。") }
+        guard let root = now.root else { throw CloudFailure(tr("系统未能创建访达位置。")) }
         return root
     }
 
@@ -55,10 +55,10 @@ enum DomainManager {
     static func configure(account: String, username: String, password: String, readOnly: Bool = false) async throws {
         let id = identifier(account)
         guard let url = UserDefaults.standard.string(forKey: id.rawValue + ".endpoint"),
-              let endpoint = URL(string: url) else { throw CloudFailure("请重新创建此账号的访达位置。") }
+              let endpoint = URL(string: url) else { throw CloudFailure(tr("请重新创建此账号的访达位置。")) }
         try DAVProbe.validateEndpoint(endpoint)
         guard let domain = try await domain(account), domain.userEnabled else {
-            throw CloudFailure("请先在访达中打开此位置，并点按“启用”。")
+            throw CloudFailure(tr("请先在访达中打开此位置，并点按“启用”。"))
         }
         try await message(domain) { proxy, done in
             proxy.configure(endpoint: url, username: username, password: password, readOnly: readOnly, reply: done)
@@ -81,15 +81,15 @@ enum DomainManager {
                 // pending set was completely enumerated and empty.
                 let empty: Bool
                 do { empty = try await pendingSetEmpty(account: account) }
-                catch { throw CloudFailure("暂时无法核实访达待同步项目，已保留连接。") }
-                guard empty else { throw CloudFailure("访达仍有未同步的改动，已保留连接。请核对同步问题和访达中的文件状态。") }
+                catch { throw CloudFailure(tr("暂时无法核实访达待同步项目，已保留连接。")) }
+                guard empty else { throw CloudFailure(tr("访达仍有未同步的改动，已保留连接。请核对同步问题和访达中的文件状态。")) }
                 try Task.checkCancellation()
                 try await message(domain) { proxy, done in proxy.revoke(reply: done) }
             } else {
                 do {
                     try NativeProviderVault.remove(domain: domain.identifier.rawValue)
                 } catch {
-                    throw CloudFailure("系统未允许撤销此访达位置的授权。请先在访达重新启用“123云盘”，然后重试移除连接。")
+                    throw CloudFailure(tr("系统未允许撤销此访达位置的授权。请先在访达重新启用“123云盘”，然后重试移除连接。"))
                 }
             }
             UserDefaults.standard.removeObject(forKey: prefix + ".configured")
@@ -101,22 +101,22 @@ enum DomainManager {
     static func message(_ domain: NSFileProviderDomain, timeout: TimeInterval = 12,
                                 send: @escaping (NativeProviderBootstrap, @escaping (String?) -> Void) -> Void) async throws {
         guard let manager = NSFileProviderManager(for: domain), let plugins = Bundle.main.builtInPlugInsURL else {
-            throw CloudFailure("无法找到此访达位置。")
+            throw CloudFailure(tr("无法找到此访达位置。"))
         }
-        guard let service = try await manager.service(named: ProviderBridge.service, for: .rootContainer) else { throw CloudFailure("扩展尚未提供配置服务。") }
+        guard let service = try await manager.service(named: ProviderBridge.service, for: .rootContainer) else { throw CloudFailure(tr("扩展尚未提供配置服务。")) }
         let connection = try await service.fileProviderConnection()
         try ProviderBridge.restrict(connection, to: plugins.appendingPathComponent("KCloudProvider.appex"))
         connection.remoteObjectInterface = NSXPCInterface(with: NativeProviderBootstrap.self)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let result = BootstrapReply(connection, continuation)
-            connection.interruptionHandler = { result.finish(CloudFailure("访达位置配置连接中断。")) }
-            connection.invalidationHandler = { result.finish(CloudFailure("访达位置配置连接已失效。")) }
+            connection.interruptionHandler = { result.finish(CloudFailure(tr("访达位置配置连接中断。"))) }
+            connection.invalidationHandler = { result.finish(CloudFailure(tr("访达位置配置连接已失效。"))) }
             connection.resume()
             guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-                result.finish(CloudFailure("系统未能验证访达位置的配置连接。"))
-            }) as? NativeProviderBootstrap else { result.finish(CloudFailure("无法连接访达位置。")); return }
+                result.finish(CloudFailure(tr("系统未能验证访达位置的配置连接。")))
+            }) as? NativeProviderBootstrap else { result.finish(CloudFailure(tr("无法连接访达位置。"))); return }
             send(proxy) { message in result.finish(message.map(CloudFailure.init)) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { result.finish(CloudFailure("访达位置配置超时，请稍后重试。")) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { result.finish(CloudFailure(tr("访达位置配置超时，请稍后重试。"))) }
         }
     }
 }

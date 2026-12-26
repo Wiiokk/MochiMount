@@ -1,5 +1,6 @@
 import FileProvider
 import Foundation
+import CryptoKit
 import UniformTypeIdentifiers
 
 /// Enumerate the system's materialized or pending set. An empty page is the required starting cookie.
@@ -83,12 +84,16 @@ final class SystemSetPage: NSObject, NSFileProviderEnumerationObserver, @uncheck
         return false
     }
 
-    static func completePendingSet(_ enumerator: NSFileProviderPendingSetEnumerator) async throws -> PendingMembership {
+    static func completePendingItems(_ enumerator: NSFileProviderPendingSetEnumerator) async throws -> [NSFileProviderItem] {
         defer { enumerator.invalidate() }
         let items = try await all(from: enumerator)
         try Task.checkCancellation()
         guard !enumerator.isMaximumSizeReached else { throw NSFileProviderError(.pageExpired) }
-        return PendingMembership(items)
+        return items
+    }
+
+    static func completePendingSet(_ enumerator: NSFileProviderPendingSetEnumerator) async throws -> PendingMembership {
+        try await PendingMembership(completePendingItems(enumerator))
     }
 }
 
@@ -110,6 +115,18 @@ struct PendingMembership {
     private(set) var uploading = 0
     private(set) var errors = 0
     let count: Int
+    /// Detect replacement at a constant queue size. Length prefixes keep
+    /// e.g. ["ab", "c"] distinct from ["a", "bc"] without exporting IDs.
+    var membershipStamp: String? {
+        guard !items.isEmpty else { return nil }
+        var digest = SHA256()
+        for id in items.sorted() {
+            var length = UInt64(id.utf8.count).bigEndian
+            withUnsafeBytes(of: &length) { digest.update(bufferPointer: $0) }
+            digest.update(data: Data(id.utf8))
+        }
+        return digest.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
     init(_ rows: [NSFileProviderItem]) {
         count = rows.count
         for row in rows {

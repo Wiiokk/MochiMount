@@ -5,12 +5,12 @@ enum ConnectionHealth: Equatable {
 
     var title: String {
         switch self {
-        case .idle: return "待连接"
-        case .checking: return "正在检查"
-        case .healthy: return "连接正常"
-        case .offline: return "网络离线"
-        case .recovering: return "等待恢复"
-        case .needsAttention: return "需要处理"
+        case .idle: return tr("待连接")
+        case .checking: return tr("正在检查")
+        case .healthy: return tr("连接正常")
+        case .offline: return tr("网络离线")
+        case .recovering: return tr("等待恢复")
+        case .needsAttention: return tr("需要处理")
         }
     }
 }

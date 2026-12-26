@@ -20,69 +20,69 @@ enum DAVProbeError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidEndpoint:
-            return "请输入完整的 WebDAV 服务器地址，地址中不能包含账号、密码、查询参数或片段。"
+            return tr("请输入完整的 WebDAV 服务器地址，地址中不能包含账号、密码、查询参数或片段。")
         case .insecureEndpoint:
-            return "远程连接需要 HTTPS 才能安全传输应用密码。"
+            return tr("远程连接需要 HTTPS 才能安全传输应用密码。")
         case .invalidCredentials:
-            return "请填写授权页显示的账号和应用密码，账号中不能包含冒号。"
+            return tr("请填写授权页显示的账号和应用密码，账号中不能包含冒号。")
         case .redirect:
-            return "服务器要求跳转到其他站点、端口或协议。请从授权页复制最终的 HTTPS 挂载地址。"
+            return tr("服务器要求跳转到其他站点、端口或协议。请从授权页复制最终的 HTTPS 挂载地址。")
         case .tooManyRedirects:
-            return "服务器重定向过多。请确认授权页中的最终挂载地址。"
+            return tr("服务器重定向过多。请确认授权页中的最终挂载地址。")
         case .unexpectedResponse:
-            return "服务端没有返回有效的 WebDAV 目录信息。请检查挂载路径及代理配置。"
+            return tr("服务端没有返回有效的 WebDAV 目录信息。请检查挂载路径及代理配置。")
         case .notDirectory:
-            return "此地址指向文件。请选择已授权的文件夹。"
+            return tr("此地址指向文件。请选择已授权的文件夹。")
         case .responseTooLarge:
-            return "目录探测响应异常大。请检查地址指向的是否为 WebDAV 服务。"
+            return tr("目录探测响应异常大。请检查地址指向的是否为 WebDAV 服务。")
         case .http(401):
-            return "认证失败（HTTP 401）。请核对授权页显示的账号和为 MochiMount 生成的应用密码。"
+            return tr("认证失败（HTTP 401）。请核对授权页显示的账号和为 MochiMount 生成的应用密码。")
         case .http(403):
-            return "访问被拒绝（HTTP 403）。请检查第三方挂载权益、授权文件夹和读取权限。"
+            return tr("访问被拒绝（HTTP 403）。请检查第三方挂载权益、授权文件夹和读取权限。")
         case .http(404):
-            return "找不到挂载目录（HTTP 404）。请核对完整地址和授权文件夹。"
+            return tr("找不到挂载目录（HTTP 404）。请核对完整地址和授权文件夹。")
         case .http(405), .http(501):
-            return "服务端不支持 PROPFIND。请确认该地址提供 WebDAV，并检查反向代理允许的方法。"
+            return tr("服务端不支持 PROPFIND。请确认该地址提供 WebDAV，并检查反向代理允许的方法。")
         case .http(407):
-            return "网络代理要求认证（HTTP 407）。请检查 macOS 网络代理设置。"
+            return tr("网络代理要求认证（HTTP 407）。请检查 macOS 网络代理设置。")
         case .http(400):
-            return "服务端拒绝了请求格式（HTTP 400）。请核对远端路径和名称。"
+            return tr("服务端拒绝了请求格式（HTTP 400）。请核对远端路径和名称。")
         case .http(408):
-            return "服务端等待请求超时（HTTP 408）。请检查网络连接，再刷新目录确认结果。"
+            return tr("服务端等待请求超时（HTTP 408）。请检查网络连接，再刷新目录确认结果。")
         case .http(409):
-            return "当前目录状态与操作冲突（HTTP 409）。请刷新父目录，检查目录是否已移动以及目标名称是否被占用。"
+            return tr("当前目录状态与操作冲突（HTTP 409）。请刷新父目录，检查目录是否已移动以及目标名称是否被占用。")
         case .http(413):
-            return "上传内容超过服务端或代理的单次请求大小限制（HTTP 413）。请核对账号的单文件额度及代理限制。"
+            return tr("上传内容超过服务端或代理的单次请求大小限制（HTTP 413）。请核对账号的单文件额度及代理限制。")
         case .http(423):
-            return "目标资源被锁定（HTTP 423）。请关闭占用该资源的编辑或传输任务后重试。"
+            return tr("目标资源被锁定（HTTP 423）。请关闭占用该资源的编辑或传输任务后重试。")
         case .http(429):
-            return "服务端正在限流（HTTP 429）。请先暂停其他传输，稍后再试。"
+            return tr("服务端正在限流（HTTP 429）。请先暂停其他传输，稍后再试。")
         case .http(500):
-            return "服务端处理请求时出错（HTTP 500）。请先刷新目录，核对目标是否已存在。"
+            return tr("服务端处理请求时出错（HTTP 500）。请先刷新目录，核对目标是否已存在。")
         case .http(502):
-            return "网关收到上游服务的无效响应（HTTP 502）。请先刷新目录核对结果，服务恢复后再重试。"
+            return tr("网关收到上游服务的无效响应（HTTP 502）。请先刷新目录核对结果，服务恢复后再重试。")
         case .http(503):
-            return "服务端暂时不可用（HTTP 503）。请稍后刷新目录确认服务恢复，再重试。"
+            return tr("服务端暂时不可用（HTTP 503）。请稍后刷新目录确认服务恢复，再重试。")
         case .http(504):
-            return "网关等待上游响应超时（HTTP 504）。请先刷新云端目录，核对文件名和大小，再决定是否重试。"
+            return tr("网关等待上游响应超时（HTTP 504）。请先刷新云端目录，核对文件名和大小，再决定是否重试。")
         case .http(507):
-            return "服务端存储空间或配额不足（HTTP 507）。请检查云盘可用额度，释放空间或扩容后重试。"
+            return tr("服务端存储空间或配额不足（HTTP 507）。请检查云盘可用额度，释放空间或扩容后重试。")
         case .http(let code):
-            return "WebDAV 服务返回 HTTP \(code)。"
+            return tr("WebDAV 服务返回 HTTP \(code)。")
         case .network(NSURLErrorTimedOut):
-            return "连接超时。请检查网络和服务器地址后重试。"
+            return tr("连接超时。请检查网络和服务器地址后重试。")
         case .network(NSURLErrorCannotFindHost), .network(NSURLErrorDNSLookupFailed):
-            return "无法解析服务器域名。请检查服务器地址及 DNS 设置。"
+            return tr("无法解析服务器域名。请检查服务器地址及 DNS 设置。")
         case .network(NSURLErrorNotConnectedToInternet), .network(NSURLErrorNetworkConnectionLost):
-            return "网络已断开，请恢复网络连接后重试。"
+            return tr("网络已断开，请恢复网络连接后重试。")
         case .network(NSURLErrorCannotConnectToHost):
-            return "无法连接服务器。请检查网络、服务器端口和代理设置。"
+            return tr("无法连接服务器。请检查网络、服务器端口和代理设置。")
         case .network(NSURLErrorSecureConnectionFailed), .network(NSURLErrorServerCertificateUntrusted),
              .network(NSURLErrorServerCertificateHasBadDate), .network(NSURLErrorServerCertificateHasUnknownRoot),
              .network(NSURLErrorServerCertificateNotYetValid):
-            return "TLS 验证失败。请检查服务器证书、系统时间及网络代理。"
+            return tr("TLS 验证失败。请检查服务器证书、系统时间及网络代理。")
         case .network(let code):
-            return "网络请求失败（错误 \(code)）。请检查网络及代理设置。"
+            return tr("网络请求失败（错误 \(code)）。请检查网络及代理设置。")
         }
     }
 }

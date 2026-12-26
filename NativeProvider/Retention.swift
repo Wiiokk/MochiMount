@@ -92,7 +92,7 @@ extension ProviderService {
             guard let first = items.first, let entry = try index.cachedEntry(for: first)?.entry else { throw NSFileProviderError(.noSuchItem) }
             let until = items.count == 1 ? store.pinSettings(first).until : nil
             reply(try JSONEncoder().encode(FinderPinSelection(count: items.count, firstName: entry.name, currentDeadline: until)), nil)
-        } catch { reply(nil, "选择已失效，请在访达重新选择要保留的项目。") }
+        } catch { reply(nil, tr("选择已失效，请在访达重新选择要保留的项目。")) }
     }
 
     func retentionAction(identifier: String, action: String, reply: @escaping (String?) -> Void) {
@@ -101,14 +101,14 @@ extension ProviderService {
                 if action.hasPrefix("keepUntil/"), let ticket = UUID(uuidString: identifier),
                    let instant = Double(action.dropFirst("keepUntil/".count)), instant.isFinite {
                     let until = Date(timeIntervalSince1970: instant)
-                    guard until > Date() else { throw NSError(domain: "MochiMount.Retention", code: 2, userInfo: [NSLocalizedDescriptionKey: "请选择今天或之后的保留日期。"]) }
+                    guard until > Date() else { throw NSError(domain: "MochiMount.Retention", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("请选择今天或之后的保留日期。")]) }
                     let items = try NativeProviderIndex(account: domain.identifier.rawValue).pinTicketItems(ticket, consume: true)
                     var errors: [String] = []
                     for item in items {
                         do { try await NativeRetention.apply("keepUntil", id: item, domain: domain, until: until) }
                         catch { errors.append(error.localizedDescription) }
                     }
-                    if let first = errors.first { reply("已处理 \(items.count - errors.count)/\(items.count) 项。\(first)"); return }
+                    if let first = errors.first { reply(tr("已处理 \(items.count - errors.count)/\(items.count) 项。\(first)")); return }
                 } else {
                     try await NativeRetention.apply(action, id: .init(identifier), domain: domain)
                 }
@@ -281,10 +281,10 @@ private enum CacheOperations {
                   Array(chain.dropFirst().dropLast().reversed().map(\.rawValue)) == row.parents,
                   try index.ancestors(of: item) == chain else { throw CacheReadFailure.changed }
             guard !ProviderPendingWrites.shared.isBusy(domain: account, items: chain.map(\.rawValue)) else {
-                throw ProviderUploadCopies.blocked("这个文件或上级目录正在写入。")
+                throw ProviderUploadCopies.blocked(tr("这个文件或上级目录正在写入。"))
             }
             guard input.action == .digest || (row.selectable && store.allowsRelease(chain)) else {
-                throw ProviderUploadCopies.blocked("文件或上级目录仍受保留策略保护。")
+                throw ProviderUploadCopies.blocked(tr("文件或上级目录仍受保留策略保护。"))
             }
             checkedRow = try CacheReadProof.checked(checkedRow, at: url, refreshBeforeRead: refreshBeforeRead)
         }
@@ -324,7 +324,7 @@ private enum CacheOperations {
         }
         try validate()
         let blocked = try CacheUploadGuard.protectedIDs(ProviderActivity.shared.snapshot(domain))
-        guard blocked.isDisjoint(with: chain.map(\.rawValue)) else { throw ProviderUploadCopies.blocked("此文件或上级目录有未解决的上传记录。") }
+        guard blocked.isDisjoint(with: chain.map(\.rawValue)) else { throw ProviderUploadCopies.blocked(tr("此文件或上级目录有未解决的上传记录。")) }
         try await store.release(item, ancestors: index.ancestors(of:), evict: manager.evictItem(identifier:),
                                 download: { try await manager.requestDownloadForItem(withIdentifier: $0) })
         var after = stat()
@@ -346,11 +346,11 @@ enum CacheReadFailure: LocalizedError, Equatable {
     }
     var errorDescription: String? {
         switch self {
-        case .permission: return "访达扩展没有读取本机文件的权限，已保留副本。"
-        case .missing: return "访达中的文件已移走或不可用，请刷新文件信息。"
-        case .changed: return "文件已变更或不再是原来的下载副本，请刷新后再试。"
-        case .metadataChanged: return "文件属性仍在变化。请等访达同步完成再试，已保留副本。"
-        case .unavailable: return "无法读取下载副本，已保留文件。请检查本机磁盘与访达状态。"
+        case .permission: return tr("访达扩展没有读取本机文件的权限，已保留副本。")
+        case .missing: return tr("访达中的文件已移走或不可用，请刷新文件信息。")
+        case .changed: return tr("文件已变更或不再是原来的下载副本，请刷新后再试。")
+        case .metadataChanged: return tr("文件属性仍在变化。请等访达同步完成再试，已保留副本。")
+        case .unavailable: return tr("无法读取下载副本，已保留文件。请检查本机磁盘与访达状态。")
         }
     }
 }

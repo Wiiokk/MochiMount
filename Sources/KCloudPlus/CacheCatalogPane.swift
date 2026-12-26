@@ -11,20 +11,20 @@ private enum CatalogPrompt: Identifiable {
     }
     var title: String {
         switch self {
-        case .limit(let size): "将访达缓存目标设为 \(size) GiB？"
-        case .release(let rows): "校验并释放 \(rows.count) 个访达下载？"
-        case .digest(let rows): "核对 \(rows.count) 个同大小文件？"
+        case .limit(let size): tr("将访达缓存目标设为 \(size) GiB？")
+        case .release(let rows): tr("校验并释放 \(rows.count) 个访达下载？")
+        case .digest(let rows): tr("核对 \(rows.count) 个同大小文件？")
         }
     }
     var message: String {
         switch self {
-        case .limit: return "下次定期检查时，依次请求 macOS 释放较久未用的普通下载。保留、排除、待同步或正在使用的项目可能让占用超过目标。"
+        case .limit: return tr("下次定期检查时，依次请求 macOS 释放较久未用的普通下载。保留、排除、待同步或正在使用的项目可能让占用超过目标。")
         case .release(let rows):
             let blocks = rows.reduce(0) { $0 + $1.bytes }
             let read = rows.reduce(0) { $0 + $1.logical }
-            return "选中项目共占 \(WorkspaceFormat.bytes(blocks))，预计需回读 \(WorkspaceFormat.bytes(read))。逐项复核状态与云端 SHA-256，内容不一致或状态不明会跳过。保留云端文件。"
+            return tr("选中项目共占 \(WorkspaceFormat.bytes(blocks))，预计需回读 \(WorkspaceFormat.bytes(read))。逐项复核状态与云端 SHA-256，内容不一致或状态不明会跳过。保留云端文件。")
         case .digest(let rows):
-            return "读取 \(WorkspaceFormat.bytes(rows.reduce(0) { $0 + $1.logical })) 本机数据计算 SHA-256，只列出内容相同的文件。读取可能更新访问时间，极少数情况下 macOS 可能重新下载文件。"
+            return tr("读取 \(WorkspaceFormat.bytes(rows.reduce(0) { $0 + $1.logical })) 本机数据计算 SHA-256，只列出内容相同的文件。读取可能更新访问时间，极少数情况下 macOS 可能重新下载文件。")
         }
     }
 }
@@ -54,12 +54,12 @@ private enum CatalogPrompt: Identifiable {
             defer { work = nil }
             do {
                 let value = try await NativeProviderHost.cacheTool(account: account, request)
-                guard let current = value.policy else { throw CloudFailure("访达未返回缓存策略。") }
+                guard let current = value.policy else { throw CloudFailure(tr("访达未返回缓存策略。")) }
                 policy = current
-                status = "已更新此账号的访达缓存策略。"
+                status = tr("已更新此账号的访达缓存策略。")
                 reset()
                 workspace.refreshCacheUsage()
-            } catch { status = "未能更改策略。\(error.localizedDescription)" }
+            } catch { status = tr("未能更改策略。\(error.localizedDescription)") }
         }
     }
 
@@ -80,25 +80,25 @@ private enum CatalogPrompt: Identifiable {
             var problem: String?
             for (index, item) in targets.enumerated() {
                 guard !Task.isCancelled else { break }
-                message = (hashing ? "比对内容" : "校验与释放") + " · \(index + 1) / \(targets.count) · " + item.name
+                message = (hashing ? tr("比对内容") : tr("校验与释放")) + tr(" · \(index + 1) / \(targets.count) · ") + item.name
                 do {
                     let report = try await NativeProviderHost.cacheTool(account: account, .init(action: hashing ? .digest : .release, row: item))
                     if hashing, let digest = report.digest { results[item.id] = digest; completed += 1 }
                     else if report.released == true { completed += 1 }
-                    else { skipped += 1; problem = "访达暂未确认释放，请关闭占用该文件的应用后刷新。" }
+                    else { skipped += 1; problem = tr("访达暂未确认释放，请关闭占用该文件的应用后刷新。") }
                 } catch {
                     if Task.isCancelled { break }
                     skipped += 1
                     if problem == nil { problem = error.localizedDescription }
                 }
             }
-            let stopped = Task.isCancelled ? "已停止 · " : ""
+            let stopped = Task.isCancelled ? tr("已停止 · ") : ""
             if hashing {
                 let groups = Dictionary(grouping: results.keys, by: { results[$0]! }).filter { $0.value.count > 1 }
                 matches = results.filter { groups[$0.value] != nil }
-                message = stopped + "核对 \(completed) 项，\(groups.count) 组内容相同，跳过 \(skipped) 项。"
+                message = stopped + tr("核对 \(completed) 项，\(groups.count) 组内容相同，跳过 \(skipped) 项。")
             } else {
-                message = stopped + "访达已释放 \(completed) 项，\(skipped) 项暂未释放。"
+                message = stopped + tr("访达已释放 \(completed) 项，\(skipped) 项暂未释放。")
                 reset()
                 matches.removeAll()
                 workspace.refreshCacheUsage()
@@ -138,12 +138,12 @@ private enum CatalogPrompt: Identifiable {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("访达缓存明细", systemImage: "externaldrive").font(Workbench.section)
+                Label(tr("访达缓存明细"), systemImage: "externaldrive").font(Workbench.section)
                 Spacer()
                 Button {
                     state.showPolicy.toggle()
                 } label: {
-                    Label(policy.limitGiB == 0 ? "设置容量与排除" : "目标 \(policy.limitGiB) GiB", systemImage: "slider.horizontal.3")
+                    Label(policy.limitGiB == 0 ? tr("设置容量与排除") : tr("目标 \(policy.limitGiB) GiB"), systemImage: "slider.horizontal.3")
                 }.mochiSecondaryControl().controlSize(.small)
             }
             if state.showPolicy { settings }
@@ -154,7 +154,7 @@ private enum CatalogPrompt: Identifiable {
                 if state.section == .duplicates { duplicatePrompt }
                 list
             } label: {
-                Text(catalog.isEmpty ? "暂无已下载文件" : "查看 \(catalog.count) 个文件的占用、目录与重复内容")
+                Text(catalog.isEmpty ? tr("暂无已下载文件") : tr("查看 \(catalog.count) 个文件的占用、目录与重复内容"))
                     .font(Workbench.label).foregroundStyle(Workbench.ink)
             }
             if state.work != nil || !state.message.isEmpty {
@@ -164,12 +164,12 @@ private enum CatalogPrompt: Identifiable {
                         .lineLimit(3).truncationMode(.middle).textSelection(.enabled)
                     Spacer()
                     if state.work != nil && !state.message.isEmpty {
-                        Button("停止") { state.work?.cancel() }.mochiSecondaryControl().controlSize(.small)
+                        Button(tr("停止")) { state.work?.cancel() }.mochiSecondaryControl().controlSize(.small)
                     }
                 }
             }
             if let omitted = usage.omittedCount, omitted > 0 {
-                Text("受清单长度限制，另有 \(omitted) 项未列入排行、目录和查重。顶部容量包含所有可统计的数据块。")
+                Text(tr("受清单长度限制，另有 \(omitted) 项未列入排行、目录和查重。顶部容量包含所有可统计的数据块。"))
                     .font(Workbench.note).foregroundStyle(Workbench.stone)
             }
         }
@@ -179,35 +179,35 @@ private enum CatalogPrompt: Identifiable {
         .onChange(of: usage.catalog) { _, _ in state.reset(); state.matches = [:] }
         .onDisappear { state.work?.cancel() }
         .alert(state.prompt?.title ?? "", isPresented: Binding(get: { state.prompt != nil }, set: { if !$0 { state.prompt = nil } }), presenting: state.prompt) { action in
-            Button("取消", role: .cancel) {}
-            Button("继续") { state.execute(action, account: account, workspace: workspace) }
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("继续")) { state.execute(action, account: account, workspace: workspace) }
         } message: { action in Text(action.message) }
     }
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("访达缓存目标").font(Workbench.label)
+                Text(tr("访达缓存目标")).font(Workbench.label)
                 Spacer()
-                Picker("访达缓存目标", selection: Binding(get: { policy.limitGiB }, set: { size in
+                Picker(tr("访达缓存目标"), selection: Binding(get: { policy.limitGiB }, set: { size in
                     if size == 0 { edit(.init(action: .limit, limit: 0)) }
                     else { state.prompt = .limit(size) }
                 })) {
-                    ForEach(FinderCachePolicy.limits, id: \.self) { Text($0 == 0 ? "不限制" : "\($0) GiB").tag($0) }
+                    ForEach(FinderCachePolicy.limits, id: \.self) { Text($0 == 0 ? tr("不限制") : "\($0) GiB").tag($0) }
                 }.labelsHidden().frame(width: 122).disabled(busy)
             }
-            Text("定期检查时优先释放较久未使用的普通下载。实际回收由 macOS 决定。")
+            Text(tr("定期检查时优先释放较久未使用的普通下载。实际回收由 macOS 决定。"))
             Divider()
             smartRules
             Divider()
-            Text("排除自动清理 · \(policy.exclusions.count) 个目录").font(Workbench.label).foregroundStyle(Workbench.ink)
-            Text("展开明细，在「按目录」中添加排除。规则跟随访达项目，显示名称取自添加时。")
+            Text(tr("排除自动清理 · \(policy.exclusions.count) 个目录")).font(Workbench.label).foregroundStyle(Workbench.ink)
+            Text(tr("展开明细，在「按目录」中添加排除。规则跟随访达项目，显示名称取自添加时。"))
             ForEach(policy.exclusions.keys.sorted(), id: \.self) { key in
                 HStack {
-                    Label(policy.exclusions[key] ?? "保留目录", systemImage: "folder.badge.minus")
+                    Label(policy.exclusions[key] ?? tr("保留目录"), systemImage: "folder.badge.minus")
                         .lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    Button("取消排除") { edit(.init(action: .include, folder: key)) }
+                    Button(tr("取消排除")) { edit(.init(action: .include, folder: key)) }
                         .mochiSecondaryControl().controlSize(.small).disabled(busy)
                 }
             }
@@ -217,19 +217,19 @@ private enum CatalogPrompt: Identifiable {
 
     private var smartRules: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("按类型设置闲置保留时间", isOn: Binding(get: { policy.smart != nil },
+            Toggle(tr("按类型设置闲置保留时间"), isOn: Binding(get: { policy.smart != nil },
                 set: { edit(.init(action: .smart, smart: $0 ? SmartCacheRules() : nil)) }))
                 .toggleStyle(.switch).controlSize(.small).font(Workbench.label).foregroundStyle(Workbench.ink)
             if let smart = policy.smart {
-                smartPicker("视频", icon: "film", key: \.movies, rules: smart)
-                smartPicker("压缩包与磁盘映像", icon: "archivebox", key: \.archives, rules: smart)
-                smartPicker("办公文档与 PDF", icon: "doc.text", key: \.documents, rules: smart)
-                Toggle("近七天打开至少三次，延长到至少七天", isOn: Binding(get: { smart.extendFrequent }, set: { flag in
+                smartPicker(tr("视频"), icon: "film", key: \.movies, rules: smart)
+                smartPicker(tr("压缩包与磁盘映像"), icon: "archivebox", key: \.archives, rules: smart)
+                smartPicker(tr("办公文档与 PDF"), icon: "doc.text", key: \.documents, rules: smart)
+                Toggle(tr("近七天打开至少三次，延长到至少七天"), isOn: Binding(get: { smart.extendFrequent }, set: { flag in
                     var value = smart
                     value.extendFrequent = flag
                     edit(.init(action: .smart, smart: value))
                 }))
-                Text("按访达报告的使用记录估算，半小时内合并计数。仅影响自动清理，保留项和排除目录优先，磁盘紧张时普通缓存会提前释放。")
+                Text(tr("按访达报告的使用记录估算，半小时内合并计数。仅影响自动清理，保留项和排除目录优先，磁盘紧张时普通缓存会提前释放。"))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }.disabled(busy)
@@ -244,7 +244,7 @@ private enum CatalogPrompt: Identifiable {
                 edit(.init(action: .smart, smart: value))
             })) {
                 ForEach(SmartCacheRules.intervals, id: \.self) { hours in
-                    Text(hours == 0 ? "跟随全局" : hours < 24 ? "\(hours) 小时" : "\(hours / 24) 天").tag(hours)
+                    Text(hours == 0 ? tr("跟随全局") : hours < 24 ? tr("\(hours) 小时") : tr("\(hours / 24) 天")).tag(hours)
                 }
             }.labelsHidden().frame(width: 122)
         }
@@ -256,13 +256,13 @@ private enum CatalogPrompt: Identifiable {
 
     private var controls: some View {
         HStack {
-            Picker("查看方式", selection: $state.section) {
-                ForEach(CatalogView.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 252, alignment: .leading)
+            Picker(tr("查看方式"), selection: $state.section) {
+                ForEach(CatalogView.allCases, id: \.self) { Text(MochiLanguage.label($0.rawValue)).tag($0) }
+            }.labelsHidden().mochiAdaptivePicker()
             Spacer()
-            Picker("使用时间", selection: $state.days) {
-                Text("全部时间").tag(0)
-                ForEach([7, 30, 90], id: \.self) { Text("\($0) 天未使用").tag($0) }
+            Picker(tr("使用时间"), selection: $state.days) {
+                Text(tr("全部时间")).tag(0)
+                ForEach([7, 30, 90], id: \.self) { Text(tr("\($0) 天未使用")).tag($0) }
             }.labelsHidden().frame(width: 126)
         }.controlSize(.small).disabled(busy)
     }
@@ -274,8 +274,8 @@ private enum CatalogPrompt: Identifiable {
             HStack(spacing: 6) {
                 Button { if !state.path.isEmpty { state.path.removeLast() }; state.reset() }
                     label: { Image(systemName: "chevron.backward") }
-                    .mochiSecondaryControl().controlSize(.small).disabled(level.isEmpty || busy).accessibilityLabel("上级目录")
-                Text(level.isEmpty ? "123云盘" : level.joined(separator: " / ")).font(Workbench.label).lineLimit(1).truncationMode(.middle)
+                    .mochiSecondaryControl().controlSize(.small).disabled(level.isEmpty || busy).accessibilityLabel(tr("上级目录"))
+                Text(level.isEmpty ? tr("123云盘") : level.joined(separator: " / ")).font(Workbench.label).lineLimit(1).truncationMode(.middle)
             }
             ForEach(Array(folders.prefix(state.visible)), id: \.name) { group in
                 HStack(spacing: 9) {
@@ -292,7 +292,7 @@ private enum CatalogPrompt: Identifiable {
                     }.buttonStyle(.plain).disabled(busy)
                     if let parent = group.items.first?.parents.dropFirst(level.count).first {
                         let excluded = policy.exclusions[parent] != nil
-                        Button(excluded ? "取消排除" : "排除清理") { edit(.init(action: excluded ? .include : .exclude, folder: parent)) }
+                        Button(excluded ? tr("取消排除") : tr("排除清理")) { edit(.init(action: excluded ? .include : .exclude, folder: parent)) }
                             .mochiSecondaryControl().controlSize(.small).disabled(busy)
                     }
                 }
@@ -304,10 +304,10 @@ private enum CatalogPrompt: Identifiable {
     private var duplicatePrompt: some View {
         let items = Array(candidates.prefix(200))
         return VStack(alignment: .leading, spacing: 6) {
-            Text("本机有 \(candidates.count) 项大小相同。仅比对所列文件的 SHA-256，不删除任何云端文件。")
+            Text(tr("本机有 \(candidates.count) 项大小相同。仅比对所列文件的 SHA-256，不删除任何云端文件。"))
                 .font(Workbench.note).foregroundStyle(Workbench.stone)
             if items.count > 1 {
-                Button("核对\(candidates.count > items.count ? "前 " : " ")\(items.count) 项内容…") {
+                Button(tr("核对\(candidates.count > items.count ? tr("前 ") : " ")\(items.count) 项内容…")) {
                     state.prompt = .digest(items)
                 }.mochiSecondaryControl().controlSize(.small).disabled(busy)
             }
@@ -320,11 +320,11 @@ private enum CatalogPrompt: Identifiable {
         let selection = selected
         return VStack(alignment: .leading, spacing: 2) {
             if state.section == .large {
-                Text("按实际占用列出前 100 项。时间取访达与本机记录中较晚的访问时间。")
+                Text(tr("按实际占用列出前 100 项。时间取访达与本机记录中较晚的访问时间。"))
                     .font(Workbench.note).foregroundStyle(Workbench.stone).padding(.bottom, 6)
             }
             if files.isEmpty && state.section == .large {
-                Text("当前没有符合条件的下载。").font(Workbench.note).foregroundStyle(Workbench.stone)
+                Text(tr("当前没有符合条件的下载。")).font(Workbench.note).foregroundStyle(Workbench.stone)
             }
             ForEach(Array(visible)) { file in
                 Divider()
@@ -334,13 +334,13 @@ private enum CatalogPrompt: Identifiable {
             if !files.isEmpty {
                 HStack {
                     let available = Set(visible.filter { $0.selectable && !policy.excludes($0.parents) }.map(\.id))
-                    Button(selection.isEmpty ? "选择可释放项" : "取消选择") {
+                    Button(selection.isEmpty ? tr("选择可释放项") : tr("取消选择")) {
                         state.selected = selection.isEmpty ? available : []
                     }.mochiSecondaryControl().disabled(busy || available.isEmpty)
                     Spacer()
-                    Text("选中 \(selection.count) 项 · " + WorkspaceFormat.bytes(selection.reduce(0) { $0 + $1.bytes }))
+                    Text(tr("选中 \(selection.count) 项 · ") + WorkspaceFormat.bytes(selection.reduce(0) { $0 + $1.bytes }))
                         .font(Workbench.note).monospacedDigit().foregroundStyle(Workbench.stone)
-                    Button("校验并释放…") { state.prompt = .release(selection) }
+                    Button(tr("校验并释放…")) { state.prompt = .release(selection) }
                         .buttonStyle(MochiButtonStyle()).disabled(busy || selection.isEmpty)
                 }.controlSize(.small).padding(.top, 9)
             }
@@ -348,30 +348,30 @@ private enum CatalogPrompt: Identifiable {
     }
 
     private var loadMore: some View {
-        Button("显示更多") { state.visible += 20 }.mochiSecondaryControl().controlSize(.small)
+        Button(tr("显示更多")) { state.visible += 20 }.mochiSecondaryControl().controlSize(.small)
     }
 
     private func row(_ file: CacheResident) -> some View {
         HStack(spacing: 8) {
             Toggle(file.name, isOn: Binding(get: { state.selected.contains(file.id) }, set: { on in
                 if on { state.selected.insert(file.id) } else { state.selected.remove(file.id) }
-            })).labelsHidden().toggleStyle(.checkbox).accessibilityLabel("选择 " + file.name)
+            })).labelsHidden().toggleStyle(.checkbox).accessibilityLabel(tr("选择 ") + file.name)
                 .disabled(busy || !file.selectable || policy.excludes(file.parents))
             FileGlyph(name: file.name, directory: false, side: 22)
             VStack(alignment: .leading, spacing: 4) {
                 Text(file.name).font(Workbench.label).lineLimit(1).truncationMode(.middle)
-                Text(file.folder.isEmpty ? "123云盘" : file.folder).font(Workbench.meta).lineLimit(1).truncationMode(.middle)
+                Text(file.folder.isEmpty ? tr("123云盘") : file.folder).font(Workbench.meta).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(Workbench.stone)
                 if state.section == .duplicates, let hash = state.matches[file.id] {
-                    Text("SHA-256 · " + hash.prefix(12)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Workbench.verified)
+                    Text(tr("SHA-256 · ") + hash.prefix(12)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Workbench.verified)
                         .help(hash)
                 }
             }.help(file.path.joined(separator: "/"))
             Spacer()
             VStack(alignment: .trailing, spacing: 4) {
                 Text(WorkspaceFormat.bytes(file.bytes)).font(Workbench.label).monospacedDigit()
-                Text(file.reason ?? (file.state == .held ? "长期或限期保留" :
-                      file.accessed.formatted(date: .abbreviated, time: .omitted) + " 访问"))
+                Text(file.reason ?? (file.state == .held ? tr("长期或限期保留") :
+                      file.accessed.formatted(date: .abbreviated, time: .omitted) + tr(" 访问")))
                     .font(Workbench.meta).foregroundStyle(Workbench.stone).lineLimit(1)
             }.layoutPriority(1)
         }.padding(.vertical, 6)

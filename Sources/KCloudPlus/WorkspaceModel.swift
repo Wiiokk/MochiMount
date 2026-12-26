@@ -90,12 +90,12 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
 
     var operationTitle: String {
         switch operation {
-        case "createFolder": "新建文件夹"
-        case "delete": "删除"
-        case "move": "移动"
-        case "rename": "改名"
-        case "metadata": "更新文件信息"
-        default: isUpload ? "上传" : "下载"
+        case "createFolder": tr("新建文件夹")
+        case "delete": tr("删除")
+        case "move": tr("移动")
+        case "rename": tr("改名")
+        case "metadata": tr("更新文件信息")
+        default: isUpload ? tr("上传") : tr("下载")
         }
     }
 
@@ -111,8 +111,8 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     }
     var operationMark: String {
         switch operation {
-        case "createFolder": "新建"
-        case "metadata": "信息"
+        case "createFolder": tr("新建")
+        case "metadata": tr("信息")
         default: operationTitle
         }
     }
@@ -121,7 +121,9 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
 
     var authorizationBlocked: Bool {
         issueKind == "authorization" || (state == .failed &&
-            (message.contains("HTTP 401") || message.hasPrefix("访达授权已失效") || message.hasPrefix("钥匙串当前不允许此版本读取授权")))
+            (message.contains("HTTP 401") || message.hasPrefix("访达授权已失效") ||
+             message.hasPrefix("钥匙串当前不允许此版本读取授权") ||
+             message == MochiLanguage.label(MochiLanguage.inaccessibleKeychain)))
     }
 
     fileprivate func historyCandidate(repaired: Date?, now: Date) -> FinderHistoryCandidate? {
@@ -135,20 +137,20 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
 
     func failureExplanation(repaired: Date?) -> String {
         if authorizationBlocked, let repaired, max(date, activityDate ?? date) <= repaired {
-            return "当时未能通过授权，之后已重新验证。请核对本次操作结果。"
+            return tr("当时未能通过授权，之后已重新验证。请核对本次操作结果。")
         }
-        if isFinder, message == "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。" {
+        if isFinder, message == MochiLanguage.refused {
             return isFolderTransfer
-                ? "当时写入受保护，未能确认文件夹创建成功。请核对本机原件和云端目录。"
-                : "当时写入受保护，操作未完成。当前保护状态请查看“最近删除”。"
+                ? tr("当时写入受保护，未能确认文件夹创建成功。请核对本机原件和云端目录。")
+                : tr("当时写入受保护，操作未完成。当前保护状态请查看“最近删除”。")
         }
-        return message.isEmpty ? "传输未能完成。" : message
+        return message.isEmpty ? tr("传输未能完成。") : MochiLanguage.label(message)
     }
     var hasConflictCopy: Bool { conflictItemID != nil || issueKind == "conflictCopy" }
     var needsFileReview: Bool { hasConflictCopy || issueKind == "warning" }
     var reviewTitle: String? {
-        if hasConflictCopy { return "已保留冲突副本" }
-        return issueKind == "warning" ? "备份待核对" : nil
+        if hasConflictCopy { return tr("已保留冲突副本") }
+        return issueKind == "warning" ? tr("备份待核对") : nil
     }
 
     fileprivate var issueEventKey: String {
@@ -163,6 +165,20 @@ struct CloudTransferItem: Identifiable, Codable, Equatable {
     }
 
     var isFolderTransfer: Bool { operation == "createFolder" }
+
+    /// A journal entry can include a recovery checkpoint after the error
+    /// message. Only the exact, pre-write refusal is safe to fold into a
+    /// manually cleared group. Keep this key independent of display language.
+    var refusedFolder: SyncIssue.FolderAttempt? {
+        guard isFinder, direction == "upload", isFolderTransfer, state == .failed,
+              issueKind == "failed", itemID == nil, resolvedBy == nil, retryKind == nil,
+              bytesDone == 0, (totalBytes ?? 0) == 0, uploadConfirmation == nil,
+              !needsFileReview, let parentID, !parentID.isEmpty,
+              let sourceUploadID, !sourceUploadID.isEmpty,
+              message == MochiLanguage.refused
+        else { return nil }
+        return .init(parent: parentID, source: sourceUploadID)
+    }
 
     var canCheckUpload: Bool {
         transfersBytes && isUpload && state == .succeeded && (uploadConfirmation?.bytes ?? totalBytes) != nil &&
@@ -203,6 +219,19 @@ struct FinderActivity: Decodable {
     let parentName: String?
     let updated: Double?
 
+    func transfer(account key: String) -> CloudTransferItem {
+        CloudTransferItem(id: id, name: name, bytesDone: max(0, done), totalBytes: total.flatMap { $0 >= 0 ? $0 : nil }, state: state,
+                          message: operation == "delete" && message == MochiLanguage.refused
+                            ? tr("当时的删除操作被拦截，原件已保留。当前保护状态请查看“最近删除”。") : message,
+                          date: Date(timeIntervalSince1970: started / 1000),
+                          isFinder: true, direction: direction, uploadConfirmation: uploadConfirmation,
+                          canStop: cancellable == true && direction == "download",
+                          account: key, itemID: itemID, parentID: parentID, conflictItemID: conflictItemID,
+                          issueKind: issueKind, retryKind: retryKind,
+                          resolvedBy: resolvedBy, operation: operation, sourceUploadID: sourceUploadID, parentName: parentName,
+                          activityDate: updated.map { Date(timeIntervalSince1970: $0 / 1000) })
+    }
+
     static func snapshot(_ bytes: Data) throws -> [Self] {
         let rows = try JSONDecoder().decode([Self].self, from: bytes)
         var ids = Set<UUID>()
@@ -211,10 +240,28 @@ struct FinderActivity: Decodable {
             guard ids.insert(row.id).inserted, validDate(row.started), row.updated.map(validDate) != false,
                   row.done >= 0, (row.total ?? 0) >= 0,
                   row.direction == nil || row.direction == "upload" || row.direction == "download" else {
-                throw CloudFailure("访达传输记录不完整。")
+                throw CloudFailure(tr("访达传输记录不完整。"))
             }
         }
         return rows
+    }
+}
+
+extension ClearedSyncIssueLog {
+    mutating func archive(_ current: [SyncIssue], at date: Date, account: String, finder: [CloudTransferItem]) {
+        // Keep one searchable record for each explicitly selected name.
+        // Archive the IDs of its earlier refused retries in the same atomic
+        // write. Do not persist a source/name rule that could hide future work.
+        for issue in current {
+            guard let attempt = issue.folderAttempt else { continue }
+            for row in finder where row.account == account {
+                guard let other = row.refusedFolder,
+                      attempt.includesEarlierRetry(other, name: issue.name, otherName: row.name,
+                                                   date: issue.date, otherDate: row.date) else { continue }
+                previousKeys.insert(row.issueEventKey)
+            }
+        }
+        insert(current.map { ClearedSyncIssue($0, clearedAt: date) })
     }
 }
 
@@ -386,13 +433,16 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var syncIssues: [SyncIssue] = []
     var activeIssueCount: Int { syncIssues.lazy.filter { !$0.isHistorical }.count }
     private var pastFinderFailures = Set<FinderHistoryCandidate>()
-    @Published private(set) var lastPendingReview: PendingReview?
+    @Published private(set) var finderQueue = FinderQueueHealth()
+    @Published private(set) var checkingFinderQueue = false
+    var lastPendingReview: PendingReview? { finderQueue.report }
+    private var reviewCandidates = Set<FinderHistoryCandidate>()
+    private var reviewedSnapshot = Set<FinderHistoryCandidate>()
     private var pendingIssueProbe: Task<Void, Never>?
-    private var nextIssueProbe: TimeInterval = 0
     @Published private(set) var clearedSyncIssues: [ClearedSyncIssue] = []
     @Published var selectedIssueID: String?
     @Published private(set) var issueActionMessage = ""
-    @Published private(set) var notificationStatusText = "已关闭"
+    @Published private(set) var notificationStatusText = tr("已关闭")
     @Published private(set) var finderDiskUsage: CacheDiskUsage?
     @Published private(set) var appDiskUsage: CacheDiskUsage?
     @Published private(set) var cacheUsageBusy = false
@@ -425,7 +475,7 @@ final class WorkspaceModel: ObservableObject {
         preparingForQuit = true
         for index in managed.indices where managed[index].state == .queued && !keepingUploads {
             managed[index].state = .cancelled
-            managed[index].message = "退出前已取消。"
+            managed[index].message = tr("退出前已取消。")
         }
         let current = runner
         uploadStop = Stop.onQuit(existing: uploadStop, keepingUploads: keepingUploads)
@@ -444,8 +494,8 @@ final class WorkspaceModel: ObservableObject {
     var downloadRateHistory: [Double?] { rateHistory.values(upload: false, at: ProcessInfo.processInfo.systemUptime) }
     var activeTransferCount: Int { jobs.filter { $0.state == .running }.count }
     var transferNotice: String? {
-        if cloud.connectionHealth == .offline { return "网络离线" }
-        return finderStatusStale ? "访达进度待更新" : nil
+        if cloud.connectionHealth == .offline { return tr("网络离线") }
+        return finderStatusStale ? tr("访达进度待更新") : nil
     }
     var activeUploadCount: Int { jobs.filter { $0.state == .running && $0.transfersBytes && $0.isUpload }.count }
     var activeDownloadCount: Int { jobs.filter { $0.state == .running && $0.transfersBytes && !$0.isUpload }.count }
@@ -472,13 +522,14 @@ final class WorkspaceModel: ObservableObject {
     }
     var deliveryRoot: URL? { cloud.nativeFinderEnabled ? cloud.mountedPath.map { URL(fileURLWithPath: $0, isDirectory: true) } : nil }
     @Published private(set) var safetyReason: String?
+    @Published private(set) var heldDirectoryChildren: Int?
     @Published private(set) var safetyChecked = false
     @Published private(set) var trafficToday = TrafficDay(date: Date())
     @Published private(set) var preparingSnapshot = false
     @Published private(set) var schedulingNote = ""
     private var safetyRefresh: Task<Void, Never>?
     private var lastSafetyCheck: TimeInterval?
-    private var lastSafetyEnabled: Bool?
+    @Published private(set) var lastSafetyEnabled: Bool?
 
     func checkSafety(ifStale: Bool = false) async {
         guard let key = account else { return }
@@ -503,6 +554,10 @@ final class WorkspaceModel: ObservableObject {
                 if let rules, self.safetyReason != rules.globalWriteHold?.reason {
                     self.safetyReason = rules.globalWriteHold?.reason
                 }
+                if let rules {
+                    let children = rules.safetyHold.flatMap { $0.event == .tree ? $0.count : nil }
+                    if self.heldDirectoryChildren != children { self.heldDirectoryChildren = children }
+                }
                 if let info = try? await NativeProviderHost.library(account: key, includeIndex: false),
                    let day = info.traffic.last, Calendar.current.isDateInToday(day.date) { traffic.add(day) }
             }
@@ -510,10 +565,11 @@ final class WorkspaceModel: ObservableObject {
             if !enabled {
                 if self.safetyChecked { self.safetyChecked = false }
                 if self.safetyReason != nil { self.safetyReason = nil }
+                if self.heldDirectoryChildren != nil { self.heldDirectoryChildren = nil }
             }
             if self.trafficToday != traffic { self.trafficToday = traffic }
             self.lastSafetyCheck = ProcessInfo.processInfo.systemUptime
-            self.lastSafetyEnabled = enabled
+            if self.lastSafetyEnabled != enabled { self.lastSafetyEnabled = enabled }
         }
         safetyRefresh = refresh
         await refresh.value
@@ -531,6 +587,9 @@ final class WorkspaceModel: ObservableObject {
     private let cloud: CloudModel
     @Published private(set) var recoveryNotice = ""
     @Published private(set) var persistenceProblem = ""
+    @Published private(set) var recordProblem = ""
+    private let recordStore = WorkspaceRecordStore()
+    var canRetryRecordSave: Bool { !recordStore.unsaved.isEmpty }
     private(set) var ledgerLocked = false
     private let historyFile: URL
     private let hiddenFinderFile: URL
@@ -639,8 +698,8 @@ final class WorkspaceModel: ObservableObject {
             var saved = rows
             saved[index].state = self == .pause ? .paused : .cancelled
             saved[index].message = self == .pause
-                ? "已暂停。继续时会先核对云端。"
-                : "已取消本次上传。上次退出时尚在清理，请核对云端结果。"
+                ? tr("已暂停。继续时会先核对云端。")
+                : tr("已取消本次上传。上次退出时尚在清理，请核对云端结果。")
             return saved
         }
     }
@@ -684,23 +743,15 @@ final class WorkspaceModel: ObservableObject {
         uploadBatchFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("upload-batches.json")
         uploadCheckFile = self.historyFile.deletingLastPathComponent().appendingPathComponent("upload-evidence.json")
         cloud.workspace = self
-        if let bytes = try? Data(contentsOf: uploadCheckFile),
-           let saved = try? JSONDecoder().decode([String: [UUID: UploadCloudCheck]].self, from: bytes) {
-            checkHistory = saved
-        }
-        if let bytes = try? Data(contentsOf: uploadBatchFile),
-           let batches = try? JSONDecoder().decode([String: [UploadBatch]].self, from: bytes) { uploadBatchHistory = batches }
-        if let bytes = try? Data(contentsOf: hiddenFinderFile),
-           let hidden = try? JSONDecoder().decode([String: Set<UUID>].self, from: bytes) { hiddenFinder = hidden }
-        if let bytes = try? Data(contentsOf: archivedIssueFile) {
-            let decoder = JSONDecoder()
-            if let archived = try? decoder.decode([String: ClearedSyncIssueLog].self, from: bytes) { archivedIssues = archived }
-            else if let legacy = try? decoder.decode([String: Set<String>].self, from: bytes) {
-                archivedIssues = legacy.mapValues { ClearedSyncIssueLog(previousKeys: $0) }
-            }
-        }
-        if let bytes = try? Data(contentsOf: recentUploadFile),
-           let recent = try? JSONDecoder().decode([String: [RecentUpload]].self, from: bytes) { managedRecentUploads = recent }
+        checkHistory = recordStore.load(uploadCheckFile) ?? [:]
+        uploadBatchHistory = recordStore.load(uploadBatchFile) ?? [:]
+        hiddenFinder = recordStore.load(hiddenFinderFile) ?? [:]
+        archivedIssues = recordStore.load(archivedIssueFile) { bytes in
+            let legacy = try JSONDecoder().decode([String: Set<String>].self, from: bytes)
+            return legacy.mapValues { ClearedSyncIssueLog(previousKeys: $0) }
+        } ?? [:]
+        managedRecentUploads = recordStore.load(recentUploadFile) ?? [:]
+        recordProblem = recordStore.problem
         do {
             let result = TransferLedger.load(self.historyFile)
             ledgerLocked = result.blocked
@@ -712,11 +763,11 @@ final class WorkspaceModel: ObservableObject {
                     (item.state == .queued || item.uploadBatchID != nil || item.interruptedUpload != nil)
                 if item.isUpload && resumable && (item.state == .running || item.state == .queued) {
                     item.state = .queued
-                    item.message = "等待恢复。会先核对云端再继续上传。"
+                    item.message = tr("等待恢复。会先核对云端再继续上传。")
                 } else if item.state == .running || item.state == .queued {
                     item.state = .failed
-                    item.message = item.isUpload ? "上次运行已结束。请核对云端目标后点击重试。" :
-                        "上次下载已中断。重试时会检查可用的断点。"
+                    item.message = item.isUpload ? tr("上次运行已结束。请核对云端目标后点击重试。") :
+                        tr("上次下载已中断。重试时会检查可用的断点。")
                 }
                 return item
             }
@@ -748,6 +799,7 @@ final class WorkspaceModel: ObservableObject {
                 self.startNext()
             }
             self.readFinderActivity()
+            self.probeFinderQueue()
             self.updateMotion(at: ProcessInfo.processInfo.systemUptime)
             self.retryRecoveredCheck()
             let finderReporting = self.cloud.nativeFinderEnabled && self.finderReadFailures == 0 &&
@@ -768,13 +820,16 @@ final class WorkspaceModel: ObservableObject {
         lastSafetyCheck = nil
         lastSafetyEnabled = nil
         safetyChecked = false; safetyReason = nil; trafficToday = TrafficDay(date: Date()); schedulingNote = ""
+        heldDirectoryChildren = nil
         issueAction?.cancel()
         issueAction = nil
         pendingIssueProbe?.cancel()
         pendingIssueProbe = nil
-        nextIssueProbe = 0
+        checkingFinderQueue = false
+        reviewCandidates.removeAll()
+        reviewedSnapshot.removeAll()
         pastFinderFailures.removeAll()
-        lastPendingReview = nil
+        finderQueue = FinderQueueHealth()
         cacheUsageTask?.cancel()
         cacheUsageTask = nil
         cacheUsageDate = nil
@@ -829,7 +884,7 @@ final class WorkspaceModel: ObservableObject {
         pendingFinderStops.removeAll()
         readInitialFinderSnapshot = false
         if new != nil, let url = URL(string: cloud.savedEndpoint) {
-            breadcrumbs = [CloudBreadcrumb(url: url, name: "授权目录")]
+            breadcrumbs = [CloudBreadcrumb(url: url, name: tr("授权目录"))]
         } else { breadcrumbs = [] }
         publishJobs(silentIssues: true)
     }
@@ -862,7 +917,7 @@ final class WorkspaceModel: ObservableObject {
                 if lastQuota.map({ Date().timeIntervalSince($0) > 60 }) ?? true { fetchQuota(c) }
             } catch {
                 guard !Task.isCancelled, listingID == ticket else { return }
-                listingMessage = (entries.isEmpty ? "目录读取失败。" : "刷新失败，显示上次读取的内容。") + error.localizedDescription
+                listingMessage = (entries.isEmpty ? tr("目录读取失败。") : tr("刷新失败，显示上次读取的内容。")) + error.localizedDescription
             }
         }
     }
@@ -893,9 +948,9 @@ final class WorkspaceModel: ObservableObject {
                 let result = try await OpenCapacity.fetch(token: token, webDAVAccount: c.username, endpoint: endpoint)
                 guard key == cloud.savedConnectionID else { return }
                 func bytes(_ value: Int64?) -> String {
-                    value.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "未提供"
+                    value.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? tr("未提供")
                 }
-                openCapacitySummary = "已用  \(bytes(result.used))\n永久空间  \(bytes(result.permanent))\n临时空间  \(bytes(result.temporary))\n查询时间  \(Date().formatted(date: .abbreviated, time: .shortened))"
+                openCapacitySummary = tr("已用  \(bytes(result.used))\n永久空间  \(bytes(result.permanent))\n临时空间  \(bytes(result.temporary))\n查询时间  \(Date().formatted(date: .abbreviated, time: .shortened))")
             } catch {
                 if key == cloud.savedConnectionID { openCapacitySummary = error.localizedDescription }
             }
@@ -927,19 +982,19 @@ final class WorkspaceModel: ObservableObject {
         guard let key = account, entries.contains(entry), !cloud.savedReadOnly,
               let endpoint = cloud.savedProfile?.endpoint else { return nil }
         guard cloud.nativeFinderEnabled else {
-            listingMessage = "请先启用访达位置。删除由访达统一处理，以保留文件夹保护规则。"
+            listingMessage = tr("请先启用访达位置。删除由访达统一处理，以保留文件夹保护规则。")
             return nil
         }
         do {
             let path = try BrowserSafety.relative(entry.remote.url, endpoint: endpoint)
             let rules = try await NativeProviderHost.protectedTrash(account: key, .init(action: .rules))
             guard key == cloud.savedConnectionID, entries.contains(entry), cloud.nativeFinderEnabled else { return nil }
-            guard path.first != rules.reservedDirectory else { throw CloudFailure("恢复区由「最近删除」管理。") }
+            guard path.first != rules.reservedDirectory else { throw CloudFailure(tr("恢复区由「最近删除」管理。")) }
             return rules.protects(path, directory: entry.isDirectory)
-                ? "当前目录已保护。通过此 Mac 的访达删除后，恢复副本保留 7 天。"
-                : "当前目录未受保护。删除后无法从 MochiMount 的「最近删除」恢复。"
+                ? tr("当前目录已保护。通过此 Mac 的访达删除后，恢复副本保留 7 天。")
+                : tr("当前目录未受保护。删除后无法从 MochiMount 的「最近删除」恢复。")
         } catch {
-            if account == key { listingMessage = "无法确认保护规则，已停止操作。\(error.localizedDescription)" }
+            if account == key { listingMessage = tr("无法确认保护规则，已停止操作。\(error.localizedDescription)") }
             return nil
         }
     }
@@ -956,9 +1011,9 @@ final class WorkspaceModel: ObservableObject {
                       cloud.mountedPath == root.path, entries.contains(entry) else { throw DAVFileError.stale }
                 let url = try BrowserSafety.finderSelection(path, in: root, rules: rules)
                 NSWorkspace.shared.activateFileViewerSelecting([url])
-                listingMessage = "已请求访达定位。请核对选中的项目后再移到废纸篓。"
+                listingMessage = tr("已请求访达定位。请核对选中的项目后再移到废纸篓。")
             } catch {
-                if account == key { listingMessage = "无法定位访达项目。\(error.localizedDescription)" }
+                if account == key { listingMessage = tr("无法定位访达项目。\(error.localizedDescription)") }
             }
         }
     }
@@ -983,10 +1038,10 @@ final class WorkspaceModel: ObservableObject {
 
     private func checkWriteRules(_ target: URL, credentials c: DAVAccessCredentials) async throws -> Bool {
         let path = try BrowserSafety.relative(target, endpoint: c.endpoint)
-        guard !BrowserSafety.possibleVault(path) else { throw CloudFailure("请勿将文件写入云端恢复区。") }
+        guard !BrowserSafety.possibleVault(path) else { throw CloudFailure(tr("请勿将文件写入云端恢复区。")) }
         if cloud.nativeFinderEnabled {
             let rules = try await NativeProviderHost.protectedTrash(account: c.connectionID, .init(action: .rules))
-            if let hold = rules.globalWriteHold { throw CloudFailure("已暂停写入，请在最近删除中复核。" + hold.reason) }
+            if let hold = rules.globalWriteHold { throw CloudFailure(tr("已暂停写入，请在最近删除中复核。") + hold.reason) }
         }
         let verify = cloud.nativeFinderEnabled
             ? try await NativeProviderHost.enhancedVerification(account: c.connectionID, endpoint: c.endpoint, remote: target)
@@ -1015,7 +1070,7 @@ final class WorkspaceModel: ObservableObject {
                 saveHistory(); publishJobs(); startNext()
             } catch {
                 rows.forEach { QueueSnapshot.release($0.id) }
-                recoveryNotice = "没有加入定时队列。无法锁定原件，请检查内容是否变化和可用空间。" + error.localizedDescription
+                recoveryNotice = tr("没有加入定时队列。无法锁定原件，请检查内容是否变化和可用空间。") + error.localizedDescription
             }
         }
     }
@@ -1071,17 +1126,17 @@ final class WorkspaceModel: ObservableObject {
               intent == .pause ? row.canPause : row.canCancel else { return }
         switch managed[index].state {
         case .running where !row.isUpload:
-            managed[index].message = intent == .pause ? "正在暂停下载…" : "正在取消下载…"
+            managed[index].message = intent == .pause ? tr("正在暂停下载…") : tr("正在取消下载…")
             requestDownloadStop(DownloadKey(account: row.account, id: id), as: intent)
         case .running:
             guard runningID == id, uploadStop == nil else { return }
             uploadStop = intent
-            managed[index].message = intent == .pause ? "正在暂停并清理上传暂存…" : "正在取消并清理上传暂存…"
+            managed[index].message = intent == .pause ? tr("正在暂停并清理上传暂存…") : tr("正在取消并清理上传暂存…")
             runner?.cancel()
         case .queued, .paused:
             if intent == .cancel && !row.isUpload { discardPartial(for: managed[index]) }
             managed[index].state = intent == .pause ? .paused : .cancelled
-            managed[index].message = intent == .pause ? "已暂停等待中的任务。" : "已取消任务。"
+            managed[index].message = intent == .pause ? tr("已暂停等待中的任务。") : tr("已取消任务。")
         default: return
         }
         saveHistory(); publishJobs()
@@ -1124,7 +1179,7 @@ final class WorkspaceModel: ObservableObject {
         }
         if !cache.perform(item.pinAfterDownload == true ? .pin : .open, entry: entry, model: cloud,
                           workspace: self, resuming: item.id) {
-            update(item.id) { $0.message = "应用离线库正在处理另一项操作。请完成该操作后再继续。" }
+            update(item.id) { $0.message = tr("应用离线库正在处理另一项操作。请完成该操作后再继续。") }
             saveHistory()
         }
     }
@@ -1213,7 +1268,7 @@ final class WorkspaceModel: ObservableObject {
             $0.notBefore = nil
             $0.attempt = attempt
             if $0.issueKind == "authorization" { $0.issueKind = nil }
-            if job.interruptedUpload != nil { $0.message = "正在核对云端文件…" }
+            if job.interruptedUpload != nil { $0.message = tr("正在核对云端文件…") }
         }
         runner = Task { [self] in
             defer {
@@ -1222,9 +1277,9 @@ final class WorkspaceModel: ObservableObject {
             }
             do {
                 try Task.checkCancellation()
-                guard !cloud.savedReadOnly else { throw CloudFailure("已启用只读模式。") }
+                guard !cloud.savedReadOnly else { throw CloudFailure(tr("已启用只读模式。")) }
                 let c = try cloud.accessCredentials()
-                guard c.connectionID == job.account else { throw CloudFailure("原连接已更改。") }
+                guard c.connectionID == job.account else { throw CloudFailure(tr("原连接已更改。")) }
                 let target = try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: dir, name: job.name)
                 let verify = try await checkWriteRules(target, credentials: c)
                 let upload = try await uploadOrRecover(job, file: file, directory: dir, credentials: c, attempt: attempt)
@@ -1232,11 +1287,11 @@ final class WorkspaceModel: ObservableObject {
                 var confirmation = UploadConfirmation(final)
                 confirmation?.fingerprint = upload.proof
                 if verify {
-                    update(job.id) { $0.message = "已提交 · 正在回读云端内容…" }
+                    update(job.id) { $0.message = tr("已提交 · 正在回读云端内容…") }
                     // Keep the upload journal intact until the cloud bytes are proven.
                     // A retry checks the existing destination before considering another PUT.
                     guard try await ManagedUpload.matches(final, proof: upload.proof, credentials: c) else {
-                        throw CloudFailure("文件已经提交，但云端内容不一致。请保留原件并重新核对。")
+                        throw CloudFailure(tr("文件已经提交，但云端内容不一致。请保留原件并重新核对。"))
                     }
                     confirmation?.contentVerifiedAt = Date()
                 }
@@ -1268,16 +1323,16 @@ final class WorkspaceModel: ObservableObject {
                     if let stop {
                         switch stop {
                         case .keepForRestart:
-                            item.state = .queued; item.message = "已保留任务，下次启动后继续。"
+                            item.state = .queued; item.message = tr("已保留任务，下次启动后继续。")
                         case .pause:
-                            item.state = .paused; item.message = "已暂停。继续时会先核对云端。"
+                            item.state = .paused; item.message = tr("已暂停。继续时会先核对云端。")
                         case .cancel:
-                            item.state = .cancelled; item.message = "上传已取消。"
+                            item.state = .cancelled; item.message = tr("上传已取消。")
                         }
                         if case ManagedUploadError.cleanup = error {
                             item.message += " " + error.localizedDescription
                         } else if !(ManagedUpload.cause(error) is CancellationError) {
-                            item.message += " " + error.localizedDescription + " 请核对云端结果。"
+                            item.message += " " + error.localizedDescription + tr(" 请核对云端结果。")
                         }
                     } else if case ManagedUploadError.sourceRemoved = ManagedUpload.cause(error) {
                         item.state = .cancelled; item.message = error.localizedDescription
@@ -1285,14 +1340,14 @@ final class WorkspaceModel: ObservableObject {
                     } else if blocked {
                         item.state = .queued
                         item.issueKind = "authorization"
-                        item.message = "等待重新验证应用密码。"
+                        item.message = tr("等待重新验证应用密码。")
                     } else if ManagedUpload.canRecover(error), (item.recoveryCount ?? 0) < 4 {
                         let delays: [TimeInterval] = [4, 15, 45, 120]
                         let retries = max(0, item.recoveryCount ?? 0)
                         item.state = .queued
                         item.retryAfter = Date().addingTimeInterval(delays[retries])
                         item.recoveryCount = retries + 1
-                        item.message = "等待恢复 · \(error.localizedDescription)"
+                        item.message = tr("等待恢复 · \(error.localizedDescription)")
                     } else {
                         item.state = .failed; item.message = error.localizedDescription
                     }
@@ -1397,7 +1452,7 @@ final class WorkspaceModel: ObservableObject {
         if let entry { managed[index].downloadEntry = entry }
         if let pin { managed[index].pinAfterDownload = pin }
         managed[index].state = paused ? .paused : state
-        if paused { managed[index].message = "已暂停。继续时会核对云端版本，有可用断点时接着下载。" }
+        if paused { managed[index].message = tr("已暂停。继续时会核对云端版本，有可用断点时接着下载。") }
         else if !message.isEmpty { managed[index].message = message }
         if state == .running, downloads[transfer] == nil { downloads[transfer] = DownloadLifetime() }
         if existing == nil || state != .running { saveHistory() }
@@ -1421,7 +1476,7 @@ final class WorkspaceModel: ObservableObject {
         guard downloads[key] != nil else { return }
         let previous = managed.first { $0.id == id && $0.account == account && !$0.isUpload }
         recordDownload(id: id, account: account, name: name, state: .cancelled,
-                       bytesDone: previous?.bytesDone ?? 0, totalBytes: previous?.totalBytes, message: "已取消下载")
+                       bytesDone: previous?.bytesDone ?? 0, totalBytes: previous?.totalBytes, message: tr("已取消下载"))
     }
 
     func registerDownloadCancellation(id: UUID, cancel: @escaping @MainActor () -> Void) {
@@ -1468,7 +1523,7 @@ final class WorkspaceModel: ObservableObject {
         let snapshot = uploadStop?.checkpoint(managed, runningID: runningID) ?? managed
         do { try TransferLedger.write(snapshot, to: historyFile); persistenceProblem = "" }
         catch {
-            persistenceProblem = "未能保存传输队列，已暂停启动后续任务。请检查磁盘空间和写入权限。"
+            persistenceProblem = tr("未能保存传输队列，已暂停启动后续任务。请检查磁盘空间和写入权限。")
             throw error
         }
     }
@@ -1494,21 +1549,33 @@ final class WorkspaceModel: ObservableObject {
     private func saveHiddenFinder() { save(hiddenFinder, to: hiddenFinderFile) }
 
     private func save<Value: Encodable>(_ value: Value, to file: URL) {
-        do { try write(value, to: file) }
-        catch { listingMessage = "无法保存本地传输记录。\(error.localizedDescription)" }
+        recordStore.save(value, to: file)
+        refreshRecordProblem()
     }
 
-    private func write<Value: Encodable>(_ value: Value, to file: URL) throws {
-        let parent = file.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(value).write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    private func refreshRecordProblem() {
+        let problem = recordStore.problem
+        if recordProblem != problem { recordProblem = problem }
+    }
+
+    func retryRecordSave() {
+        // One pass over only the unsuccessful writes, using the current
+        // account maps. Never restore a snapshot from a removed account.
+        let pending = recordStore.unsaved
+        if pending.contains(uploadCheckFile) { recordStore.save(checkHistory, to: uploadCheckFile, mode: .retry) }
+        if pending.contains(uploadBatchFile) { recordStore.save(uploadBatchHistory, to: uploadBatchFile, mode: .retry) }
+        if pending.contains(hiddenFinderFile) { recordStore.save(hiddenFinder, to: hiddenFinderFile, mode: .retry) }
+        if pending.contains(archivedIssueFile) { recordStore.save(archivedIssues, to: archivedIssueFile, mode: .retry) }
+        if pending.contains(recentUploadFile) { recordStore.save(managedRecentUploads, to: recentUploadFile, mode: .retry) }
+        refreshRecordProblem()
     }
 
     private func publishJobs(silentIssues: Bool = false, finderSnapshot: Bool = false, telemetryOnly: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
+        let archived = account.flatMap { archivedIssues[$0]?.keys } ?? []
         let rows = managed.filter { $0.account == account } + finder.filter {
-            !(hiddenFinder[$0.account]?.contains($0.id) == true && $0.state.isTerminal)
+            if hiddenFinder[$0.account]?.contains($0.id) == true && $0.state.isTerminal { return false }
+            return $0.account != account || $0.refusedFolder == nil || !archived.contains($0.issueEventKey)
         }
         var active: [TransferSampleKey: TransferRateMeter] = [:]
         let next = rows.map { row -> CloudTransferItem in
@@ -1527,7 +1594,7 @@ final class WorkspaceModel: ObservableObject {
             if item.isFinder {
                 if pendingFinderStops.contains(item.id) {
                     item.canStop = false
-                    item.message = "正在请求访达停止本次下载…"
+                    item.message = tr("正在请求访达停止本次下载…")
                 }
             } else {
                 item.canStop = item.isUpload
@@ -1572,7 +1639,7 @@ final class WorkspaceModel: ObservableObject {
             do {
                 try Task.checkCancellation()
                 guard let bytes = try await NativeProviderHost.activity(account: key) else {
-                    throw CloudFailure("访达未返回传输记录。")
+                    throw CloudFailure(tr("访达未返回传输记录。"))
                 }
                 guard !Task.isCancelled, key == account, cloud.nativeFinderEnabled else { return }
                 let unchanged = bytes == lastActivity && readInitialFinderSnapshot
@@ -1590,12 +1657,6 @@ final class WorkspaceModel: ObservableObject {
                     updateFinder(rows, account: key)
                 } else if uploadBatches.contains(where: { $0.items.contains { $0.missingSince != nil && $0.result.inProgress } }) {
                     observeUploadBatches(finderSnapshot: true)
-                }
-                // File Provider can finish a directory reconciliation without
-                // changing the transfer history. Refresh this count separately.
-                if unchanged, (lastPendingReview?.pending ?? 0) > 0, pendingIssueProbe == nil,
-                   ProcessInfo.processInfo.systemUptime >= nextIssueProbe {
-                    rebuildIssues(silent: true)
                 }
             } catch {
                 guard !Task.isCancelled, key == account, cloud.nativeFinderEnabled else { return }
@@ -1615,18 +1676,7 @@ final class WorkspaceModel: ObservableObject {
             hiddenFinder[key] = hidden.intersection(present)
             saveHiddenFinder()
         }
-        finder = activity.map {
-            CloudTransferItem(id: $0.id, name: $0.name, bytesDone: max(0, $0.done), totalBytes: $0.total.flatMap { $0 >= 0 ? $0 : nil }, state: $0.state,
-                              message: $0.operation == "delete" && $0.message == "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。"
-                                ? "当时的删除操作被拦截，原件已保留。当前保护状态请查看“最近删除”。" : $0.message,
-                              date: Date(timeIntervalSince1970: $0.started / 1000),
-                              isFinder: true, direction: $0.direction, uploadConfirmation: $0.uploadConfirmation,
-                              canStop: $0.cancellable == true && $0.direction == "download",
-                              account: key, itemID: $0.itemID, parentID: $0.parentID, conflictItemID: $0.conflictItemID,
-                              issueKind: $0.issueKind, retryKind: $0.retryKind,
-                              resolvedBy: $0.resolvedBy, operation: $0.operation, sourceUploadID: $0.sourceUploadID, parentName: $0.parentName,
-                              activityDate: $0.updated.map { Date(timeIntervalSince1970: $0 / 1000) })
-        }
+        finder = activity.map { $0.transfer(account: key) }
         let repaired = UserDefaults.standard.object(forKey: "MochiMount.authRepair." + key) as? Date ?? .distantPast
         // Legacy folder attempts have no sourceUploadID. Match only an
         // earlier failed create to a later confirmed folder at that exact path.
@@ -1673,8 +1723,8 @@ extension WorkspaceModel {
 
     private func issueOperation(_ row: CloudTransferItem) -> String {
         switch row.issueKind {
-        case "conflictCopy": return "同步冲突"
-        case "warning": return "备份待检查"
+        case "conflictCopy": return tr("同步冲突")
+        case "warning": return tr("备份待检查")
         default: break
         }
         return row.operationTitle
@@ -1683,30 +1733,132 @@ extension WorkspaceModel {
     /// Never turn an old error into a success. We only move non-retryable
     /// metadata notes out of the alert count after a positive system check.
     /// Keep the result tied to this profile, operation and exact event time.
-    private func reviewPastIssues(_ candidates: Set<FinderHistoryCandidate>, account key: String) {
+    // Poll the system independently of the visible issue list. A cleared row
+    // or a completely empty transfer history must never disable these checks.
+    private func reviewPastIssues(_ candidates: Set<FinderHistoryCandidate>) {
         pastFinderFailures.formIntersection(candidates)
-        // A nonempty system count may clear after File Provider processes a
-        // directory repair. Recheck the same IDs on a later activity tick.
-        let checkingPending = (lastPendingReview?.pending ?? 0) > 0
-        let unchecked = checkingPending ? candidates : candidates.subtracting(pastFinderFailures)
+        reviewCandidates = candidates
+        probeFinderQueue()
+    }
+
+    func recheckFinderQueue() {
+        refreshFinderActivity()
+        if cloud.isConfigured && cloud.connectionHealth != .healthy && cloud.connectionHealth != .checking &&
+            cloud.authorizationFailureDate == nil {
+            cloud.retryNow()
+        }
+        probeFinderQueue(explicit: true)
+        Task { await checkSafety() }
+    }
+
+    private func probeFinderQueue(explicit: Bool = false) {
+        guard let key = account, pendingIssueProbe == nil, !preparingForQuit,
+              cloud.nativeFinderEnabled, cloud.connectionHealth == .healthy,
+              cloud.authorizationFailureDate == nil else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
-        guard !unchecked.isEmpty, pendingIssueProbe == nil, uptime >= nextIssueProbe,
-              cloud.connectionHealth == .healthy, cloud.nativeFinderEnabled, !finderStatusStale,
-              readInitialFinderSnapshot, unsettled.isEmpty else { return }
+        let ready = readInitialFinderSnapshot && !finderStatusStale && unsettled.isEmpty
+        guard explicit || finderQueue.due(at: uptime, historyReady: ready,
+                                         hasNewCandidates: !reviewCandidates.isSubset(of: reviewedSnapshot)) else { return }
         let session = checkSession
-        nextIssueProbe = uptime + 60
+        // An active transfer does not block reading the queue, but precludes
+        // moving old records to history. Revalidate the same IDs on later reads.
+        let snapshot = reviewCandidates
+        let candidates = ready
+            ? Set(snapshot.sorted { $0.updated > $1.updated }.prefix(600)) : []
+        let ids = Set(candidates.map(\.id))
+        checkingFinderQueue = true
         pendingIssueProbe = Task { [weak self] in
-            let report = try? await NativeProviderHost.reviewPriorChanges(account: key, ids: Set(unchecked.map(\.id)))
+            let response = try? await NativeProviderHost.reviewPriorChanges(account: key, ids: ids)
             guard let self, !Task.isCancelled, self.checkSession == session, self.account == key else { return }
-            self.pendingIssueProbe = nil
-            guard let report, self.cloud.connectionHealth == .healthy, self.cloud.nativeFinderEnabled,
-                  !self.finderStatusStale, self.unsettled.isEmpty else { return }
-            self.lastPendingReview = report
-            self.pastFinderFailures.subtract(unchecked)
-            self.pastFinderFailures.formUnion(unchecked.filter { report.inactive.contains($0.id) })
+            defer {
+                self.checkingFinderQueue = false
+                self.pendingIssueProbe = nil
+            }
+            guard self.cloud.nativeFinderEnabled, self.cloud.connectionHealth == .healthy else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let prior = self.finderQueue
+            var queue = prior
+            if let response {
+                queue.accept(response, at: now, active: !self.unsettled.isEmpty)
+            } else {
+                queue.fail(at: now)
+            }
+            self.finderQueue = queue
+            if queue.warning && queue.state != prior.state {
+                self.cloud.recordQueueEvent(queue.title, detail: queue.detail, recovered: false)
+            } else if queue.recoveredAt != prior.recoveredAt {
+                self.cloud.recordQueueEvent(tr("访达队列复查通过"), detail: queue.detail, recovered: true)
+            }
+            if self.failureNotificationsEnabled {
+                self.notifications.updateQueue(queue, account: key)
+            }
+            guard let response, !self.finderStatusStale, self.unsettled.isEmpty,
+                  !candidates.isEmpty else { return }
+            // Re-check only when the original input changes. More than 600
+            // rows must not trigger an immediate loop on the unsubmitted tail.
+            self.reviewedSnapshot = snapshot
+            let current = self.reviewCandidates.intersection(candidates)
+            self.pastFinderFailures.subtract(current)
+            self.pastFinderFailures.formUnion(current.filter { response.inactive.contains($0.id) })
             self.rebuildIssues(silent: true)
         }
     }
+
+    // Automatic exit is opt-in; a missing or stale snapshot must veto it.
+    func confirmFinderIdle() async -> Bool {
+        guard cloud.nativeFinderEnabled else { return !cloud.finderNeedsRepair }
+        guard let key = account, finderReadyToExit else { return false }
+        let session = checkSession
+        await checkSafety()
+        guard !Task.isCancelled, checkSession == session, safetyChecked, safetyReason == nil else { return false }
+        if let running = pendingIssueProbe { await running.value }
+        guard !Task.isCancelled, checkSession == session, account == key else { return false }
+        let started = ProcessInfo.processInfo.systemUptime
+        probeFinderQueue(explicit: true)
+        guard let check = pendingIssueProbe else { return false }
+        await check.value
+        return !Task.isCancelled && account == key && checkSession == session && cloud.nativeFinderEnabled &&
+            finderReadyToExit && safetyChecked && safetyReason == nil && (finderQueue.checkedUptime ?? -1) >= started &&
+            finderQueue.recentAndEmpty(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    var finderQueueEnabled: Bool { cloud.nativeFinderEnabled }
+    var queueUnavailable: String? {
+        if cloud.authorizationFailureDate != nil { return tr("需要重新验证云盘授权") }
+        if cloud.finderNeedsRepair { return tr("访达位置需要检查") }
+        if !cloud.nativeFinderEnabled { return tr("访达位置未启用") }
+        if cloud.connectionHealth != .healthy { return cloud.connectionHealth.title }
+        if finderStatusStale { return tr("访达传输状态待更新") }
+        return nil
+    }
+
+    var queueNeedsAttention: Bool {
+        !recordProblem.isEmpty || !persistenceProblem.isEmpty || cloud.finderNeedsRepair ||
+        (cloud.nativeFinderEnabled && (finderQueue.warning || finderStatusStale ||
+                                     (lastSafetyEnabled == true && !safetyChecked)))
+    }
+
+    var queueSummary: String {
+        if !persistenceProblem.isEmpty { return tr("传输队列未保存") }
+        if !recordProblem.isEmpty { return tr("本机记录需要检查") }
+        if let queueUnavailable { return queueUnavailable }
+        if lastSafetyEnabled == true && !safetyChecked { return tr("暂时无法核实写入保护") }
+        return finderQueue.title
+    }
+
+    var queueDetail: String {
+        if !persistenceProblem.isEmpty { return persistenceProblem }
+        if !recordProblem.isEmpty { return recordProblem }
+        if queueUnavailable != nil { return tr("当前无法确认队列已清空，连接就绪后会自动检查。") }
+        if lastSafetyEnabled == true && !safetyChecked { return tr("正在自动重查，未解除任何写入保护。") }
+        return finderQueue.detail
+    }
+
+    var queueClear: Bool {
+        queueUnavailable == nil && finderQueue.complete && !queueNeedsAttention && safetyReason == nil &&
+            heldDirectoryChildren == nil && safetyChecked
+    }
+
 
     func explanation(for row: CloudTransferItem) -> String {
         if let issue = syncIssues.first(where: { $0.jobID == row.id && $0.isHistorical }) { return issue.reason }
@@ -1728,8 +1880,8 @@ extension WorkspaceModel {
         let authItems = rows.filter { $0.authorizationBlocked && $0.resolvedBy == nil && ($0.activityDate ?? $0.date) > (repaired ?? .distantPast) }
         if let date = cloud.authorizationFailureDate {
             let count = authItems.count
-            let detail = cloud.healthMessage + (count > 0 ? " 涉及 \(count) 个传输项目。" : "")
-            next.append(SyncIssue(id: "authorization", name: "123 云盘授权", sourceTitle: "连接管理", operationTitle: "授权检查",
+            let detail = cloud.healthMessage + (count > 0 ? tr(" 涉及 \(count) 个传输项目。") : "")
+            next.append(SyncIssue(id: "authorization", name: tr("123 云盘授权"), sourceTitle: tr("连接管理"), operationTitle: tr("授权检查"),
                                   date: date, reason: detail, isAuthorization: true,
                                   eventKey: "authorization:\(date.timeIntervalSince1970)", notificationGroup: "authorization", jobID: nil))
         }
@@ -1750,14 +1902,15 @@ extension WorkspaceModel {
             candidates[event] = candidate
             let past = candidate.flatMap { pastFinderFailures.contains($0) ? $0 : nil }
             let reason = past.map { note in
-                (row.authorizationBlocked ? "授权已重新验证。" : "") + note.explanation
+                (row.authorizationBlocked ? tr("授权已重新验证。") : "") + note.explanation
             } ?? row.failureExplanation(repaired: repaired)
-            next.append(SyncIssue(id: id, name: row.name, sourceTitle: row.isFinder ? "访达" : "MochiMount",
+            let attempt = row.refusedFolder
+            next.append(SyncIssue(id: id, name: row.name, sourceTitle: row.isFinder ? tr("访达") : "MochiMount",
                                   operationTitle: issueOperation(row),
                                   date: row.date, reason: reason,
                                   canRetry: retry && (!row.isUpload || !cloud.savedReadOnly),
                                   canReveal: reveal, canOpenConflict: row.conflictItemID != nil,
-                                  isHistorical: past != nil,
+                                  isHistorical: past != nil, folderAttempt: attempt,
                                   eventKey: event, notificationGroup: group, jobID: row.id))
         }
         next.sort { a, b in
@@ -1775,7 +1928,7 @@ extension WorkspaceModel {
         if clearedSyncIssues != cleared.records { clearedSyncIssues = cleared.records }
         let keys = cleared.keys
         next.removeAll { keys.contains($0.eventKey) }
-        reviewPastIssues(Set(next.compactMap { candidates[$0.eventKey] }), account: account)
+        reviewPastIssues(Set(next.compactMap { candidates[$0.eventKey] }))
         if next != syncIssues {
             let previous = Set(syncIssues.map(\.notificationGroup))
             syncIssues = next
@@ -1795,27 +1948,27 @@ extension WorkspaceModel {
         guard !current.isEmpty else { return }
         let date = Date()
         var next = archivedIssues
-        next[account, default: ClearedSyncIssueLog()].insert(current.map { ClearedSyncIssue($0, clearedAt: date) })
-        do {
-            try write(next, to: archivedIssueFile)
+        next[account, default: ClearedSyncIssueLog()].archive(current, at: date, account: account, finder: finder)
+        let saved = recordStore.save(next, to: archivedIssueFile, mode: .clearIssues)
+        refreshRecordProblem()
+        if saved {
             archivedIssues = next
-            rebuildIssues(silent: true)
-            observeUploadBatches()
-            issueActionMessage = "已清除 \(current.count) 项同步问题。"
-        } catch {
-            issueActionMessage = "未能保存清除记录。\(error.localizedDescription)"
+            publishJobs(silentIssues: true)
+            issueActionMessage = tr("已清除 \(current.count) 项同步问题。")
+        } else {
+            issueActionMessage = tr("未能保存清除记录，所选问题仍保留。")
         }
     }
 
     func retryIssue(_ issue: SyncIssue) {
         guard issue.canRetry, let id = issue.jobID, let row = issueRows.first(where: { $0.id == id }) else { return }
         if row.isFinder {
-            runIssueAction(issue, confirmation: "已向访达请求重试。") { key in
+            runIssueAction(issue, confirmation: tr("已向访达请求重试。")) { key in
                 try await NativeProviderHost.retryIssue(account: key, job: id)
             }
         } else {
             retry(id)
-            if jobs.first(where: { $0.id == id })?.state != .failed { issueActionMessage = "已加入传输队列。" }
+            if jobs.first(where: { $0.id == id })?.state != .failed { issueActionMessage = tr("已加入传输队列。") }
         }
     }
 
@@ -1831,7 +1984,7 @@ extension WorkspaceModel {
                 guard let path else { return }
                 let scoped = path.startAccessingSecurityScopedResource()
                 defer { if scoped { path.stopAccessingSecurityScopedResource() } }
-                guard FileManager.default.fileExists(atPath: path.path) else { throw CloudFailure("源文件已移动或移除。") }
+                guard FileManager.default.fileExists(atPath: path.path) else { throw CloudFailure(tr("源文件已移动或移除。")) }
                 NSWorkspace.shared.activateFileViewerSelecting([path])
             } catch { issueActionMessage = error.localizedDescription }
         }
@@ -1840,7 +1993,7 @@ extension WorkspaceModel {
     func conflictCredentials(for issue: SyncIssue) throws -> DAVAccessCredentials {
         guard issue.canOpenConflict, let account, account == cloud.savedConnectionID,
               cloud.nativeFinderEnabled, syncIssues.contains(where: { $0.eventKey == issue.eventKey }) else {
-            throw CloudFailure("账号、访达位置或同步记录已经变化，请重新打开比较窗口。")
+            throw CloudFailure(tr("账号、访达位置或同步记录已经变化，请重新打开比较窗口。"))
         }
         return try cloud.accessCredentials()
     }
@@ -1853,7 +2006,7 @@ extension WorkspaceModel {
     private func runIssueAction(_ issue: SyncIssue, confirmation: String = "",
                                 _ body: @escaping (String) async throws -> Void) {
         guard let account, issueAction == nil, syncIssues.contains(where: { $0.eventKey == issue.eventKey }) else { return }
-        issueActionMessage = "正在请求访达…"
+        issueActionMessage = tr("正在请求访达…")
         issueAction = Task {
             let message: String
             do { try await body(account); message = confirmation }
@@ -1871,7 +2024,7 @@ extension WorkspaceModel {
         guard syncIssues.contains(where: { $0.eventKey == issue.eventKey }) else { return }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"
-        let details = """
+        let details = tr("""
         MochiMount \(version) (\(build))
         macOS \(ProcessInfo.processInfo.operatingSystemVersionString)
         来源 \(issue.sourceTitle)
@@ -1879,10 +2032,10 @@ extension WorkspaceModel {
         记录时间 \(issue.date.formatted(date: .numeric, time: .standard))
         访达可定位 \(issue.canReveal)
         支持重新请求 \(issue.canRetry)
-        """
+        """)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        if pasteboard.setString(details, forType: .string) { issueActionMessage = "已复制脱敏诊断。" }
+        if pasteboard.setString(details, forType: .string) { issueActionMessage = tr("已复制脱敏诊断。") }
     }
 
     func installIssueNotifications(openBatch: @escaping () -> Void = {}, open: @escaping () -> Void) {
@@ -1893,6 +2046,7 @@ extension WorkspaceModel {
         }
         notifications.install { [weak self] key, issue in
             guard let self, self.cloud.savedConnectionID == key, self.failureNotificationsEnabled else { return }
+            if issue == SyncIssueNotifications.queueID { self.recheckFinderQueue(); open(); return }
             if self.syncIssues.contains(where: { $0.id == issue }) { self.selectedIssueID = issue }
             else { self.notificationSelection = issue }
             self.refreshFinderActivity()
@@ -1904,7 +2058,7 @@ extension WorkspaceModel {
     func setFailureNotificationsEnabled(_ enabled: Bool) {
         do { try cloud.setIssueNotifications(enabled) }
         catch {
-            notificationStatusText = "无法保存通知偏好。\(error.localizedDescription)"
+            notificationStatusText = tr("无法保存通知偏好。\(error.localizedDescription)")
             return
         }
         if !enabled { notifications.clearIssues() }
@@ -1919,7 +2073,7 @@ extension WorkspaceModel {
     private func refreshNotificationStatus(requestPermission: Bool) {
         notificationSettingsTask?.cancel()
         let enabled = failureNotificationsEnabled
-        notificationStatusText = enabled ? "正在检查系统通知权限…" : "已关闭"
+        notificationStatusText = enabled ? tr("正在检查系统通知权限…") : tr("已关闭")
         notificationSettingsTask = Task {
             let status = await notifications.settingsText(enabled: enabled, requestPermission: requestPermission)
             guard !Task.isCancelled else { return }
@@ -1960,7 +2114,7 @@ extension WorkspaceModel {
             finderDiskUsage = native
             appDiskUsage = local
             cacheUsageBusy = false
-            if local == nil || (finderAvailable && native == nil) { cacheUsageMessage = "部分用量暂不可读。可稍后刷新。" }
+            if local == nil || (finderAvailable && native == nil) { cacheUsageMessage = tr("部分用量暂不可读。可稍后刷新。") }
         }
     }
 }
@@ -1979,8 +2133,8 @@ extension WorkspaceModel {
                                              needsReview: row.needsFileReview || alert,
                                              archived: !alert && (row.recoveredFailure || archived.contains(row.issueEventKey)))
             let target = row.isFinder ? (row.parentID ?? row.id.uuidString) : (row.directory?.absoluteString ?? "")
-            let targetName = row.parentName ?? (row.isFinder ? "访达目标目录" : (
-                target == cloud.savedEndpoint ? "授权目录" : row.directory?.lastPathComponent ?? "上传目录"))
+            let targetName = row.parentName ?? (row.isFinder ? tr("访达目标目录") : (
+                target == cloud.savedEndpoint ? tr("授权目录") : row.directory?.lastPathComponent ?? tr("上传目录")))
             let showEvidence = outcome == .verified || alert
             let item = UploadBatch.Item(id: row.id, name: row.name, result: outcome, date: row.date,
                                         detail: showEvidence ? "" : row.message,
@@ -2036,7 +2190,7 @@ extension WorkspaceModel {
             }
             guard !Task.isCancelled, self.account == account else { return }
             issueAction = nil
-            issueActionMessage = "已向访达请求重试 \(requested) 项。需要处理的项目仍可以在同步问题中查看。"
+            issueActionMessage = tr("已向访达请求重试 \(requested) 项。需要处理的项目仍可以在同步问题中查看。")
             refreshFinderActivity()
         }
     }
@@ -2140,12 +2294,12 @@ extension WorkspaceModel {
             }
             for item in uploads where release || !item.isFinder {
                 guard !Task.isCancelled, account == key, cloud.savedConnectionID == key else { break }
-                if release { uploadCopySummary = "正在校验 \(all.count + 1)/\(uploads.count) · \(item.name)" }
+                if release { uploadCopySummary = tr("正在校验 \(all.count + 1)/\(uploads.count) · \(item.name)") }
                 do {
                     let status: UploadCopyResult
                     if item.isFinder {
                         let result = await Self.readFinderCopies(account: key, ids: [item.id], enabled: enabled, release: true)
-                        guard let first = result.first else { throw CloudFailure("访达未返回处理结果。") }
+                        guard let first = result.first else { throw CloudFailure(tr("访达未返回处理结果。")) }
                         status = first
                     } else {
                         guard let remote = item.remote else { throw UploadReleaseError.noBaseline }
@@ -2200,11 +2354,11 @@ extension WorkspaceModel {
                 let done = all.filter { $0.state == .released }.count
                 let alreadyCloud = all.filter { $0.state == .cloudOnly }.count
                 let left = all.count - done - alreadyCloud
-                var summary = ["已校验并释放 \(done) 个本机副本"]
-                if Task.isCancelled { summary.append("已取消，\(uploads.count - all.count) 项未返回结果，可刷新确认") }
-                if alreadyCloud > 0 { summary.append("\(alreadyCloud) 个已是仅云端") }
-                if left > 0 { summary.append("\(left) 个暂未释放") }
-                uploadCopySummary = summary.joined(separator: " · ")
+                var summary = [tr("已校验并释放 \(done) 个本机副本")]
+                if Task.isCancelled { summary.append(tr("已取消，\(uploads.count - all.count) 项未返回结果，可刷新确认")) }
+                if alreadyCloud > 0 { summary.append(tr("\(alreadyCloud) 个已是仅云端")) }
+                if left > 0 { summary.append(tr("\(left) 个暂未释放")) }
+                uploadCopySummary = summary.joined(separator: tr(" · "))
                 refreshCacheUsage()
                 NotificationCenter.default.post(name: .init("KCloudOfflineFilesChanged"), object: nil)
             } else if wasNew {
@@ -2216,7 +2370,7 @@ extension WorkspaceModel {
     private static func readFinderCopies(account: String, ids: [UUID], enabled: Bool, release: Bool) async -> [UploadCopyResult] {
         guard !ids.isEmpty else { return [] }
         guard enabled else {
-            return ids.map { .init(id: $0, state: .unavailable, message: "访达位置未启用。") }
+            return ids.map { .init(id: $0, state: .unavailable, message: tr("访达位置未启用。")) }
         }
         do { return try await NativeProviderHost.uploadCopies(account: account, ids: ids, release: release) }
         catch { return ids.map { .init(id: $0, state: .unavailable, message: error.localizedDescription) } }
@@ -2273,6 +2427,9 @@ extension WorkspaceModel {
             publishJobs(telemetryOnly: true)
         }
         if cloud.connectionHealth == .healthy && previousHealth != .healthy {
+            if previousHealth == .offline || previousHealth == .recovering || previousHealth == .needsAttention {
+                probeFinderQueue(explicit: true)
+            }
             scheduleRecoveredChecks()
         }
     }
@@ -2324,7 +2481,7 @@ extension WorkspaceModel {
                     let credentials = try cloud.accessCredentials()
                     let location = job.flatMap { uploadTargetURL($0, endpoint: credentials.endpoint) } ?? recent?.remote
                     guard credentials.connectionID == key, let remote = location else {
-                        throw CloudFailure("无法定位本次上传的最终地址。")
+                        throw CloudFailure(tr("无法定位本次上传的最终地址。"))
                     }
                     let actual = try await DAVFiles.metadata(at: remote, credentials: credentials, timeout: 18)
                     result = UploadCloudCheck.compare(actual, expectedBytes: bytes, initial: receipt)
@@ -2342,10 +2499,10 @@ extension WorkspaceModel {
 
 extension WorkspaceModel {
     func dropEndpoint(account: String) throws -> URL {
-        guard !cloud.isBusy else { throw CloudFailure("连接设置正在更新，请稍后再试。") }
+        guard !cloud.isBusy else { throw CloudFailure(tr("连接设置正在更新，请稍后再试。")) }
         guard cloud.savedConnectionID == account, let endpoint = cloud.savedProfile?.endpoint,
               cloud.nativeFinderEnabled, !cloud.savedReadOnly, cloud.actualReadOnly != true else {
-            throw CloudFailure("当前云盘未启用、只读或账号已切换，请重新选择投递位置。")
+            throw CloudFailure(tr("当前云盘未启用、只读或账号已切换，请重新选择投递位置。"))
         }
         return endpoint
     }
@@ -2378,7 +2535,7 @@ extension WorkspaceModel {
         _ = try dropEndpoint(account: account)
         guard state.enabled, let live = state.root,
               live.standardizedFileURL.path == root.standardizedFileURL.path else {
-            throw CloudFailure("访达位置已更换或停用，请重新选择投递位置。")
+            throw CloudFailure(tr("访达位置已更换或停用，请重新选择投递位置。"))
         }
     }
 }

@@ -41,7 +41,7 @@ struct FolderUpdate {
     static func compare(_ row: DropReviewItem, root: DAVEntry,
                         list: (URL) async throws -> [DAVEntry]) async throws -> Self {
         guard row.canSelect, row.isDirectory, root.isDirectory, root.name == row.existingFolderName else {
-            throw CloudFailure("已有文件夹已移动或更名，请重新投递。")
+            throw CloudFailure(tr("已有文件夹已移动或更名，请重新投递。"))
         }
         let children = Dictionary(grouping: row.stamps.keys.filter { !$0.isEmpty }) { ($0 as NSString).deletingLastPathComponent }
         var pending: [(String, DAVEntry?)] = [("", root)]
@@ -61,24 +61,24 @@ struct FolderUpdate {
                         if !(children[path] ?? []).isEmpty { pending.append((path, nil)); continue }
                     }
                     entries.append(Entry(path: path, directory: stamp.isDirectory, remote: nil, kind: .added,
-                                         explanation: stamp.isDirectory ? "创建空文件夹" : "上传新文件", selected: true))
+                                         explanation: stamp.isDirectory ? tr("创建空文件夹") : tr("上传新文件"), selected: true))
                     continue
                 }
                 if matches.count != 1 || remote.name != name || stamp.isDirectory != remote.isDirectory {
                     entries.append(Entry(path: path, directory: stamp.isDirectory, remote: remote, kind: .uncertain,
-                                         explanation: "名称或类型冲突，保留已有项目"))
+                                         explanation: tr("名称或类型冲突，保留已有项目")))
                 } else if stamp.isDirectory {
                     pending.append((path, remote))
                 } else {
                     let different = remote.size.map { $0 != stamp.bytes } == true
                     entries.append(Entry(path: path, directory: false, remote: remote, kind: different ? .changed : .uncertain,
-                                         explanation: different ? "文件大小不同" : "尚未核对文件内容", comparable: true))
+                                         explanation: different ? tr("文件大小不同") : tr("尚未核对文件内容"), comparable: true))
                 }
             }
             for remote in byName.values.flatMap({ $0 }) {
                 entries.append(Entry(path: parent.isEmpty ? remote.name : parent + "/" + remote.name,
                                      directory: remote.isDirectory, remote: remote, kind: .cloudOnly,
-                                     explanation: remote.isDirectory ? "保留整个云端文件夹" : "保留云端文件"))
+                                     explanation: remote.isDirectory ? tr("保留整个云端文件夹") : tr("保留云端文件")))
             }
         }
         return Self(root: root, entries: entries.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending },
@@ -98,8 +98,8 @@ struct FolderUpdate {
         result.localProof = localProof
         result.remoteProof = remoteProof
         result.kind = localProof == remoteProof ? .identical : .changed
-        result.explanation = result.kind == .identical ? "SHA-256 一致，将跳过" :
-            (result.canSelect ? "SHA-256 不同，可勾选替换" : "内容不同，服务器缺少安全替换所需的版本信息")
+        result.explanation = result.kind == .identical ? tr("SHA-256 一致，将跳过") :
+            (result.canSelect ? tr("SHA-256 不同，可勾选替换") : tr("内容不同，服务器缺少安全替换所需的版本信息"))
         return result
     }
 
@@ -168,7 +168,7 @@ struct FolderUpdate {
                     if rules != nil {
                         let protection = try await NativeProviderHost.protectedTrash(account: c.connectionID,
                             .init(action: .checkOverwrite, original: original.url, zeroReplacement: (original.size ?? 1) > 0 && proof.bytes == 0))
-                        guard protection.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+                        guard protection.globalWriteHold == nil else { throw CloudFailure(tr("已暂停写入，请在「最近删除」中复核。")) }
                         try await guardCommit()
                     }
                     final = try await ProviderDAVWrites.replace(original, to: target, contents: temp.file, c,
@@ -176,18 +176,18 @@ struct FolderUpdate {
                             guard let rules, rules.versionRule(for: try BrowserSafety.relative(original.url, endpoint: c.endpoint)) != nil else { return false }
                             return try await NativeProviderHost.archiveVersion(account: c.connectionID, original: original.url, parked: parked.url, proof: digest)
                         }, beforeUpload: guardCommit, beforeCommit: guardCommit, warning: { message in
-                            await report(entry.path + " · " + message)
+                            await report(entry.path + tr(" · ") + message)
                         }, progress: { _, _ in })
                 }
                 if entry.kind == .added, let rules,
                    rules.requiresVerification(try BrowserSafety.relative(final.url, endpoint: c.endpoint)) {
                     guard try await ManagedUpload.matches(final, proof: proof, credentials: c) else {
-                        throw CloudFailure("已上传，但内容未通过校验。请保留本机原件。")
+                        throw CloudFailure(tr("已上传，但内容未通过校验。请保留本机原件。"))
                     }
                 }
                 await completed(.file(entry.path, final, proof))
             } catch is CancellationError { throw CancellationError() }
-            catch { await report(entry.path + " · " + error.localizedDescription) }
+            catch { await report(entry.path + tr(" · ") + error.localizedDescription) }
         }
     }
 }
@@ -219,7 +219,7 @@ extension DropReviewItem {
             var info = stat()
             guard fstat(descriptor, &info) == 0 else { throw DropDirectory.systemError() }
             guard let expected = stamps[path], expected.isFile, DropSourceStamp(info) == expected else {
-                throw CloudFailure("源文件在读取时已更换，请重新投递。")
+                throw CloudFailure(tr("源文件在读取时已更换，请重新投递。"))
             }
         }
         try check()
@@ -231,7 +231,7 @@ extension DropReviewItem {
 
     /// A parent can be replaced by a link even if the final component is a regular file.
     func checkedURL(_ path: String) throws -> URL {
-        let changed = CloudFailure("源文件或上级目录在检查后发生变化，请重新投递。")
+        let changed = CloudFailure(tr("源文件或上级目录在检查后发生变化，请重新投递。"))
         guard let reviewedRoot = stamps[""], try DropSourceStamp(source) == reviewedRoot else { throw changed }
         if path.isEmpty && !reviewedRoot.isFile { throw changed }
         var file = source

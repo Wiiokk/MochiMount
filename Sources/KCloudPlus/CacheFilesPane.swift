@@ -101,7 +101,7 @@ final class CacheShelf: ObservableObject {
                         let verified = (try? result.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                         let bytes = verified ?? totalBytes ?? bytesDone
                         workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: .succeeded,
-                                                  bytesDone: bytes, totalBytes: verified ?? totalBytes, message: "已保存到应用离线库")
+                                                  bytesDone: bytes, totalBytes: verified ?? totalBytes, message: tr("已保存到应用离线库"))
                         activeDownloadID = nil
                     }
                     if action == .open { opened = result }
@@ -116,8 +116,8 @@ final class CacheShelf: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard account == model.savedConnectionID, generation == ticket else { return }
-                if let opened, !NSWorkspace.shared.open(opened) { throw CloudFailure("macOS 无法打开本地副本。") }
-                if action == .evict { message = "已释放该文件的本地副本。" }
+                if let opened, !NSWorkspace.shared.open(opened) { throw CloudFailure(tr("macOS 无法打开本地副本。")) }
+                if action == .evict { message = tr("已释放该文件的本地副本。") }
                 await reload(model)
             } catch {
                 let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
@@ -132,7 +132,7 @@ final class CacheShelf: ObservableObject {
                 if activeDownloadID == transferID {
                     workspace?.recordDownload(id: transferID, account: account, name: entry.name, state: cancelled ? .cancelled : .failed,
                                               bytesDone: bytesDone, totalBytes: totalBytes,
-                                              message: cancelled ? "已取消下载" : error.localizedDescription)
+                                              message: cancelled ? tr("已取消下载") : error.localizedDescription)
                     activeDownloadID = nil
                 }
                 if !cancelled { message = error.localizedDescription }
@@ -160,14 +160,14 @@ struct CacheOperationBar: View {
                     TransferMeter(job: job, compact: true)
                 } else {
                     ProgressView().controlSize(.small)
-                    Text("正在处理本地副本").font(.caption)
+                    Text(tr("正在处理本地副本")).font(.caption)
                 }
                 if cache.activeDownloadID == nil && (cache.bytesDone > 0 || cache.totalBytes != nil) {
                     Text(WorkspaceFormat.bytes(cache.bytesDone) + (cache.totalBytes.map { " / " + WorkspaceFormat.bytes($0) } ?? ""))
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("取消") { cache.cancel() }.controlSize(.small)
+                Button(tr("取消")) { cache.cancel() }.controlSize(.small)
             }.padding(.horizontal, 13).padding(.vertical, 7)
         } else if !cache.message.isEmpty {
             Label(cache.message, systemImage: "info.circle").font(.caption)
@@ -198,35 +198,35 @@ struct OfflineFilesPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Picker("副本范围", selection: $state.pinnedOnly) {
-                    Text("全部副本").tag(false)
-                    Text("长期保留").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                Picker(tr("副本范围"), selection: $state.pinnedOnly) {
+                    Text(tr("全部副本")).tag(false)
+                    Text(tr("长期保留")).tag(true)
+                }.labelsHidden().mochiAdaptivePicker()
                 Spacer()
-                Button(action: showUploadChecks) { Label("上传确认", systemImage: "checkmark.icloud") }
+                Button(action: showUploadChecks) { Label(tr("上传确认"), systemImage: "checkmark.icloud") }
                     .mochiSecondaryControl().disabled(!model.isConfigured)
-                Button("打开副本") {
+                Button(tr("打开副本")) {
                     if let selected { cache.perform(.offlineOpen, entry: selected.entry, model: model) }
                 }.disabled(selected == nil || cache.workingURL != nil)
                 Button { Task { await cache.reload(model) } } label: { Image(systemName: "arrow.clockwise") }
-                    .mochiSecondaryControl().help("重新读取本地索引").accessibilityLabel("刷新离线副本")
+                    .mochiSecondaryControl().help(tr("重新读取本地索引")).accessibilityLabel(tr("刷新离线副本"))
             }.mochiListToolbar()
             Divider().mochiTrayEdge()
             if let error = cache.readError, !items.isEmpty {
-                Label("刷新失败，显示上次读取的副本。", systemImage: "exclamationmark.circle")
+                Label(tr("刷新失败，显示上次读取的副本。"), systemImage: "exclamationmark.circle")
                     .font(Workbench.note).foregroundStyle(Workbench.warning).padding(12).help(error)
             }
             if let error = cache.readError, items.isEmpty {
-                WorkspacePlaceholder(symbol: "internaldrive", title: "暂时无法读取离线库", detail: error) {
-                    Button("重新读取") { Task { await cache.reload(model) } }.mochiSecondaryControl()
+                WorkspacePlaceholder(symbol: "internaldrive", title: tr("暂时无法读取离线库"), detail: error) {
+                    Button(tr("重新读取")) { Task { await cache.reload(model) } }.mochiSecondaryControl()
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if items.isEmpty {
-                WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? "尚无长期保留的文件" : "应用离线库为空") : "连接账号以查看副本",
-                                     detail: model.isConfigured ? "在云端文件中选择“保留到应用离线库”，断网后可从这里打开。" : "离线副本按连接账号分开存储。") {
-                    if !model.isConfigured { Button("连接管理", action: configure) }
+                WorkspacePlaceholder(symbol: "internaldrive", title: model.isConfigured ? (state.pinnedOnly ? tr("尚无长期保留的文件") : tr("应用离线库为空")) : tr("连接账号以查看副本"),
+                                     detail: model.isConfigured ? tr("在云端文件中选择“保留到应用离线库”，断网后可从这里打开。") : tr("离线副本按连接账号分开存储。")) {
+                    if !model.isConfigured { Button(tr("连接管理"), action: configure) }
                     else {
                         Button { model.pendingPage = "storage" } label: {
-                            Label(workspace.finderDiskUsage.map { "访达下载 " + WorkspaceFormat.bytes($0.totalBytes) + " · 前往管理" } ?? "管理访达下载", systemImage: "externaldrive")
+                            Label(workspace.finderDiskUsage.map { tr("访达下载 ") + WorkspaceFormat.bytes($0.totalBytes) + tr(" · 前往管理") } ?? tr("管理访达下载"), systemImage: "externaldrive")
                         }.mochiSecondaryControl()
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -236,7 +236,7 @@ struct OfflineFilesPane: View {
                         FileGlyph(name: file.entry.name, directory: false, side: 27)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(file.entry.name).lineLimit(1).truncationMode(.middle)
-                            Text(file.isPinned ? "长期保留" : "临时副本")
+                            Text(file.isPinned ? tr("长期保留") : tr("临时副本"))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -248,13 +248,13 @@ struct OfflineFilesPane: View {
                 .scrollContentBackground(.hidden)
                 .contextMenu(forSelectionType: URL.self) { ids in
                     if let file = items.first(where: { ids.contains($0.entry.url) }) {
-                        Button("打开应用副本") { cache.perform(.offlineOpen, entry: file.entry, model: model) }
-                        Button("在访达中显示副本文件") { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }
-                        Button(file.isPinned ? "取消长期保留" : "长期保留") {
+                        Button(tr("打开应用副本")) { cache.perform(.offlineOpen, entry: file.entry, model: model) }
+                        Button(tr("在访达中显示副本文件")) { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }
+                        Button(file.isPinned ? tr("取消长期保留") : tr("长期保留")) {
                             cache.perform(file.isPinned ? .unpin : .pinLocal, entry: file.entry, model: model)
                         }
                         Divider()
-                        Button("释放本地空间…") { state.evict = file.entry }
+                        Button(tr("释放本地空间…")) { state.evict = file.entry }
                     }
                 } primaryAction: { ids in
                     if let file = items.first(where: { ids.contains($0.entry.url) }) {
@@ -264,10 +264,10 @@ struct OfflineFilesPane: View {
                 if let file = selected {
                     Divider().mochiTrayEdge()
                     HStack(spacing: 15) {
-                        WorkbenchDatum(title: "最近打开", value: WorkspaceFormat.date(file.lastAccess))
-                        WorkbenchDatum(title: "保留期限", value: file.isPinned ? "长期保留" : WorkspaceFormat.date(file.expiresAt))
-                        Button(file.isPinned ? "取消长期保留" : "长期保留") { cache.perform(file.isPinned ? .unpin : .pinLocal, entry: file.entry, model: model) }
-                        Button("释放空间…") { state.evict = file.entry }
+                        WorkbenchDatum(title: tr("最近打开"), value: WorkspaceFormat.date(file.lastAccess))
+                        WorkbenchDatum(title: tr("保留期限"), value: file.isPinned ? tr("长期保留") : WorkspaceFormat.date(file.expiresAt))
+                        Button(file.isPinned ? tr("取消长期保留") : tr("长期保留")) { cache.perform(file.isPinned ? .unpin : .pinLocal, entry: file.entry, model: model) }
+                        Button(tr("释放空间…")) { state.evict = file.entry }
                     }.disabled(cache.workingURL != nil)
                     .padding(.horizontal, 18).padding(.vertical, 12).background(Workbench.background)
                 }
@@ -275,18 +275,18 @@ struct OfflineFilesPane: View {
             CacheOperationBar(cache: cache, workspace: workspace)
             Divider().mochiTrayEdge()
             HStack {
-                Text(cache.readError == nil ? "\(items.count) 个副本" : "副本数量待核实")
+                Text(cache.readError == nil ? tr("\(items.count) 个副本") : tr("副本数量待核实"))
                 Spacer()
-                Text("临时副本闲置 24 小时后可清理。访达下载由 macOS 单独管理。")
+                Text(tr("临时副本闲置 24 小时后可清理。访达下载由 macOS 单独管理。"))
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 7)
         }
         .mochiCollectionTray()
         .task(id: model.savedConnectionID) { await cache.reload(model) }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("KCloudOfflineFilesChanged"))) { _ in Task { await cache.reload(model) } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await cache.reload(model) } }
-        .alert("释放本地副本？", isPresented: Binding(get: { state.evict != nil }, set: { if !$0 { state.evict = nil } }), presenting: state.evict) { entry in
-            Button("取消", role: .cancel) {}
-            Button("释放", role: .destructive) { cache.perform(.evict, entry: entry, model: model) }
-        } message: { entry in Text("将移除“\(entry.name)”的本机副本。云端文件会保留。") }
+        .alert(tr("释放本地副本？"), isPresented: Binding(get: { state.evict != nil }, set: { if !$0 { state.evict = nil } }), presenting: state.evict) { entry in
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("释放"), role: .destructive) { cache.perform(.evict, entry: entry, model: model) }
+        } message: { entry in Text(tr("将移除“\(entry.name)”的本机副本。云端文件会保留。")) }
     }
 }

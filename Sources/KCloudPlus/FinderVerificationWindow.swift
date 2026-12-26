@@ -13,7 +13,7 @@ final class FinderVerificationWindow: NSObject, NSWindowDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 310),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         super.init()
-        window.title = "验证云端副本"
+        window.title = tr("验证云端副本")
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: VerificationView(model: model, dismiss: { [weak self] in self?.window.close() }))
         window.center()
@@ -43,28 +43,28 @@ private final class VerificationModel: ObservableObject {
     var active: Bool { status == .preparing || status == .reading }
     var title: String {
         switch status {
-        case .preparing: return "正在获取访达所选文件…"
-        case .reading: return "正在读取云端内容…"
-        case .matched: return "内容已验证"
-        case .changed: return "云端内容与上传原件不同"
-        case .missingBaseline: return "已读回云端文件，缺少上传时的原件指纹"
-        case .failed: return "未能完成校验"
+        case .preparing: return tr("正在获取访达所选文件…")
+        case .reading: return tr("正在读取云端内容…")
+        case .matched: return tr("内容已验证")
+        case .changed: return tr("云端内容与上传原件不同")
+        case .missingBaseline: return tr("已读回云端文件，缺少上传时的原件指纹")
+        case .failed: return tr("未能完成校验")
         }
     }
 
     func run(cloud: CloudModel, workspace: WorkspaceModel, ticket: UUID) async {
         do {
-            guard let account = cloud.savedConnectionID else { throw CloudFailure("请先连接这个文件所属的账号。") }
+            guard let account = cloud.savedConnectionID else { throw CloudFailure(tr("请先连接这个文件所属的账号。")) }
             let target = try await NativeProviderHost.verificationTarget(account: account, ticket: ticket)
-            guard target.purpose == nil || target.purpose == "verify" else { throw CloudFailure("请在访达重新选择文件。") }
+            guard target.purpose == nil || target.purpose == "verify" else { throw CloudFailure(tr("请在访达重新选择文件。")) }
             try Task.checkCancellation()
             let c = try cloud.accessCredentials()
-            guard c.connectionID == account else { throw CloudFailure("连接已切换。请在访达中重新选择文件。") }
+            guard c.connectionID == account else { throw CloudFailure(tr("连接已切换。请在访达中重新选择文件。")) }
             try DAVFiles.validateTarget(target.remote, under: c.endpoint)
             name = target.remote.lastPathComponent
             baseline = try AppUploadBaselines().latest(for: target, account: account)
             guard let entry = try await DAVFiles.metadata(at: target.remote, credentials: c), !entry.isDirectory else {
-                throw CloudFailure("云端找不到选中的文件，可能已被移动或删除。")
+                throw CloudFailure(tr("云端找不到选中的文件，可能已被移动或删除。"))
             }
             status = .reading
             let proof = try await ManagedUpload.readback(entry, credentials: c) { [weak self] done, total in
@@ -77,7 +77,7 @@ private final class VerificationModel: ObservableObject {
             try Task.checkCancellation()
             readback = proof
             checkedAt = Date()
-            guard cloud.savedConnectionID == account else { throw CloudFailure("连接已切换，请重新检查。") }
+            guard cloud.savedConnectionID == account else { throw CloudFailure(tr("连接已切换，请重新检查。")) }
             status = baseline.map { $0.fingerprint == proof ? .matched : .changed } ?? .missingBaseline
             if let baseline {
                 workspace.recordContentCheck(target: target, account: account, baseline: baseline, readback: proof)
@@ -107,25 +107,25 @@ private struct VerificationView: View {
             } else if model.status == .failed {
                 Text(model.error).foregroundStyle(.secondary)
             } else if let proof = model.readback {
-                Text("云端 SHA-256 · " + ByteCountFormatter.string(fromByteCount: proof.bytes, countStyle: .file))
+                Text(tr("云端 SHA-256 · ") + ByteCountFormatter.string(fromByteCount: proof.bytes, countStyle: .file))
                     .font(Workbench.meta).foregroundStyle(.secondary)
                 digest(proof)
                 if let baseline = model.baseline {
-                    Text("原件上传于 " + baseline.uploadedAt.formatted(date: .numeric, time: .standard)).font(Workbench.meta)
+                    Text(tr("原件上传于 ") + baseline.uploadedAt.formatted(date: .numeric, time: .standard)).font(Workbench.meta)
                     if model.status == .changed { digest(baseline.fingerprint) }
                 } else {
-                    Text("此文件可能由较早版本或其他设备上传。可以复制上方 SHA-256 与原件核对。")
+                    Text(tr("此文件可能由较早版本或其他设备上传。可以复制上方 SHA-256 与原件核对。"))
                         .font(Workbench.note).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 4)
             HStack {
                 if let date = model.checkedAt {
-                    Text("校验时间 " + date.formatted(date: .numeric, time: .standard))
+                    Text(tr("校验时间 ") + date.formatted(date: .numeric, time: .standard))
                         .font(Workbench.meta).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(model.active ? "取消" : "完成", action: dismiss).keyboardShortcut(.defaultAction)
+                Button(model.active ? tr("取消") : tr("完成"), action: dismiss).keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)

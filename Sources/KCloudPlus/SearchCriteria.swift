@@ -16,13 +16,18 @@ struct SearchCriteria {
                 types.formUnion(token.dropFirst(5).split(separator: ",").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) })
             } else if token.hasPrefix("size:>"), let n = Self.bytes(String(token.dropFirst(6))) { minimum = n }
             else if token.hasPrefix("size:<"), let n = Self.bytes(String(token.dropFirst(6))) { maximum = n }
-            else if token.hasPrefix("最近"), token.hasSuffix("天"), let days = Int(token.dropFirst(2).dropLast()), (1...3650).contains(days) {
+            else if let days = Self.dayCount(token), (1...3650).contains(days) {
                 since = now.addingTimeInterval(-Double(days) * 86400)
-            } else if token == "已下载" { downloaded = true }
-            else if token == "长期保留" || token == "已保留" { pinned = true }
-            else if token == "待同步" || token == "待上传" { pending = true }
+            } else if ["is:downloaded", "已下载", "已下載"].contains(token) { downloaded = true }
+            else if ["is:kept", "长期保留", "長期保留", "已保留"].contains(token) { pinned = true }
+            else if ["is:pending", "待同步", "待上传", "待上傳"].contains(token) { pending = true }
             else { terms.append(token) }
         }
+    }
+    private static func dayCount(_ token: String) -> Int? {
+        if token.hasPrefix("days:") { return Int(token.dropFirst(5)) }
+        if token.hasPrefix("最近"), token.hasSuffix("天") { return Int(token.dropFirst(2).dropLast()) }
+        return nil
     }
     private static func bytes(_ s: String) -> Double? {
         let number = s.prefix(while: { $0.isNumber || $0 == "." })
@@ -48,8 +53,8 @@ struct SearchFavorite: Codable, Identifiable, Equatable {
     let kind: Int
     let order: Int
     var label: String {
-        ([text, [1:"文件夹",2:"文件",3:"≥100 MB",4:"已下载",5:"已保留",6:"待同步"][kind] ?? "",
-          [1:"最近修改",2:"最大在前"][order] ?? ""]).filter { !$0.isEmpty }.joined(separator: " · ")
+        ([text, [1:tr("文件夹"),2:tr("文件"),3:"≥100 MB",4:tr("已下载"),5:tr("已保留"),6:tr("待同步")][kind] ?? "",
+          [1:tr("最近修改"),2:tr("最大在前")][order] ?? ""]).filter { !$0.isEmpty }.joined(separator: tr(" · "))
     }
     static func read(_ key: String) -> [Self] {
         guard let data = UserDefaults.standard.data(forKey: "Mochi.searchSaved." + key) else { return [] }

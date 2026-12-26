@@ -47,7 +47,7 @@ enum BackupEngine {
         var clean = String(source.prefix(45)).components(separatedBy:
             CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:*?\"<>|"))).joined(separator: "_")
         while clean.utf8.count > 170 { clean.removeLast() }
-        return (clean.isEmpty ? "本机备份" : clean) + " · " + id.uuidString.prefix(8)
+        return (clean.isEmpty ? tr("本机备份") : clean) + tr(" · ") + id.uuidString.prefix(8)
     }
 
     static func valid(source: URL, provider: URL) -> Bool {
@@ -89,7 +89,7 @@ enum BackupEngine {
         var report = BackupReceipt()
         report.ignored = review.ignoredCount
         if let first = review.issues.first {
-            throw CloudFailure("检查到 \(review.issues.count + review.additionalIssueCount) 项问题。请先处理或排除“\(first.file.lastPathComponent)” · \(first.reason)")
+            throw CloudFailure(tr("检查到 \(review.issues.count + review.additionalIssueCount) 项问题。请先处理或排除“\(first.file.lastPathComponent)” · \(first.reason)"))
         }
         let row = review
         let order = row.stamps.keys.filter { !$0.isEmpty }.sorted()
@@ -106,7 +106,7 @@ enum BackupEngine {
         if !target.isEmpty {
             let targetURL = try remote(target)
             guard try await DAVFiles.metadata(at: targetURL, credentials: c)?.isDirectory == true else {
-                throw CloudFailure("备份目标不存在或已经移动，请重新选择。")
+                throw CloudFailure(tr("备份目标不存在或已经移动，请重新选择。"))
             }
         }
         func ensure(_ path: [String]) async throws {
@@ -136,7 +136,7 @@ enum BackupEngine {
         // successful index entry. Never replace that verified entry with an unverified one.
         files: for (i, path) in leaves.enumerated() {
             try await check()
-            await announce(i + 1, leaves.count, "检查 · " + path)
+            await announce(i + 1, leaves.count, tr("检查 · ") + path)
             let parts = path.split(separator: "/").map(String.init)
             guard let stamp = row.stamps[path], let leaf = parts.last else { throw DAVFileError.invalidPath }
             _ = try row.checkedURL(path)
@@ -155,7 +155,7 @@ enum BackupEngine {
                             continue files
                         }
                         try await check()
-                        await announce(i + 1, leaves.count, "回读核验 · " + path)
+                        await announce(i + 1, leaves.count, tr("回读核验 · ") + path)
                         if try await ManagedUpload.matches(previous, proof: proof, credentials: c) {
                             try save(.init(original: path, stamp: stamp, destination: old.destination, digest: proof,
                                            verifiedAt: Date(), etag: previous.etag, modifiedAt: previous.modifiedAt), to: index)
@@ -184,7 +184,7 @@ enum BackupEngine {
                 try await authorize()
                 _ = try row.checkedURL(path)
             }
-            await announce(i + 1, leaves.count, "上传 " + WorkspaceFormat.bytes(stamp.bytes) + " · " + path)
+            await announce(i + 1, leaves.count, tr("上传 ") + WorkspaceFormat.bytes(stamp.bytes) + tr(" · ") + path)
             let result = try await ManagedUpload.sendRecorded(file: frozen.file, name: leaf, directory: remote(folder),
                 credentials: c, beforeUpload: before, beforeCommit: {
                     try await beforeCommit()
@@ -198,9 +198,9 @@ enum BackupEngine {
                 }, progress: { _,_ in })
             report.uploaded += 1
             try await check()
-            await announce(i + 1, leaves.count, "回读核验 · " + path)
+            await announce(i + 1, leaves.count, tr("回读核验 · ") + path)
             guard try await ManagedUpload.matches(result.entry, proof: result.proof, credentials: c) else {
-                throw CloudFailure("“\(leaf)”回读不一致。已保留旧备份及原件，请核对后重试。")
+                throw CloudFailure(tr("“\(leaf)”回读不一致。已保留旧备份及原件，请核对后重试。"))
             }
             try save(.init(original: path, stamp: stamp, destination: destination, digest: result.proof, verifiedAt: Date(),
                            etag: result.entry.etag, modifiedAt: result.entry.modifiedAt), to: index)
@@ -212,7 +212,7 @@ enum BackupEngine {
         try Task.checkCancellation()
         for (path, stamp) in row.stamps {
             let file = path.isEmpty ? source : source.appendingPathComponent(path)
-            guard try DropSourceStamp(file) == stamp else { throw CloudFailure("备份期间源目录发生变化。已核验的文件仍保留，稍后可再次检查。") }
+            guard try DropSourceStamp(file) == stamp else { throw CloudFailure(tr("备份期间源目录发生变化。已核验的文件仍保留，稍后可再次检查。")) }
         }
         report.finished = Date()
         return report

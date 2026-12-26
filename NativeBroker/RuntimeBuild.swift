@@ -18,10 +18,10 @@ extension DomainManager {
                     let url = (problem.userInfo[NSFilePathErrorKey] as? String).map { URL(fileURLWithPath: $0) }
                         ?? problem.userInfo[NSFilePathErrorKey] as? URL
                     if let url, let build = registeredBuild(at: url) { return build }
-                    throw CloudFailure("macOS 正在使用较旧的访达扩展，系统未提供可核实的构建信息。请等传输结束后退出各副本，再从「应用程序」打开要使用的版本。")
+                    throw CloudFailure(tr("macOS 正在使用较旧的访达扩展，系统未提供可核实的构建信息。请等传输结束后退出各副本，再从「应用程序」打开要使用的版本。"))
                 }
                 if problem.code == NSFileProviderError.newerExtensionVersionFound.rawValue {
-                    throw CloudFailure("macOS 已登记较新的访达扩展。请等传输结束后退出当前旧版，再从「应用程序」打开新版。")
+                    throw CloudFailure(tr("macOS 已登记较新的访达扩展。请等传输结束后退出当前旧版，再从「应用程序」打开新版。"))
                 }
             }
             throw error

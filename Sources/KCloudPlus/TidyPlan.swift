@@ -156,7 +156,7 @@ struct TidyChange: Identifiable, Codable, Sendable {
         defer { close(parentB) }
         guard fstatat(parentA,a,&st,AT_SYMLINK_NOFOLLOW) == 0, try TidyStamp(st) == version,
               renameatx_np(parentA,a,parentB,b,UInt32(RENAME_EXCL)) == 0 else {
-            throw CloudFailure("文件已变化、重名或正在使用。目标未被覆盖。")
+            throw CloudFailure(tr("文件已变化、重名或正在使用。目标未被覆盖。"))
         }
     }
 }

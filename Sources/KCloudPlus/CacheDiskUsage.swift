@@ -17,10 +17,10 @@ struct CacheDiskUsage: Codable, Equatable, Sendable {
         var groups = protection ?? [:]
         var rest = max(0, protectedBytes)
         for value in groups.values {
-            guard value >= 0, value <= rest else { return [("尚未确定副本状态", max(0, protectedBytes))] }
+            guard value >= 0, value <= rest else { return [(tr("尚未确定副本状态"), max(0, protectedBytes))] }
             rest -= value
         }
-        if rest > 0 { groups["尚未确定副本状态", default: 0] += rest }
+        if rest > 0 { groups[tr("尚未确定副本状态"), default: 0] += rest }
         return groups.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
     }
 
@@ -86,7 +86,7 @@ struct CacheAllocation {
         let bytes = max(0, Int64(info.st_blocks)) * 512
         var group = kind
         var category = reason
-        if info.st_nlink > 1 && group == .reclaimable { group = .protected; category = "文件有多个硬链接" }
+        if info.st_nlink > 1 && group == .reclaimable { group = .protected; category = tr("文件有多个硬链接") }
         if let previous = files[id], previous.0.rawValue > group.rawValue { group = previous.0 }
         files[id] = (group, bytes, category ?? files[id]?.2)
     }
@@ -125,7 +125,7 @@ struct CacheResident: Codable, Identifiable, Equatable, Sendable {
     /// Present only for new inspector selections. Ordinary catalog entries and
     /// legacy rows still need an exact match of the original full token.
     var inspectorIdentity: Data?
-    var name: String { path.last ?? "未命名" }
+    var name: String { path.last ?? tr("未命名") }
     var folder: String { path.dropLast().joined(separator: "/") }
     var selectable: Bool { state == .candidate && bytes > 0 }
 

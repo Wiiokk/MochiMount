@@ -1,5 +1,9 @@
 # KCloud+ 0.3.0 验收记录
 
+> Historical notes · [Current guide](../../README.md) · [Version history](../../CHANGELOG.md)
+>
+> 早期测试与调研记录，产品名称和版本号按原记录保留。
+
 2026 年 11 月 23 日，在 Apple Silicon Mac、macOS 27.2.1 上测试。远端使用用户提供的临时 123 授权。原生读写测试使用本次创建的独立授权子目录。打包最低系统版本为 macOS 14。
 
 | 项目 | 本机实测 |

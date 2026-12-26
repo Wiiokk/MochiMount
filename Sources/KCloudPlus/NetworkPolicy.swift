@@ -67,12 +67,19 @@ struct ReceiptBackoff {
 
 extension CloudTransferItem {
     var awaitingReceipt: Bool { state == .running && transfersBytes && isUpload && totalBytes != nil && bytesDone >= (totalBytes ?? 0) }
+    // These are the two read-back checkpoints, in the app and the provider.
+    // Don't infer the menu bar state from a translated stage label.
+    var readingBack: Bool {
+        awaitingReceipt && (message == tr("已提交 · 正在回读云端内容…") ||
+            message == tr("正在回读云端文件，核对 SHA-256。") ||
+            message.contains("回读") || message.contains("校验"))
+    }
     var stage: String {
         if state == .queued, let notBefore, notBefore > Date() {
-            return (frozen == true ? "已锁定 · " : "定时 · ") + notBefore.formatted(date: .abbreviated, time: .shortened)
+            return (frozen == true ? tr("已锁定 · ") : tr("定时 · ")) + notBefore.formatted(date: .abbreviated, time: .shortened)
         }
         if awaitingReceipt {
-            return message.contains("回读") || message.contains("校验") ? "回读校验中" : "等待云端确认"
+            return readingBack ? tr("回读校验中") : tr("等待云端确认")
         }
         return TransferReadout.label(self)
     }

@@ -36,12 +36,26 @@ struct MochiVolumeHome: View {
                     if model.isConfigured {
                         cover(artWidth: artWidth)
                         if let message = model.detachFailure {
-                            Label("停用未完成。\(message)", systemImage: "exclamationmark.triangle")
+                            Label(tr("停用未完成。\(message)"), systemImage: "exclamationmark.triangle")
                                 .font(Workbench.note).foregroundStyle(Workbench.ink)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         if let protection = workspace.safetyReason {
                             safetyNotice(protection)
+                        }
+                        if workspace.queueNeedsAttention || (workspace.finderQueue.report?.pending ?? 0) > 0 {
+                            Button(action: openIssues) {
+                                HStack(spacing: 11) {
+                                    Image(systemName: workspace.queueNeedsAttention ? "exclamationmark.circle" : "arrow.triangle.2.circlepath")
+                                        .foregroundStyle(workspace.queueNeedsAttention ? Workbench.warning : Workbench.accent)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(workspace.queueSummary).font(Workbench.label)
+                                        Text(workspace.queueDetail).font(Workbench.note).foregroundStyle(Workbench.stone).lineLimit(2)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.right").font(Workbench.meta).foregroundStyle(Workbench.stone)
+                                }.padding(14).mochiPaper().contentShape(Rectangle())
+                            }.buttonStyle(.plain)
                         }
                         HomeAttention(backup: BackupCenter.shared, account: model.savedConnectionID, issues: workspace.activeIssueCount,
                                       checks: workspace.reviewIDs.count, openIssues: openIssues,
@@ -104,31 +118,31 @@ struct MochiVolumeHome: View {
 
     private var caption: String {
         switch connection {
-        case .setup: return "在访达里浏览和管理你的云端文件。"
-        case .authorize: return "请在连接管理中重新验证应用密码。"
+        case .setup: return tr("在访达里浏览和管理你的云端文件。")
+        case .authorize: return tr("请在连接管理中重新验证应用密码。")
         case .repair:
-            if model.finderNeedsRepair { return "访达位置暂不可用，请重新检查连接。" }
-            return model.healthMessage.isEmpty ? "请在连接管理中检查云盘授权。" : model.healthMessage
-        case .enable: return "启用后，可在访达侧边栏打开云盘。"
-        case .approve: return "在访达的「123云盘」横幅中点按「启用」。"
-        case .ready(.offline): return "网络已断开，仍可打开已下载的文件。"
-        case .ready(.recovering): return "正在恢复连接，仍可使用本机副本。"
-        case .ready(.checking): return "正在检查 WebDAV 服务和访达位置。"
+            if model.finderNeedsRepair { return tr("访达位置暂不可用，请重新检查连接。") }
+            return model.healthMessage.isEmpty ? tr("请在连接管理中检查云盘授权。") : model.healthMessage
+        case .enable: return tr("启用后，可在访达侧边栏打开云盘。")
+        case .approve: return tr("在访达的「123云盘」横幅中点按「启用」。")
+        case .ready(.offline): return tr("网络已断开，仍可打开已下载的文件。")
+        case .ready(.recovering): return tr("正在恢复连接，仍可使用本机副本。")
+        case .ready(.checking): return tr("正在检查 WebDAV 服务和访达位置。")
         case .ready:
-            if workspace.finderStatusStale { return "保留上次传输记录，正在自动重试。" }
+            if workspace.finderStatusStale { return tr("保留上次传输记录，正在自动重试。") }
             var parts = [String]()
-            if readOnly { parts.append("只读模式") }
+            if readOnly { parts.append(tr("只读模式")) }
             if let available = workspace.availableBytes, available >= 0, model.connectionHealth == .healthy {
-                parts.append("云盘可用 " + WorkspaceFormat.bytes(available))
+                parts.append(tr("云盘可用 ") + WorkspaceFormat.bytes(available))
             } else if let last = model.lastCheck {
                 let time = Calendar.current.isDateInToday(last)
                     ? last.formatted(date: .omitted, time: .shortened) : WorkspaceFormat.tableDate(last)
-                parts.append("最近检查 " + time)
+                parts.append(tr("最近检查 ") + time)
             }
             if let latency = model.latencyMS, latency >= 0, model.connectionHealth == .healthy {
-                parts.append("响应 \(latency) ms")
+                parts.append(tr("响应 \(latency) ms"))
             }
-            return parts.isEmpty ? "已添加到访达侧边栏" : parts.joined(separator: "   ·   ")
+            return parts.isEmpty ? tr("已添加到访达侧边栏") : parts.joined(separator: tr("   ·   "))
         }
     }
 
@@ -144,7 +158,7 @@ struct MochiVolumeHome: View {
             } else {
                 Circle().fill(color).frame(width: 6, height: 6)
             }
-            Text(protected ? "写入保护" : stale ? "进度待更新" : connection.label)
+            Text(protected ? tr("写入保护") : stale ? tr("进度待更新") : connection.label)
         }.font(Workbench.note.weight(.medium))
             .foregroundStyle(color)
             .padding(.horizontal, 9).frame(height: 24)
@@ -156,7 +170,7 @@ struct MochiVolumeHome: View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 12) {
-                    Text("123云盘")
+                    Text(tr("123云盘"))
                         .font(.system(size: 31, weight: .semibold, design: .rounded)).tracking(-0.7)
                         .accessibilityAddTraits(.isHeader)
                     status
@@ -187,18 +201,18 @@ struct MochiVolumeHome: View {
     private var locationMenu: some View {
         Menu {
             if connection == .repair || connection == .authorize, model.nativeFinderEnabled {
-                Button("在访达中打开", systemImage: "folder") { model.openNativeFinder() }
+                Button(tr("在访达中打开"), systemImage: "folder") { model.openNativeFinder() }
             }
-            Button("健康检查…", systemImage: "stethoscope") { model.pendingPage = "diagnostics" }
-            Button("管理连接…", systemImage: "network", action: openConnection)
-            Button("偏好设置…", systemImage: "slider.horizontal.3", action: openSettings)
-            Button("重新检查位置", systemImage: "arrow.clockwise") {
+            Button(tr("健康检查…"), systemImage: "stethoscope") { model.pendingPage = "diagnostics" }
+            Button(tr("管理连接…"), systemImage: "network", action: openConnection)
+            Button(tr("偏好设置…"), systemImage: "slider.horizontal.3", action: openSettings)
+            Button(tr("重新检查位置"), systemImage: "arrow.clockwise") {
                 workspace.refreshFinderActivity()
                 model.refreshNativeFinder()
             }.disabled(disabled)
             if model.nativeFinderRegistered {
                 Divider()
-                Button("停用访达位置…", role: .destructive, action: requestDisable).disabled(disabled)
+                Button(tr("停用访达位置…"), role: .destructive, action: requestDisable).disabled(disabled)
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -207,7 +221,7 @@ struct MochiVolumeHome: View {
         }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.bordered)
         .controlSize(.large).fixedSize()
-        .help("云盘工具与连接选项").accessibilityLabel("云盘工具与连接选项")
+        .help(tr("云盘工具与连接选项")).accessibilityLabel(tr("云盘工具与连接选项"))
     }
 
     private func safetyNotice(_ protection: String) -> some View {
@@ -215,11 +229,11 @@ struct MochiVolumeHome: View {
             HStack(spacing: 12) {
                 Image(systemName: "lock.shield.fill").font(.title3)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("已暂停写入").font(Workbench.label)
+                    Text(tr("已暂停写入")).font(Workbench.label)
                     Text(protection).font(Workbench.note).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                Text("复核保护").font(Workbench.label).fixedSize()
+                Text(tr("复核保护")).font(Workbench.label).fixedSize()
                 Image(systemName: "chevron.right").font(Workbench.meta)
             }.padding(14).contentShape(Rectangle())
         }.buttonStyle(.plain).foregroundStyle(Workbench.warning)
@@ -230,18 +244,18 @@ struct MochiVolumeHome: View {
         VStack(spacing: 18) {
             illustration(width: 314)
             VStack(spacing: 7) {
-                Text("把 123云盘放进访达").font(.system(size: 26, weight: .semibold))
+                Text(tr("把 123云盘放进访达")).font(.system(size: 26, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("用 123云盘的 WebDAV 应用密码连接，在访达里直接管理文件。")
+                Text(tr("用 123云盘的 WebDAV 应用密码连接，在访达里直接管理文件。"))
                     .font(.body).foregroundStyle(Workbench.stone)
             }
             Button(action: openConnection) {
                 Label(connection.action, systemImage: "link").font(Workbench.label)
             }.buttonStyle(MochiButtonStyle()).controlSize(.large).disabled(disabled)
             HStack(alignment: .top, spacing: 24) {
-                benefit("icloud.and.arrow.down", "按需下载", "打开文件时再下载到本机。")
-                benefit("pin", "离线保留", "常用文件可右键长期保留。")
-                benefit("checkmark.seal", "上传核对", "查看回执，核对云端内容。")
+                benefit("icloud.and.arrow.down", tr("按需下载"), tr("打开文件时再下载到本机。"))
+                benefit("pin", tr("离线保留"), tr("常用文件可右键长期保留。"))
+                benefit("checkmark.seal", tr("上传核对"), tr("查看回执，核对云端内容。"))
             }.padding(.top, 14)
         }.padding(.top, 12).frame(maxWidth: .infinity)
     }
@@ -268,11 +282,11 @@ private struct HomeAttention: View {
         let plans = backup.overview(for: account)
         if issues > 0 || checks > 0 || plans.warning {
             HStack(spacing: 10) {
-                Label(issues > 0 ? "同步仍有待处理项" : "请核对传输结果", systemImage: "exclamationmark.circle").font(Workbench.label)
+                Label(issues > 0 ? tr("同步仍有待处理项") : tr("请核对传输结果"), systemImage: "exclamationmark.circle").font(Workbench.label)
                 Spacer(minLength: 0)
-                if issues > 0 { Button("同步问题 \(issues)", action: openIssues).mochiSecondaryControl() }
-                if checks > 0 { Button("待核对回执 \(checks)", action: review).mochiSecondaryControl() }
-                if plans.warning { Button("查看备份", action: openBackup).mochiSecondaryControl().help(plans.message) }
+                if issues > 0 { Button(tr("同步问题 \(issues)"), action: openIssues).mochiSecondaryControl() }
+                if checks > 0 { Button(tr("待核对回执 \(checks)"), action: review).mochiSecondaryControl() }
+                if plans.warning { Button(tr("查看备份"), action: openBackup).mochiSecondaryControl().help(plans.message) }
             }.foregroundStyle(Workbench.warning)
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(Workbench.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -291,9 +305,9 @@ private struct HomeUsage: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            daily("今日上传", icon: "arrow.up.right", bytes: traffic.upload, tint: Workbench.accent)
+            daily(tr("今日上传"), icon: "arrow.up.right", bytes: traffic.upload, tint: Workbench.accent)
             Divider().frame(height: 39)
-            daily("今日下载", icon: "arrow.down.left", bytes: traffic.download, tint: TransferReadout.downloadColor)
+            daily(tr("今日下载"), icon: "arrow.down.left", bytes: traffic.download, tint: TransferReadout.downloadColor)
             Divider().frame(height: 39)
             disk.frame(minWidth: 205, maxWidth: 262)
         }
@@ -318,7 +332,7 @@ private struct HomeUsage: View {
             .frame(maxWidth: .infinity, minHeight: 52)
             .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityElement(children: .combine)
-            .accessibilityHint("打开传输队列").help("查看传输队列")
+            .accessibilityHint(tr("打开传输队列")).help(tr("查看传输队列"))
     }
 
     private func trafficForToday(_ bytes: Int64) -> Int64? {
@@ -329,7 +343,7 @@ private struct HomeUsage: View {
         Button(action: openStorage) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
-                    Text("本机缓存").font(Workbench.note).foregroundStyle(Workbench.stone)
+                    Text(tr("本机缓存")).font(Workbench.note).foregroundStyle(Workbench.stone)
                     Spacer(minLength: 0)
                     Text(WorkspaceFormat.bytes(usage?.totalBytes)).font(Workbench.label.monospacedDigit())
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
@@ -354,7 +368,7 @@ private struct HomeUsage: View {
             .frame(maxWidth: .infinity, minHeight: 52)
             .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityElement(children: .combine)
-            .accessibilityHint("打开本机存储").help("查看缓存明细与清理选项")
+            .accessibilityHint(tr("打开本机存储")).help(tr("查看缓存明细与清理选项"))
     }
 
     private var lowSpace: Bool {
@@ -363,10 +377,10 @@ private struct HomeUsage: View {
     }
 
     private var diskHint: String {
-        if lowSpace { return "磁盘仅余 " + WorkspaceFormat.bytes(freeBytes) }
-        if scanning { return "正在统计用量…" }
-        guard let usage else { return "暂未获取用量" }
-        if usage.isPartial { return "仅统计了部分缓存" }
-        return "可尝试释放 " + WorkspaceFormat.bytes(usage.reclaimableBytes)
+        if lowSpace { return tr("磁盘仅余 ") + WorkspaceFormat.bytes(freeBytes) }
+        if scanning { return tr("正在统计用量…") }
+        guard let usage else { return tr("暂未获取用量") }
+        if usage.isPartial { return tr("仅统计了部分缓存") }
+        return tr("可尝试释放 ") + WorkspaceFormat.bytes(usage.reclaimableBytes)
     }
 }

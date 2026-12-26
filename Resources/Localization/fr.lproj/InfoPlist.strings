@@ -1,0 +1,13 @@
+"MochiMount 文件信息" = "Informations MochiMount";
+"保留到指定日期…" = "Conserver jusqu’à une date…";
+"关注此文件夹" = "Suivre ce dossier";
+"取消长期保留" = "Ne plus garder téléchargé";
+"取消限期保留" = "Retirer la conservation temporaire";
+"复制云盘相对路径" = "Copier le chemin relatif du cloud";
+"开启删除保护（7 天）" = "Activer la protection contre la suppression (7 jours)";
+"用 Bandizip 智能压缩" = "Compression intelligente avec Bandizip";
+"用 Bandizip 智能解压" = "Extraction intelligente avec Bandizip";
+"统计云端文件夹大小" = "Calculer la taille du dossier distant";
+"释放访达本地副本" = "Retirer les copies locales du Finder";
+"长期保留" = "Garder téléchargé";
+"验证云端副本" = "Vérifier la copie distante";

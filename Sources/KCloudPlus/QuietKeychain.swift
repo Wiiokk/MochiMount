@@ -18,8 +18,8 @@ enum QuietKeychain {
 
     static func problem(_ code: OSStatus) -> NSError {
         let unavailable = [errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled, errSecNotAvailable].contains(code)
-        let detail = unavailable ? "钥匙串当前不允许此版本读取授权。请在连接管理中重新输入 123 应用密码；若登录钥匙串已锁定，可先自行解锁。"
-            : (SecCopyErrorMessageString(code, nil) as String? ?? "钥匙串错误（\(code)）。")
+        let detail = unavailable ? MochiLanguage.label(MochiLanguage.inaccessibleKeychain)
+            : (SecCopyErrorMessageString(code, nil) as String? ?? tr("钥匙串错误（\(code)）。"))
         return NSError(domain: NSOSStatusErrorDomain, code: Int(code), userInfo: [NSLocalizedDescriptionKey: detail])
     }
 

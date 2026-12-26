@@ -38,6 +38,7 @@ final class NativeProviderIndex: @unchecked Sendable {
                 CREATE TABLE IF NOT EXISTS visited(id TEXT PRIMARY KEY,checked REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS visited_checked ON visited(checked,id);
                 \(Self.workingSchema)
+                \(Self.directoryProofSchema)
                 """, nil, nil, nil) == SQLITE_OK else { throw databaseError(db) }
             schemaReady = true
         }
@@ -61,7 +62,7 @@ final class NativeProviderIndex: @unchecked Sendable {
     }
 
     private var storageError: NSError { NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
-                                     userInfo: [NSLocalizedDescriptionKey: "不能访问访达位置的本地索引。"]) }
+                                     userInfo: [NSLocalizedDescriptionKey: tr("不能访问访达位置的本地索引。")]) }
 
     private func rows(_ db: OpaquePointer, _ sql: String, _ arguments: [String] = []) throws -> [[String]] {
         var stmt: OpaquePointer?
@@ -603,6 +604,43 @@ extension NativeProviderIndex {
         END;
         """
 
+    // Keep only the identity of a previously visited folder at the instant
+    // its entry becomes a tombstone. Never backfill from a later DAV listing.
+    // A matching name might now refer to another directory. The trigger
+    // covers older writers too and rolls back with the transaction.
+    private static let proofLifetime = 30 * 24 * 60 * 60
+    private static let directoryProofSchema = """
+        CREATE TABLE IF NOT EXISTS directory_proofs(
+            id TEXT PRIMARY KEY, parent TEXT NOT NULL, url TEXT NOT NULL,
+            created TEXT NOT NULL, etag TEXT, parentCreated TEXT, parentGeneration TEXT,
+            recorded INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS directory_proofs_age ON directory_proofs(recorded);
+        CREATE TRIGGER IF NOT EXISTS capture_directory_proof BEFORE UPDATE OF entry ON nodes
+        WHEN NEW.entry='' AND OLD.entry<>'' AND NEW.path=OLD.path AND OLD.id=NEW.id
+            AND EXISTS (SELECT 1 FROM visited WHERE id=OLD.id)
+            AND json_valid(OLD.entry) BEGIN
+            DELETE FROM directory_proofs WHERE recorded < unixepoch()-\(proofLifetime);
+            INSERT OR REPLACE INTO directory_proofs
+            SELECT OLD.id, p.id, json_extract(OLD.entry,'$.url'), OLD.entry -> '$.createdAt',
+                   json_extract(OLD.entry,'$.etag'), p.entry -> '$.createdAt',
+                   json_extract(p.entry,'$.directoryGeneration'), unixepoch()
+            FROM nodes p
+            WHERE p.path=substr(OLD.path,1,length(OLD.path)-length(json_extract(OLD.entry,'$.name'))-1)
+              AND OLD.path=p.path||'/'||json_extract(OLD.entry,'$.name')
+              AND json_extract(OLD.entry,'$.isDirectory')=1
+              AND json_type(OLD.entry,'$.createdAt') IN ('integer','real')
+              AND json_type(OLD.entry,'$.url')='text'
+              AND CASE WHEN json_valid(p.entry) THEN json_extract(p.entry,'$.isDirectory')=1 ELSE 0 END;
+        END;
+        CREATE TRIGGER IF NOT EXISTS invalidate_directory_proof AFTER UPDATE ON nodes
+        WHEN OLD.path<>NEW.path OR OLD.id<>NEW.id OR (OLD.entry='' AND NEW.entry<>'') BEGIN
+            DELETE FROM directory_proofs WHERE id=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS discard_directory_proof AFTER DELETE ON nodes BEGIN
+            DELETE FROM directory_proofs WHERE id=OLD.id;
+        END;
+        """
+
     private func revision(_ db: OpaquePointer) throws -> Int64 {
         guard let value = try rows(db, "SELECT coalesce(max(seq),0) FROM working_events").first?.first,
               let result = Int64(value) else { throw storageError }
@@ -628,6 +666,13 @@ extension NativeProviderIndex {
         let url: URL
         let candidates: [PendingFolder]
         let siblings: [PendingFolder]
+        fileprivate let account: String
+        fileprivate let etags: [String: String]
+        fileprivate let validUntil: Date
+
+        var missingCreationEvidenceCount: Int {
+            candidates.filter { $0.created == nil }.count + siblings.filter { $0.created == nil }.count
+        }
     }
 
     /// Only a visited folder whose record disappeared while descendants are
@@ -641,8 +686,9 @@ extension NativeProviderIndex {
                 try Task.checkCancellation()
                 guard let group = groups[parent], let root = try rows(db,
                       "SELECT path,entry FROM nodes WHERE id=? AND entry<>''", [parent]).first,
-                      !root[0].isEmpty, try JSONDecoder().decode(DAVEntry.self, from: Data(root[1].utf8)).isDirectory
-                else { continue }
+                      !root[0].isEmpty else { continue }
+                let parentEntry = try JSONDecoder().decode(DAVEntry.self, from: Data(root[1].utf8))
+                guard parentEntry.isDirectory else { continue }
                 let parentPath = root[0]
                 var chain = parentPath.split(separator: "/")
                 var valid = true
@@ -653,6 +699,36 @@ extension NativeProviderIndex {
                           try JSONDecoder().decode(DAVEntry.self, from: Data(json.utf8)).isDirectory else { valid = false; break }
                 }
                 guard valid else { continue }
+                var etags = [String: String]()
+                let now = Date()
+                // The provider cancels its entire check at 45 seconds. An old
+                // plan cannot be reused for a subsequent check after sleep.
+                var validUntil = now.addingTimeInterval(45)
+                let lifetime = TimeInterval(Self.proofLifetime)
+                func verified(_ folder: PendingFolder) throws -> PendingFolder {
+                    // A missing Finder creation date is common on downstream
+                    // operations. Use a prior observation, never the new listing.
+                    // If both exist, they must agree.
+                    guard let proof = try rows(db, """
+                        SELECT parent,url,created,etag,parentCreated,parentGeneration,recorded
+                        FROM directory_proofs WHERE id=?
+                        """, [folder.id]).first else { return folder }
+                    let unknown = PendingFolder(id: folder.id, parent: parent, name: folder.name, created: nil)
+                    guard proof[0] == parent, let url = URL(string: proof[1]),
+                          let path = try? key(url, endpoint: endpoint),
+                          path.utf8.elementsEqual((parentPath + "/" + folder.name).utf8),
+                          let seconds = Double(proof[2]), seconds.isFinite,
+                          Double(proof[4]) == parentEntry.createdAt?.timeIntervalSinceReferenceDate,
+                          proof[5] == (parentEntry.directoryGeneration?.uuidString ?? ""),
+                          let recorded = Double(proof[6]),
+                          (0..<lifetime).contains(now.timeIntervalSince1970 - recorded)
+                    else { return unknown }
+                    let original = Date(timeIntervalSinceReferenceDate: seconds)
+                    if let supplied = folder.created, supplied != original { return unknown }
+                    if !proof[3].isEmpty { etags[folder.id] = proof[3] }
+                    validUntil = min(validUntil, Date(timeIntervalSince1970: recorded + lifetime))
+                    return .init(id: folder.id, parent: parent, name: folder.name, created: original)
+                }
                 var broken = false
                 var candidates = [PendingFolder]()
                 for folder in group {
@@ -664,7 +740,7 @@ extension NativeProviderIndex {
                               WHERE n.id=? AND n.entry=''
                               """, [folder.id]).first?.first,
                           old.utf8.elementsEqual((parentPath + "/" + folder.name).utf8) else { continue }
-                    candidates.append(folder)
+                    candidates.append(try verified(folder))
                     if !broken {
                         broken = try !rows(db, "SELECT 1 FROM nodes WHERE path>=? AND path<? AND entry<>'' LIMIT 1",
                                            [old+"/", old+"0"]).isEmpty
@@ -691,12 +767,13 @@ extension NativeProviderIndex {
                         let name = String(row[1].dropFirst(prefix.count))
                         guard !name.isEmpty, ![".", ".."].contains(name), !name.contains("\0"),
                               row[1].utf8.elementsEqual((prefix + name).utf8) else { continue }
-                        unlinked.append(.init(id: row[0], parent: parent, name: name, created: nil))
+                        unlinked.append(try verified(.init(id: row[0], parent: parent, name: name, created: nil)))
                     }
                     guard candidates.count + unlinked.count <= 4096 else { continue }
                     let read = DirectoryRead(id: .init(parent), path: parentPath, revision: try revision(db))
                     return FolderRepair(listing: read, url: try remote(parentPath, endpoint: endpoint),
-                                        candidates: candidates, siblings: unlinked)
+                                        candidates: candidates, siblings: unlinked, account: account,
+                                        etags: etags, validUntil: validUntil)
                 }
             }
             return nil
@@ -708,7 +785,8 @@ extension NativeProviderIndex {
     @discardableResult
     func restoreFolders(_ plan: FolderRepair, listed: [DAVEntry], endpoint: URL) throws -> Int {
         let parent = plan.listing.path
-        guard try key(plan.url, endpoint: endpoint).utf8.elementsEqual(parent.utf8) else { throw DAVFileError.stale }
+        guard account == plan.account,
+              try key(plan.url, endpoint: endpoint).utf8.elementsEqual(parent.utf8) else { throw DAVFileError.stale }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var byName = [Data: DAVEntry]()
@@ -721,20 +799,18 @@ extension NativeProviderIndex {
             else { throw DAVFileError.malformed }
             byName[Data(entry.name.utf8)] = entry
         }
-        guard plan.candidates.allSatisfy({ $0.created != nil }) else { throw DAVFileError.stale }
+        guard plan.missingCreationEvidenceCount == 0 else { throw DAVFileError.stale }
         let confirmed = plan.siblings.filter { byName[Data($0.name.utf8)]?.isDirectory == true }
         let updates = try (plan.candidates + confirmed).map { folder -> [String] in
             guard folder.parent == plan.listing.id.rawValue,
-                  var entry = byName[Data(folder.name.utf8)], entry.isDirectory else { throw DAVFileError.stale }
-            if let original = folder.created {
-                guard let current = entry.createdAt, abs(original.timeIntervalSince(current)) < 1
-                else { throw DAVFileError.stale }
-            }
+                  var entry = byName[Data(folder.name.utf8)], entry.isDirectory,
+                  let original = folder.created, entry.createdAt == original else { throw DAVFileError.stale }
+            if let validator = plan.etags[folder.id], entry.etag != validator { throw DAVFileError.stale }
             entry.directoryGeneration = UUID()
             return [String(decoding: try encoder.encode(entry), as: UTF8.self), folder.id, parent + "/" + folder.name]
         }
         return try database { db in
-            guard try stillCurrent(db, plan.listing) else { throw DAVFileError.stale }
+            guard Date() < plan.validUntil, try stillCurrent(db, plan.listing) else { throw DAVFileError.stale }
             for params in updates {
                 try Task.checkCancellation()
                 _ = try rows(db, "UPDATE nodes SET entry=? WHERE id=? AND path=? AND entry=''", params)

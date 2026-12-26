@@ -12,13 +12,13 @@ final class FinderPinWindow: NSObject, NSWindowDelegate {
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
         let account = cloud.savedConnectionID
-        window.title = "保留到指定日期"
+        window.title = tr("保留到指定日期")
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: PinDateForm(load: {
-            guard let account, cloud.savedConnectionID == account else { throw CloudFailure("请先连接所选项目所属的账号。") }
+            guard let account, cloud.savedConnectionID == account else { throw CloudFailure(tr("请先连接所选项目所属的账号。")) }
             return try await NativeProviderHost.pinSelection(account: account, ticket: ticket)
         }, apply: { date in
-            guard let account, cloud.savedConnectionID == account else { throw CloudFailure("账号已切换。请在访达重新选择项目。") }
+            guard let account, cloud.savedConnectionID == account else { throw CloudFailure(tr("账号已切换。请在访达重新选择项目。")) }
             try await NativeProviderHost.setDeadline(account: account, ticket: ticket, until: date)
         }, close: { [weak self] in self?.window.close() }))
         window.delegate = self
@@ -42,18 +42,18 @@ private struct PinDateForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let selection {
-                Text(selection.count == 1 ? selection.firstName : "已选 \(selection.count) 项").font(.headline).lineLimit(1)
+                Text(selection.count == 1 ? selection.firstName : tr("已选 \(selection.count) 项")).font(.headline).lineLimit(1)
             } else if error.isEmpty { ProgressView().controlSize(.small) }
-            DatePicker("离线保留至", selection: $date, in: Calendar.current.startOfDay(for: Date())..., displayedComponents: .date)
-            Text("所选文件和文件夹将保留至该日结束，之后恢复原有保留策略。")
+            DatePicker(tr("离线保留至"), selection: $date, in: Calendar.current.startOfDay(for: Date())..., displayedComponents: .date)
+            Text(tr("所选文件和文件夹将保留至该日结束，之后恢复原有保留策略。"))
                 .font(.callout).foregroundStyle(.secondary)
             if !error.isEmpty { Text(error).foregroundStyle(.orange).font(.caption) }
             Spacer()
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
-                Button(busy || !error.isEmpty ? "关闭" : "取消", action: close)
-                Button("确认保留") {
+                Button(busy || !error.isEmpty ? tr("关闭") : tr("取消"), action: close)
+                Button(tr("确认保留")) {
                     guard let end = Calendar.current.dateInterval(of: .day, for: date)?.end else { return }
                     busy = true
                     Task {

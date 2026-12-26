@@ -1,5 +1,9 @@
 # KCloud+ 0.2.0 验收记录
 
+> Historical notes · [Current guide](../../README.md) · [Version history](../../CHANGELOG.md)
+>
+> 早期测试与调研记录，产品名称和版本号按原记录保留。
+
 2026 年 11 月 23 日在 Apple Silicon Mac、macOS 27.2.1 上验证。线上操作仅使用临时授权，在本次新建的独立目录内执行。未读取用户其他目录的文件内容。
 
 | 用户关心的行为 | 实际观察 |

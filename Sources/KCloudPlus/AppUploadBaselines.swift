@@ -25,7 +25,7 @@ struct AppUploadBaselines {
         return try body(db)
     }
 
-    private var storageError: CloudFailure { CloudFailure("无法访问本机的上传指纹记录。") }
+    private var storageError: CloudFailure { CloudFailure(tr("无法访问本机的上传指纹记录。")) }
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     func save(_ proof: UploadFingerprint, remote: URL, account: String, at date: Date = Date()) throws {

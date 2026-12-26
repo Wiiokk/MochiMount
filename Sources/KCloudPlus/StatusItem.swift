@@ -53,9 +53,9 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 folderWindow.present()
                 Task {
                     do {
-                        guard let account = cloud.savedConnectionID else { throw CloudFailure("请先连接云盘。") }
+                        guard let account = cloud.savedConnectionID else { throw CloudFailure(tr("请先连接云盘。")) }
                         let target = try await NativeProviderHost.verificationTarget(account: account, ticket: token)
-                        guard account == cloud.savedConnectionID, target.purpose == purpose else { throw CloudFailure("请在访达重新选择文件夹操作。") }
+                        guard account == cloud.savedConnectionID, target.purpose == purpose else { throw CloudFailure(tr("请在访达重新选择文件夹操作。")) }
                         if purpose == "watchfolder" { try await folderTools.addWatch(target.remote) }
                         else { folderTools.count(target.remote) }
                     } catch { folderTools.showError(error) }
@@ -165,7 +165,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         let original = Set(workspace.unsettled.map(\.id))
         exitWait?.cancel()
         exitWait = Task {
-            let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "等待已知传输完成后退出 MochiMount")
+            let awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: tr("等待已知传输完成后退出 MochiMount"))
             defer { ProcessInfo.processInfo.endActivity(awake); NetworkPolicy.shared.finishing = false }
             var quiet = 0
             var expected = original
@@ -181,6 +181,13 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                 quiet += 1
                 if quiet == 1 { workspace.refreshFinderActivity() }
                 guard quiet >= 6 else { continue }
+                let idle = await workspace.confirmFinderIdle()
+                guard !Task.isCancelled, NetworkPolicy.shared.finishing, cloud.savedConnectionID == key else { return }
+                if workspace.hasWorkPreventingDetach { quiet = 0; continue }
+                guard idle, workspace.recordProblem.isEmpty else {
+                    show("issues")
+                    return
+                }
                 // A disappeared row, failed transfer or disconnected provider isn't a success.
                 let finished = Set(workspace.jobs.filter { $0.state == .succeeded && !$0.needsFileReview }.map(\.id))
                 guard workspace.persistenceProblem.isEmpty, workspace.safetyReason == nil,
@@ -209,10 +216,10 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
             workspace.attemptSave()
             if !workspace.persistenceProblem.isEmpty {
                 let a = NSAlert()
-                a.messageText = "传输队列尚未保存"
-                a.informativeText = workspace.persistenceProblem + " 若立即退出，未保存的任务可能丢失。"
-                a.addButton(withTitle: "返回检查")
-                a.addButton(withTitle: "仍然退出").hasDestructiveAction = true
+                a.messageText = tr("传输队列尚未保存")
+                a.informativeText = workspace.persistenceProblem + tr(" 若立即退出，未保存的任务可能丢失。")
+                a.addButton(withTitle: tr("返回检查"))
+                a.addButton(withTitle: tr("仍然退出")).hasDestructiveAction = true
                 if a.runModal() != .alertSecondButtonReturn { show("transfers"); return .terminateCancel }
                 return .terminateNow
             }
@@ -227,30 +234,40 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         let active = workspace.unsettled
         let waiting = active.filter(\.awaitingReceipt).count
         let remaining = active.compactMap(\.estimatedSecondsRemaining).max().flatMap(TransferReadout.eta)
-        alert.messageText = "仍有任务正在处理"
-        alert.informativeText = "已知传输 \(active.count) 项，等待确认 \(waiting) 项，核对中 \(workspace.checkingUploadIDs.count) 项。" +
-            (remaining.map { "当前最长预计剩余 " + $0 + "。" } ?? "") +
-            "访达只统计已上报项目。等待退出时保持唤醒，最多一小时。保留退出后，应用上传可在下次启动时恢复，下载可手动继续。"
-        if BackupCenter.shared.busy { alert.informativeText += " 备份正在运行，退出会中止本轮未完成的备份。" }
+        alert.messageText = tr("仍有任务正在处理")
+        alert.informativeText = tr("已知传输 \(active.count) 项，等待确认 \(waiting) 项，核对中 \(workspace.checkingUploadIDs.count) 项。") +
+            (remaining.map { tr("当前最长预计剩余 ") + $0 + tr("。") } ?? "") +
+            tr("访达只统计已上报项目。等待退出时保持唤醒，最多一小时。保留退出后，应用上传可在下次启动时恢复，下载可手动继续。")
+        if BackupCenter.shared.busy { alert.informativeText += tr(" 备份正在运行，退出会中止本轮未完成的备份。") }
         if DropPreflightPresenter.hasActiveDelivery {
-            alert.informativeText += " 直接退出会停止后续投递，并完成已开始的提交。"
+            alert.informativeText += tr(" 直接退出会停止后续投递，并完成已开始的提交。")
         }
-        alert.addButton(withTitle: "继续使用").keyEquivalent = "\r"
-        alert.addButton(withTitle: "保留任务并退出")
-        alert.addButton(withTitle: "查看传输队列")
-        if !active.isEmpty { alert.addButton(withTitle: "完成后自动退出") }
-        if workspace.hasManagedWork { alert.addButton(withTitle: "取消应用传输并退出").hasDestructiveAction = true }
+        // A translated button title must never determine whether work is discarded.
+        enum QuitAction { case stay, preserve, review, wait, cancelManaged }
+        var actions = [QuitAction]()
+        func add(_ action: QuitAction, _ title: String) -> NSButton {
+            actions.append(action)
+            return alert.addButton(withTitle: title)
+        }
+        add(.stay, tr("继续使用")).keyEquivalent = "\r"
+        _ = add(.preserve, tr("保留任务并退出"))
+        _ = add(.review, tr("查看传输队列"))
+        if !active.isEmpty { _ = add(.wait, tr("完成后自动退出")) }
+        if workspace.hasManagedWork { add(.cancelManaged, tr("取消应用传输并退出")).hasDestructiveAction = true }
         let choice = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        guard alert.buttons.indices.contains(choice) else { return .terminateCancel }
-        let name = alert.buttons[choice].title
-        if name == "完成后自动退出" { waitToFinish(); return .terminateCancel }
-        if name == "查看传输队列" { show("transfers"); return .terminateCancel }
-        guard name == "保留任务并退出" || name == "取消应用传输并退出" else { return .terminateCancel }
+        guard actions.indices.contains(choice) else { return .terminateCancel }
+        let action = actions[choice]
+        switch action {
+        case .stay: return .terminateCancel
+        case .wait: waitToFinish(); return .terminateCancel
+        case .review: show("transfers"); return .terminateCancel
+        case .preserve, .cancelManaged: break
+        }
         cancellingForQuit = true
         Task {
             await BackupCenter.shared.stopForQuit()
             async let dropFinished: Void = DropPreflightPresenter.stopForQuit()
-            await workspace.prepareManagedForQuit(keepingUploads: name == "保留任务并退出")
+            await workspace.prepareManagedForQuit(keepingUploads: action == .preserve)
             await dropFinished
             let safe = workspace.persistenceProblem.isEmpty
             if !safe {
@@ -318,7 +335,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     private var updateScheduled = false
     private let menu = NSMenu(title: "MochiMount")
     private lazy var menuUpload = MenuUploadController(cloud: cloud, workspace: workspace)
-    private let volumeSummary = NSMenuItem.sectionHeader(title: "123云盘")
+    private let volumeSummary = NSMenuItem.sectionHeader(title: tr("123云盘"))
     private let finder = NSMenuItem()
     private let health = NSMenuItem()
     private let connection = NSMenuItem()
@@ -371,6 +388,12 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         cloud.objectWillChange.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$jobs.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         workspace.$syncIssues.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$finderQueue.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$recordProblem.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$persistenceProblem.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$finderStatusStale.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$safetyChecked.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
+        workspace.$lastSafetyEnabled.dropFirst().sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &observations)
         render()
     }
 
@@ -429,25 +452,25 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(volumeSummary)
         volumeSummary.isEnabled = false
-        add(finder, "在访达中打开「123云盘」", #selector(openFinder))
+        add(finder, tr("在访达中打开「123云盘」"), #selector(openFinder))
         finder.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         menu.addItem(menuUpload.menuItem)
-        add(NSMenuItem(), "我的云盘", #selector(openOverview))
-        add(NSMenuItem(), "搜索云盘…", #selector(openSearch))
-        add(transfers, "传输队列", #selector(openTransfers))
+        add(NSMenuItem(), tr("我的云盘"), #selector(openOverview))
+        add(NSMenuItem(), tr("搜索云盘…"), #selector(openSearch))
+        add(transfers, tr("传输队列"), #selector(openTransfers))
         transfers.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil)
-        add(NSMenuItem(), "本机存储", #selector(openStorage))
-        add(NSMenuItem(), "最近删除", #selector(openTrash))
-        add(watchMenu, "文件夹动态", #selector(openFolderActivity))
-        add(issues, "同步问题", #selector(openIssues))
+        add(NSMenuItem(), tr("本机存储"), #selector(openStorage))
+        add(NSMenuItem(), tr("最近删除"), #selector(openTrash))
+        add(watchMenu, tr("文件夹动态"), #selector(openFolderActivity))
+        add(issues, tr("同步问题"), #selector(openIssues))
         menu.addItem(.separator())
         menu.addItem(health)
         health.isEnabled = false
-        add(connection, "连接管理…", #selector(openConnection))
-        add(NSMenuItem(), "偏好设置…", #selector(openSettings))
+        add(connection, tr("连接管理…"), #selector(openConnection))
+        add(NSMenuItem(), tr("偏好设置…"), #selector(openSettings))
         menu.addItem(.separator())
         let quit = NSMenuItem()
-        add(quit, "退出 MochiMount", #selector(quitApp))
+        add(quit, tr("退出 MochiMount"), #selector(quitApp))
         quit.keyEquivalent = "q"
         quit.keyEquivalentModifierMask = .command
     }
@@ -461,7 +484,7 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
 
     private func render() {
         guard let button = item?.button else { return }
-        connection.title = cloud.authorizationFailureDate == nil ? "连接管理…" : "重新连接 123 云盘…"
+        connection.title = cloud.authorizationFailureDate == nil ? tr("连接管理…") : tr("重新连接 123 云盘…")
         let running = workspace.jobs.filter { $0.state == .running }
         let count = running.count
         let privacy = NetworkPolicy.shared.privateMenu
@@ -470,9 +493,9 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         watchMenu.isHidden = privacy || folderTools.watches.isEmpty
         let problems = workspace.activeIssueCount
         let state: String
-        if cloud.nativeFinderEnabled { state = "123云盘 · 已启用" }
-        else if cloud.nativeFinderRegistered { state = "123云盘 · 等待访达启用" }
-        else { state = cloud.isConfigured ? "123云盘 · 未启用" : "123云盘 · 待配置" }
+        if cloud.nativeFinderEnabled { state = tr("123云盘 · 已启用") }
+        else if cloud.nativeFinderRegistered { state = tr("123云盘 · 等待访达启用") }
+        else { state = cloud.isConfigured ? tr("123云盘 · 未启用") : tr("123云盘 · 待配置") }
         let payloads = running.filter(\.transfersBytes)
         let uploads = payloads.filter(\.isUpload).count
         let downloads = payloads.count - uploads
@@ -481,9 +504,9 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
         if count > 0 {
             let direction = uploads == 0 ? "↓" : (downloads == 0 ? "↑" : "↕")
             if payloads.isEmpty {
-                title = "同步 \(count)"
+                title = tr("同步 \(count)")
             } else if payloads.allSatisfy(\.awaitingReceipt) {
-                title = running.contains { $0.stage.contains("回读") } ? "核验" : "待确认"
+                title = payloads.contains(where: \.readingBack) ? tr("核验") : tr("待确认")
             } else if let progress = workspace.currentProgress, progress.isFinite {
                 let percent = min(99, Int((min(1, max(0, progress)) * 100).rounded(.down)))
                 title = "\(direction) \(percent)%"
@@ -491,7 +514,9 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
                 title = "\(direction)\(count)"
             }
         } else if !queued.isEmpty {
-            title = "等待 \(queued.count)"
+            title = tr("等待 \(queued.count)")
+        } else if workspace.queueNeedsAttention {
+            title = tr("! 检查")
         } else if problems > 0 {
             title = "! \(problems)"
         }
@@ -502,21 +527,23 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
             button.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
             item?.length = title.isEmpty ? NSStatusItem.variableLength : 92
         }
-        let counts = [uploads > 0 ? "\(uploads) 个上传" : nil, downloads > 0 ? "\(downloads) 个下载" : nil,
-                      changes > 0 ? "\(changes) 项文件操作" : nil]
-            .compactMap { $0 }.joined(separator: "、")
-        var label = count == 0 ? "MochiMount · \(state)" : "MochiMount · \(counts)进行中 · \(title)"
-        if problems > 0 { label += " · \(problems) 项同步问题待处理" }
+        let counts = [uploads > 0 ? tr("\(uploads) 个上传") : nil, downloads > 0 ? tr("\(downloads) 个下载") : nil,
+                      changes > 0 ? tr("\(changes) 项文件操作") : nil]
+            .compactMap { $0 }.joined(separator: tr("、"))
+        var label = count == 0 ? tr("MochiMount · \(state)") : tr("MochiMount · \(counts)进行中 · \(title)")
+        if problems > 0 { label += tr(" · \(problems) 项同步问题待处理") }
+        if workspace.queueNeedsAttention || workspace.finderQueue.report != nil { label += tr(" · ") + workspace.queueSummary }
         button.toolTip = label
         button.setAccessibilityLabel(label)
 
         volumeSummary.title = state
-        transfers.title = count == 0 ? "传输队列" : "传输队列（\(count) 项进行中）"
-        issues.title = problems == 0 ? "同步问题" : "同步问题（\(problems) 项）"
-        issues.image = problems == 0 ? nil : NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "有同步问题")
+        transfers.title = count == 0 ? tr("传输队列") : tr("传输队列（\(count) 项进行中）")
+        issues.title = problems == 0 ? tr("同步问题") : tr("同步问题（\(problems) 项）")
+        if workspace.queueNeedsAttention { issues.title = tr("同步问题 · 需要检查") }
+        issues.image = problems == 0 && !workspace.queueNeedsAttention ? nil : NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: tr("有同步问题"))
         health.isHidden = !cloud.isMounted && cloud.nextRecoveryAt == nil
         health.title = cloud.connectionHealth.title
-        finder.title = cloud.nativeFinderEnabled ? "在访达中打开「123云盘」" : "前往访达完成启用"
+        finder.title = cloud.nativeFinderEnabled ? tr("在访达中打开「123云盘」") : tr("前往访达完成启用")
         finder.isHidden = !cloud.isMounted
     }
 
@@ -532,17 +559,17 @@ final class CloudStatusItem: NSObject, NSMenuDelegate {
     }
 
     private func refreshWatchMenu() {
-        let submenu = NSMenu(title: "文件夹动态")
-        let manage = submenu.addItem(withTitle: "查看与管理关注的文件夹…", action: #selector(openFolderActivity), keyEquivalent: "")
+        let submenu = NSMenu(title: tr("文件夹动态"))
+        let manage = submenu.addItem(withTitle: tr("查看与管理关注的文件夹…"), action: #selector(openFolderActivity), keyEquivalent: "")
         manage.target = self
         if let account = cloud.savedConnectionID, !folderTools.changes.isEmpty {
             submenu.addItem(.separator())
             for change in folderTools.changes.prefix(5) {
-                let label = change.kind + " · " + change.url.lastPathComponent
+                let label = change.kind + tr(" · ") + change.url.lastPathComponent
                 let row = submenu.addItem(withTitle: label, action: #selector(revealWatchedLocation(_:)), keyEquivalent: "")
                 row.target = self
-                row.representedObject = WatchedLocation(account: account, url: change.kind == "移出" ? change.url.deletingLastPathComponent() : change.url)
-                row.toolTip = change.date.formatted() + " · 在访达定位"
+                row.representedObject = WatchedLocation(account: account, url: change.kind == tr("移出") ? change.url.deletingLastPathComponent() : change.url)
+                row.toolTip = change.date.formatted() + tr(" · 在访达定位")
             }
         }
         watchMenu.submenu = submenu

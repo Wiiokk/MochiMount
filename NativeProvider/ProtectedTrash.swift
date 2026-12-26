@@ -9,23 +9,23 @@ struct ProtectedTrash {
         case busy, reserved, displaced, retry, changed, expired, noEntry, parent, occupied, storage, invalidBackup, incompatible, tooLarge
         var errorDescription: String? {
             switch self {
-            case .safety: return "访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。"
-            case .pendingTreeReview: return "另一个文件夹的删除仍待复核。当前文件夹已保留，其他同步可以继续。请先在“最近删除”中查看保护记录。"
-            case .foreign: return "导入的副本由原 Mac 管理，请在原 Mac 调整期限或锁定状态。"
-            case .invalidReview: return "待复核的操作已变更，请刷新后重新确认。"
-            case .invalidBackup: return "恢复记录无效，或与当前账号和授权目录不匹配。"
-            case .incompatible: return "这台 Mac 已在使用其他恢复区。为保留两边的记录，未合并。"
-            case .tooLarge: return "记录量超过导入上限。请先处理已到期的项目。"
-            case .busy: return "删除保护正在处理另一项操作，请稍后重试。"
-            case .reserved: return "这是 MochiMount 的恢复目录，请在“最近删除”中恢复文件。"
-            case .displaced: return "云端恢复目录缺少本机的归属标记。请在应用文件浏览器核对该目录，现有内容已保留。"
-            case .retry: return "云端尚未确认这次移动。请刷新“最近删除”后重试。"
-            case .changed: return "恢复副本已发生变化。云端内容已保留，请在应用文件浏览器中核对恢复目录。"
-            case .expired: return "已超过恢复期限。"
-            case .noEntry: return "这条删除记录已处理。"
-            case .parent: return "原目录已移除。请先重建原目录，再点按恢复。"
-            case .occupied: return "原位置已有同名项目。请先移走或改名，再重试恢复。"
-            case .storage: return "无法读取或保存本机删除保护记录。"
+            case .safety: return tr("访达写入已暂停。请在 MochiMount 的“最近删除”中复核异常操作，原件仍保留。")
+            case .pendingTreeReview: return tr("另一个文件夹的删除仍待复核。当前文件夹已保留，其他同步可以继续。请先在“最近删除”中查看保护记录。")
+            case .foreign: return tr("导入的副本由原 Mac 管理，请在原 Mac 调整期限或锁定状态。")
+            case .invalidReview: return tr("待复核的操作已变更，请刷新后重新确认。")
+            case .invalidBackup: return tr("恢复记录无效，或与当前账号和授权目录不匹配。")
+            case .incompatible: return tr("这台 Mac 已在使用其他恢复区。为保留两边的记录，未合并。")
+            case .tooLarge: return tr("记录量超过导入上限。请先处理已到期的项目。")
+            case .busy: return tr("删除保护正在处理另一项操作，请稍后重试。")
+            case .reserved: return tr("这是 MochiMount 的恢复目录，请在“最近删除”中恢复文件。")
+            case .displaced: return tr("云端恢复目录缺少本机的归属标记。请在应用文件浏览器核对该目录，现有内容已保留。")
+            case .retry: return tr("云端尚未确认这次移动。请刷新“最近删除”后重试。")
+            case .changed: return tr("恢复副本已发生变化。云端内容已保留，请在应用文件浏览器中核对恢复目录。")
+            case .expired: return tr("已超过恢复期限。")
+            case .noEntry: return tr("这条删除记录已处理。")
+            case .parent: return tr("原目录已移除。请先重建原目录，再点按恢复。")
+            case .occupied: return tr("原位置已有同名项目。请先移走或改名，再重试恢复。")
+            case .storage: return tr("无法读取或保存本机删除保护记录。")
             }
         }
     }
@@ -386,8 +386,8 @@ struct ProtectedTrash {
         let file = progressFile
         let fingerprint = try await ProviderDAVWrites.fingerprint(entry, credentials) { read, expected in
             if let progress = deletionProgress {
-                let stage = progress.completedUnitCount >= progress.totalUnitCount / 2 ? "校验恢复副本" : "核对原件"
-                progress.localizedAdditionalDescription = stage + " · " + ByteCountFormatter.string(fromByteCount: read, countStyle: .file)
+                let stage = progress.completedUnitCount >= progress.totalUnitCount / 2 ? tr("校验恢复副本") : tr("核对原件")
+                progress.localizedAdditionalDescription = stage + tr(" · ") + ByteCountFormatter.string(fromByteCount: read, countStyle: .file)
                 if progress.totalUnitCount == 1000, let expected, expected > 0 {
                     let position: Int64 = progress.completedUnitCount >= 500 ? 500 : 0
                     let fraction = min(1, Double(read) / Double(expected))
@@ -467,7 +467,7 @@ struct ProtectedTrash {
             guard prior != nil || journal.rules.protects(path, directory: entry.isDirectory) else { return false }
             if let prior, journal.receipts[prior].phase != .moving { return true }
             if prior == nil && entry.isDirectory && !recursive { try await requireEmpty(entry) }
-            deletionProgress?.localizedDescription = "正在保护删除的项目"
+            deletionProgress?.localizedDescription = tr("正在保护删除的项目")
             deletionProgress?.totalUnitCount = entry.isDirectory ? 2 : 1000
             try await ensureVault(&journal)
             let i: Int
@@ -573,12 +573,12 @@ struct ProtectedTrash {
                         if !retained { continue }
                     }
                 }
-                if detail != nil { detail = (detail ?? "") + " 云端目录：" + journal.vault }
+                if detail != nil { detail = (detail ?? "") + tr(" 云端目录：") + journal.vault }
                 if r.expires <= now, detail == nil {
-                    if r.managedElsewhere == true { detail = "副本已到期，清理由原 Mac 管理。" }
-                    else if r.phase == .awaitingDeletion { detail = "已请求清理，正在等待云端确认。不会重复删除。" }
-                    else if let error = r.lastCleanupError { detail = "上次清理未完成。\(error) 将在后续维护时重试。" }
-                    else { detail = "已到期，等待云端清理。" }
+                    if r.managedElsewhere == true { detail = tr("副本已到期，清理由原 Mac 管理。") }
+                    else if r.phase == .awaitingDeletion { detail = tr("已请求清理，正在等待云端确认。不会重复删除。") }
+                    else if let error = r.lastCleanupError { detail = tr("上次清理未完成。\(error) 将在后续维护时重试。") }
+                    else { detail = tr("已到期，等待云端清理。") }
                 }
                 items.append(.init(id: r.id, path: r.path, directory: r.source.isDirectory, deleted: r.deleted, expires: r.expires,
                                    ready: r.phase == .saved && r.expires > now, detail: detail, bytes: r.storedBytes ?? (r.source.isDirectory ? nil : r.source.size),
@@ -748,7 +748,7 @@ struct ProtectedTrash {
         for number in (isVersion ? 1 : 0)...100 {
             var leaf = name
             if number > 0 {
-                let tag = isVersion ? "历史版本" : "恢复"
+                let tag = isVersion ? tr("历史版本") : tr("恢复")
                 let suffix = "（" + tag + (number == 1 ? "" : " \(number)") + "）" + (ext.isEmpty ? "" : "." + ext)
                 while !stem.isEmpty && (stem + suffix).utf8.count > 245 { stem.removeLast() }
                 guard !stem.isEmpty else { throw DAVFileError.invalidName }

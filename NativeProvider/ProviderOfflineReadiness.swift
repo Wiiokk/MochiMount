@@ -86,7 +86,7 @@ enum OfflineTree {
         for pin in pins {
             try Task.checkCancellation()
             let known = try index.cachedEntry(for: .init(pin.identifier))
-            folders.append(FinderOfflineFolder(id: pin.identifier, name: known?.entry.name ?? pin.name ?? "保留项目",
+            folders.append(FinderOfflineFolder(id: pin.identifier, name: known?.entry.name ?? pin.name ?? tr("保留项目"),
                 keepUntil: pin.pinned ? nil : pin.keepUntil, singleFile: (known?.entry.isDirectory ?? pin.isDirectory) == false,
                 localOnly: localOnly))
         }
@@ -143,20 +143,20 @@ enum OfflineTree {
                             try inventory.save(snapshot)
                             folders[offset].manifestDate = snapshot.checkedAt
                         } catch is CancellationError { throw CancellationError() }
-                        catch { folders[offset].inventoryWarning = "未保存本次清单，下次离线检查可能使用较早的记录。" }
+                        catch { folders[offset].inventoryWarning = tr("未保存本次清单，下次离线检查可能使用较早的记录。") }
                     } else if let cached = try? await local(initial, inventory: inventory, index: index, manager: manager, transfers: latest) {
                         folders[offset] = cached
-                        folders[offset].inventoryWarning = "云端目录读取不完整，已改用上次清单。"
+                        folders[offset].inventoryWarning = tr("云端目录读取不完整，已改用上次清单。")
                     }
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {
                 if !localOnly, let cached = try? await local(initial, inventory: inventory, index: index, manager: manager, transfers: latest) {
                     folders[offset] = cached
-                    folders[offset].inventoryWarning = "无法连接或核对云端，已改用上次清单。"
+                    folders[offset].inventoryWarning = tr("无法连接或核对云端，已改用上次清单。")
                 } else {
                     folders[offset].unreadDirectories += 1
-                    let detail = localOnly ? "没有可用的本机清单，联网后请点「联网检查」。" : error.localizedDescription
+                    let detail = localOnly ? tr("没有可用的本机清单，联网后请点「联网检查」。") : error.localizedDescription
                     folders[offset].detail(id: id.rawValue, path: initial.name, message: detail, retry: false, problem: true)
                 }
             }
@@ -176,13 +176,13 @@ enum OfflineTree {
     }
 
     static func observe(_ node: Node, manager: NSFileProviderManager, latest: [String: Transfer]) async throws -> Pending? {
-        guard let id = node.id else { return ("等待访达识别此项目，可在上级文件夹查看。", false, false) }
+        guard let id = node.id else { return (tr("等待访达识别此项目，可在上级文件夹查看。"), false, false) }
         if try await onDisk(node, id: id, visibleURL: manager.getUserVisibleURL(for:)) { return nil }
-        if node.entry.isDirectory { return ("等待访达保留目录", true, false) }
+        if node.entry.isDirectory { return (tr("等待访达保留目录"), true, false) }
         let transfer = latest[id.rawValue]
         let failed = transfer?.state == "failed" && transfer?.resolvedBy == nil
-        let message = failed ? (transfer?.message ?? "下载失败") :
-            (transfer?.state == "running" ? "正在下载" : "等待访达下载")
+        let message = failed ? (transfer?.message ?? tr("下载失败")) :
+            (transfer?.state == "running" ? tr("正在下载") : tr("等待访达下载"))
         return (message, transfer?.state != "running", failed)
     }
 
@@ -217,10 +217,10 @@ enum OfflineTree {
                 guard visible.standardizedFileURL.pathComponents == base.pathComponents + item.relative.split(separator: "/").map(String.init)
                 else { throw DAVFileError.stale }
                 if try await onDisk(node, id: child, visibleURL: { _ in visible }) { pending = nil }
-                else if transfers[child.rawValue]?.state == "running" { pending = ("正在下载", false, false) }
-                else { pending = ("本机缺少副本或大小与清单不一致", true, false) }
+                else if transfers[child.rawValue]?.state == "running" { pending = (tr("正在下载"), false, false) }
+                else { pending = (tr("本机缺少副本或大小与清单不一致"), true, false) }
             } catch is CancellationError { throw CancellationError() }
-            catch { pending = child == nil ? ("等待访达识别，打开父目录后再检查。", false, false) : ("项目位置有变化，请联网重新检查。", false, true) }
+            catch { pending = child == nil ? (tr("等待访达识别，打开父目录后再检查。"), false, false) : (tr("项目位置有变化，请联网重新检查。"), false, true) }
             if item.directory { if pending != nil { result.waitingDirectories += 1 } }
             else { result.file(bytes: item.size, available: pending == nil) }
             if let pending {

@@ -107,14 +107,14 @@ struct OpenCapacity: Equatable, Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .otherProvider: return "此项查询仅适用于 123 云盘官方 WebDAV 地址。"
-            case .invalidToken: return "请输入有效的开放平台 access token。"
-            case .unauthorized: return "开放平台拒绝访问，请核对独立 access token 是否有效以及应用授权。"
-            case .redirect: return "容量接口请求发生重定向，查询已停止。"
-            case .invalidResponse: return "开放平台未返回可识别的账号容量数据。"
-            case .accountMismatch: return "无法确认开放平台账号与当前 WebDAV 账号相同，容量未载入。"
-            case .http(let code): return "开放平台请求失败（HTTP \(code)）。"
-            case .service(let code): return "开放平台未完成查询（业务代码 \(code)）。请核对 token 及其授权。"
+            case .otherProvider: return tr("此项查询仅适用于 123 云盘官方 WebDAV 地址。")
+            case .invalidToken: return tr("请输入有效的开放平台 access token。")
+            case .unauthorized: return tr("开放平台拒绝访问，请核对独立 access token 是否有效以及应用授权。")
+            case .redirect: return tr("容量接口请求发生重定向，查询已停止。")
+            case .invalidResponse: return tr("开放平台未返回可识别的账号容量数据。")
+            case .accountMismatch: return tr("无法确认开放平台账号与当前 WebDAV 账号相同，容量未载入。")
+            case .http(let code): return tr("开放平台请求失败（HTTP \(code)）。")
+            case .service(let code): return tr("开放平台未完成查询（业务代码 \(code)）。请核对 token 及其授权。")
             }
         }
     }

@@ -28,8 +28,8 @@ struct BackupRule: Codable, Identifiable {
     var lastAttempt: Date?
     var failure: String?
     var archive: String { BackupEngine.archiveName(sourceName, id: id) }
-    var location: String { (["123云盘"] + target + [archive]).joined(separator: " › ") }
-    var frequency: String { schedule == .daily ? String(format: "每日 %02d:00", hour) : schedule.rawValue }
+    var location: String { ([tr("123云盘")] + target + [archive]).joined(separator: " › ") }
+    var frequency: String { schedule == .daily ? String(format: tr("每日 %02d:00"), hour) : MochiLanguage.label(schedule.rawValue) }
 
     /// A security bookmark may resolve by path after a disk has been swapped.
     /// The authorized directory itself must still be the one the user picked.
@@ -45,7 +45,7 @@ struct BackupRule: Codable, Identifiable {
     }
     func verifyIdentity(_ source: URL) throws {
         if let identity, try identity != SourceID(source) {
-            throw CloudFailure("原件目录或所在磁盘已更换。为保护隐私，请为新目录建立独立的备份计划。")
+            throw CloudFailure(tr("原件目录或所在磁盘已更换。为保护隐私，请为新目录建立独立的备份计划。"))
         }
     }
 
@@ -74,13 +74,13 @@ struct BackupRule: Codable, Identifiable {
     @Published var notice = ""
     var busy: Bool { running != nil }
     func overview(for account: String?) -> (message: String, warning: Bool, active: Bool) {
-        if !storageIssue.isEmpty { return ("无法读取计划", true, false) }
+        if !storageIssue.isEmpty { return (tr("无法读取计划"), true, false) }
         let current = rules.filter { $0.account == account }
-        if current.contains(where: { $0.id == running }) { return ("正在备份", false, true) }
+        if current.contains(where: { $0.id == running }) { return (tr("正在备份"), false, true) }
         let failed = current.filter { $0.failure != nil }.count
-        if failed > 0 { return ("\(failed) 项需检查", true, false) }
-        if current.isEmpty { return ("尚未设置", false, false) }
-        return ("已启用 \(current.filter(\.enabled).count) / \(current.count) 项", false, false)
+        if failed > 0 { return (tr("\(failed) 项需检查"), true, false) }
+        if current.isEmpty { return (tr("尚未设置"), false, false) }
+        return (tr("已启用 \(current.filter(\.enabled).count) / \(current.count) 项"), false, false)
     }
     private var task: Task<Void, Never>?
     private let directory: URL
@@ -97,7 +97,7 @@ struct BackupRule: Codable, Identifiable {
             let loaded = try store.load()
             rules = loaded.rules
             notice = loaded.notice
-        } catch { storageIssue = "备份计划无法安全读取或保存，已暂停任务。请检查本机磁盘空间与文件权限。" }
+        } catch { storageIssue = tr("备份计划无法安全读取或保存，已暂停任务。请检查本机磁盘空间与文件权限。") }
         mounted = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)
             .receive(on: RunLoop.main).sink { [weak self] note in
                 guard let self, let volume = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
@@ -128,7 +128,7 @@ struct BackupRule: Codable, Identifiable {
         guard storageIssue.isEmpty else { throw CloudFailure(storageIssue) }
         do { try store.save(next) }
         catch {
-            storageIssue = "备份计划保存失败，已暂停任务。请检查本机磁盘空间与权限后重新打开应用。"
+            storageIssue = tr("备份计划保存失败，已暂停任务。请检查本机磁盘空间与权限后重新打开应用。")
             throw CloudFailure(storageIssue)
         }
         rules = next
@@ -156,7 +156,7 @@ struct BackupRule: Codable, Identifiable {
             try persist(rules.filter { $0.id != rule.id })
             let local = journal(rule.id)
             if FileManager.default.fileExists(atPath: local.path) { try FileManager.default.removeItem(at: local) }
-            notice = "已移除本机计划，云端备份和原件均保留。"
+            notice = tr("已移除本机计划，云端备份和原件均保留。")
         } catch { notice = error.localizedDescription }
     }
     func selectSource() throws -> URL? {
@@ -164,19 +164,19 @@ struct BackupRule: Codable, Identifiable {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = false
-        panel.message = "仅选择需要备份的本机目录，应用会保存该目录的只读访问授权。"
-        panel.prompt = "选择原件"
+        panel.message = tr("仅选择需要备份的本机目录，应用会保存该目录的只读访问授权。")
+        panel.prompt = tr("选择原件")
         return panel.runModal() == .OK ? panel.url : nil
     }
     func selectTarget(_ workspace: WorkspaceModel) throws -> [String]? {
-        guard let root = workspace.deliveryRoot else { throw CloudFailure("请先启用访达位置。") }
+        guard let root = workspace.deliveryRoot else { throw CloudFailure(tr("请先启用访达位置。")) }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = false
         panel.directoryURL = root
-        panel.message = "请选择当前 123 云盘中的备份目标。每个计划会在这里创建独立文件夹。"
-        panel.prompt = "选择目标"
+        panel.message = tr("请选择当前 123 云盘中的备份目标。每个计划会在这里创建独立文件夹。")
+        panel.prompt = tr("选择目标")
         guard panel.runModal() == .OK, let folder = panel.url else { return nil }
         let path = try DropDestinations.components(of: folder, in: root)
         guard !BrowserSafety.possibleVault(path) else { throw DAVFileError.invalidPath }
@@ -185,25 +185,25 @@ struct BackupRule: Codable, Identifiable {
     func export(_ rule: BackupRule) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "备份索引.json"
-        panel.message = "包含各文件最近一次备份路径和 SHA-256，未标注核验时间的文件仍需复核。请妥善保管。"
+        panel.nameFieldStringValue = tr("备份索引.json")
+        panel.message = tr("包含各文件最近一次备份路径和 SHA-256，未标注核验时间的文件仍需复核。请妥善保管。")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let file = journal(rule.id)
         Task {
             do {
                 let data = try await Task.detached { try BackupEngine.export(file) }.value
                 try data.write(to: url, options: .atomic)
-                notice = "已导出索引，包含先前备份且已从本机移走的文件。"
-            } catch { notice = "无法导出索引。\(error.localizedDescription)" }
+                notice = tr("已导出索引，包含先前备份且已从本机移走的文件。")
+            } catch { notice = tr("无法导出索引。\(error.localizedDescription)") }
         }
     }
     func suspension(_ rule: BackupRule, workspace: WorkspaceModel) -> String? {
         let policy = NetworkPolicy.shared
-        if workspace.deliveryRoot == nil { return "等待启用访达位置" }
-        guard (try? workspace.dropEndpoint(account: rule.account)) != nil else { return "等待可写的云盘连接" }
-        if !policy.online { return "等待网络" }
-        if rule.unmetered && policy.expensive { return "等待非高成本网络" }
-        if rule.powered && !Self.onAC { return "等待接通电源" }
+        if workspace.deliveryRoot == nil { return tr("等待启用访达位置") }
+        guard (try? workspace.dropEndpoint(account: rule.account)) != nil else { return tr("等待可写的云盘连接") }
+        if !policy.online { return tr("等待网络") }
+        if rule.unmetered && policy.expensive { return tr("等待非高成本网络") }
+        if rule.powered && !Self.onAC { return tr("等待接通电源") }
         return nil
     }
     func tick(_ workspace: WorkspaceModel) {
@@ -237,7 +237,7 @@ struct BackupRule: Codable, Identifiable {
     private nonisolated static func checkProtection(_ rule: BackupRule) async throws {
         try Task.checkCancellation()
         let protection = try await NativeProviderHost.protectedTrash(account: rule.account, .init(action: .rules))
-        guard protection.globalWriteHold == nil else { throw CloudFailure("已暂停写入，请在「最近删除」中复核。") }
+        guard protection.globalWriteHold == nil else { throw CloudFailure(tr("已暂停写入，请在「最近删除」中复核。")) }
         if let reserved = protection.reservedDirectory, rule.target.first == reserved { throw DAVFileError.invalidPath }
     }
 
@@ -247,7 +247,7 @@ struct BackupRule: Codable, Identifiable {
         if let message = suspension(rule, workspace: workspace) { notice = message; return }
         guard let root = workspace.deliveryRoot else { return }
         running = rule.id
-        progress = "正在读取备份计划…"
+        progress = tr("正在读取备份计划…")
         notice = ""
         task = Task {
             defer { running = nil; progress = ""; task = nil }
@@ -256,14 +256,14 @@ struct BackupRule: Codable, Identifiable {
             let batch = UUID()
             do {
                 let src = try Self.resolve(rule)
-                guard src.startAccessingSecurityScopedResource() else { throw CloudFailure("请重新授权本机备份目录。") }
+                guard src.startAccessingSecurityScopedResource() else { throw CloudFailure(tr("请重新授权本机备份目录。")) }
                 defer { src.stopAccessingSecurityScopedResource() }
-                guard BackupEngine.valid(source: src, provider: root) else { throw CloudFailure("请选择云盘位置以外的本机文件夹。") }
+                guard BackupEngine.valid(source: src, provider: root) else { throw CloudFailure(tr("请选择云盘位置以外的本机文件夹。")) }
                 try rule.verifyIdentity(src)
                 try await workspace.validateDropDomain(account: rule.account, root: root)
                 let c = try workspace.dropCredentials(account: rule.account)
                 try await Self.checkProtection(rule)
-                progress = "正在检查变更和排除项…"
+                progress = tr("正在检查变更和排除项…")
                 let receipt = try await BackupEngine.run(source: src, target: rule.target, archive: rule.archive,
                     exclusions: BackupEngine.Exclude.parsed(rule.exclude), journal: journal(rule.id), credentials: c,
                     sourceIdentity: rule.identity, authorize: { [self] in
@@ -271,7 +271,7 @@ struct BackupRule: Codable, Identifiable {
                     }, beforeCommit: {
                         try await Self.checkProtection(rule)
                     }, announce: { [self] index, total, path in
-                        await MainActor.run { progress = "\(index) / \(total) · " + path }
+                        await MainActor.run { progress = tr("\(index) / \(total) · ") + path }
                     }, committed: { entry, proof in
                         try await workspace.recordFolderUpdate(entry, proof: proof, batch: batch, account: rule.account, verified: true)
                     })
@@ -283,14 +283,14 @@ struct BackupRule: Codable, Identifiable {
                     try? await NativeProviderHost.refresh(account: rule.account)
                 }
             } catch {
-                updated.failure = error is CancellationError ? "已停止，已完成的备份会保留。" : error.localizedDescription
+                updated.failure = error is CancellationError ? tr("已停止，已完成的备份会保留。") : error.localizedDescription
                 if error is CancellationError && !quitting && Task.isCancelled { updated.enabled = false }
             }
             var next = rules
             if let i = next.firstIndex(where: { $0.id == rule.id }) {
                 next[i] = updated
                 do { try persist(next) }
-                catch { storageIssue = "无法保存本次结果，已暂停自动备份。请检查磁盘空间后重新打开应用。" }
+                catch { storageIssue = tr("无法保存本次结果，已暂停自动备份。请检查磁盘空间后重新打开应用。") }
             }
         }
     }

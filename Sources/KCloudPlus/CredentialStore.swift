@@ -3,7 +3,7 @@ import Security
 
 enum MissingAppPassword: LocalizedError {
     case missing
-    var errorDescription: String? { "请到连接管理输入此账号的 123 应用密码。" }
+    var errorDescription: String? { tr("请到连接管理输入此账号的 123 应用密码。") }
 }
 
 enum ReconnectReason {
@@ -30,7 +30,7 @@ enum CredentialStore {
     }
 
     static func write(_ password: String, id: String) throws {
-        try QuietKeychain.save(Data(password.utf8), label: "MochiMount · WebDAV 应用密码", service: service, account: id)
+        try QuietKeychain.save(Data(password.utf8), label: tr("MochiMount · WebDAV 应用密码"), service: service, account: id)
     }
 
     static func remove(_ id: String) throws { try QuietKeychain.remove(service: service, account: id) }

@@ -18,19 +18,19 @@ struct UploadBatchSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Text("上传批次").font(.title2.weight(.semibold)).foregroundStyle(Workbench.ink)
+                Text(tr("上传批次")).font(.title2.weight(.semibold)).foregroundStyle(Workbench.ink)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 12)
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(MochiButtonStyle())
+                Button(tr("完成")) { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(MochiButtonStyle())
             }
             if let batch = current {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .top, spacing: 12) {
                         FileGlyph(name: batch.targetName, directory: true, side: 38)
                         VStack(alignment: .leading, spacing: 4) {
-                            Picker("批次", selection: $selection) {
+                            Picker(tr("批次"), selection: $selection) {
                                 ForEach(workspace.uploadBatches) { batch in
-                                    Text(batch.targetName + " · " + batch.began.formatted(date: .abbreviated, time: .shortened))
+                                    Text(batch.targetName + tr(" · ") + batch.began.formatted(date: .abbreviated, time: .shortened))
                                         .lineLimit(1).truncationMode(.middle).tag(batch.id)
                                 }
                             }
@@ -39,7 +39,7 @@ struct UploadBatchSheet: View {
                             Text(batch.summary).font(.callout.monospacedDigit()).foregroundStyle(Workbench.ink)
                                 .fixedSize(horizontal: false, vertical: true)
                             if batch.origin == .finder {
-                                Text("访达项目按目标目录和相近时间汇总，计数随系统上报更新。")
+                                Text(tr("访达项目按目标目录和相近时间汇总，计数随系统上报更新。"))
                                     .font(Workbench.note).foregroundStyle(Workbench.stone)
                             }
                         }
@@ -50,24 +50,24 @@ struct UploadBatchSheet: View {
                     }
                     Divider()
                     HStack(spacing: 12) {
-                        Picker("筛选批次项目", selection: $attentionOnly) {
-                            Text("全部项目").tag(false)
-                            Text("待处理").tag(true)
-                        }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                        Picker(tr("筛选批次项目"), selection: $attentionOnly) {
+                            Text(tr("全部项目")).tag(false)
+                            Text(tr("待处理")).tag(true)
+                        }.labelsHidden().mochiAdaptivePicker()
                         Spacer(minLength: 8)
                         if batch.origin == .finder {
-                            Button("更新记录") { workspace.refreshFinderActivity() }
-                                .mochiSecondaryControl().help("根据访达上报的任务重新核对批次")
+                            Button(tr("更新记录")) { workspace.refreshFinderActivity() }
+                                .mochiSecondaryControl().help(tr("根据访达上报的任务重新核对批次"))
                         }
                         if !workspace.retryableUploadBatchIssues(batch).isEmpty {
-                            Button("重试可处理项") { workspace.retryUploadBatch(batch.id) }.mochiSecondaryControl()
+                            Button(tr("重试可处理项")) { workspace.retryUploadBatch(batch.id) }.mochiSecondaryControl()
                         }
                     }
                     .controlSize(.small).padding(.horizontal, 14).padding(.vertical, 10)
                     Divider()
                     let visible = attentionOnly ? batch.items.filter { $0.result.needsAttention } : batch.items
                     if visible.isEmpty {
-                        Text("这一批没有待处理的项目。")
+                        Text(tr("这一批没有待处理的项目。"))
                             .frame(maxWidth: .infinity, maxHeight: .infinity).foregroundStyle(.secondary)
                     } else {
                         List(visible) { item in
@@ -91,7 +91,7 @@ struct UploadBatchSheet: View {
                                         workspace.requestedTransferID = item.id
                                     } label: { Image(systemName: "chevron.right") }
                                     .controlSize(.small).mochiSecondaryControl()
-                                    .help("查看传输详情").accessibilityLabel("查看 \(item.name) 的详情")
+                                    .help(tr("查看传输详情")).accessibilityLabel(tr("查看 \(item.name) 的详情"))
                                 }
                             }
                             .frame(minHeight: 40).padding(.vertical, 3)
@@ -103,7 +103,7 @@ struct UploadBatchSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .mochiPaper()
             } else {
-                Text("暂无上传批次").frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text(tr("暂无上传批次")).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .foregroundStyle(.secondary).mochiPaper()
             }
         }

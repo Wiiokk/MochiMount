@@ -13,7 +13,7 @@ struct DropDestinations {
 
     func replaceFavorites(_ folders: [[String]], account: String) throws {
         guard !account.isEmpty, folders.allSatisfy({ !$0.isEmpty && $0.allSatisfy(Self.validComponent) && !BrowserSafety.possibleVault($0) }) else {
-            throw CloudFailure("常用目录包含无效或保留路径，未修改。")
+            throw CloudFailure(tr("常用目录包含无效或保留路径，未修改。"))
         }
         var seen = Set<[String]>()
         defaults.set(folders.filter { seen.insert($0).inserted }, forKey: key(account))
@@ -21,7 +21,7 @@ struct DropDestinations {
 
     func add(_ folder: URL, in root: URL, account: String) throws {
         let path = try Self.components(of: folder, in: root)
-        guard !path.isEmpty else { throw CloudFailure("云盘根目录已在上传位置列表中。") }
+        guard !path.isEmpty else { throw CloudFailure(tr("云盘根目录已在上传位置列表中。")) }
         var items = favorites(for: account)
         guard !items.contains(path) else { return }
         items.append(path)
@@ -52,22 +52,22 @@ struct DropDestinations {
     }
 
     static func components(of folder: URL, in root: URL) throws -> [String] {
-        guard folder.isFileURL, root.isFileURL else { throw CloudFailure("请选择访达中的云盘目录。") }
+        guard folder.isFileURL, root.isFileURL else { throw CloudFailure(tr("请选择访达中的云盘目录。")) }
         let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let resolved = folder.resolvingSymlinksInPath().standardizedFileURL
         let candidate = resolved.pathComponents
-        guard candidate.starts(with: base) else { throw CloudFailure("请选择当前「123云盘」内的文件夹。") }
+        guard candidate.starts(with: base) else { throw CloudFailure(tr("请选择当前「123云盘」内的文件夹。")) }
         guard try resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
-            throw CloudFailure("这个目录已不可用，请在访达确认位置后重新选择。")
+            throw CloudFailure(tr("这个目录已不可用，请在访达确认位置后重新选择。"))
         }
         return Array(candidate.dropFirst(base.count))
     }
 
     static func folder(_ path: [String], in root: URL) throws -> URL {
-        guard path.allSatisfy(validComponent) else { throw CloudFailure("常用目录路径无效，请重新添加。") }
+        guard path.allSatisfy(validComponent) else { throw CloudFailure(tr("常用目录路径无效，请重新添加。")) }
         let candidate = path.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
         guard try components(of: candidate, in: root) == path else {
-            throw CloudFailure("常用目录的位置已改变，请重新选择。")
+            throw CloudFailure(tr("常用目录的位置已改变，请重新选择。"))
         }
         return candidate
     }

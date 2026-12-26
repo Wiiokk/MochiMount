@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "MochiMount",
-    defaultLocalization: "zh-Hans",
+    defaultLocalization: "en",
     platforms: [.macOS(.v14)],
     products: [.executable(name: "MochiMount", targets: ["KCloudPlus"])],
     targets: [

@@ -7,6 +7,25 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
     private var center: UNUserNotificationCenter?
     private var openIssue: ((String, String) -> Void)?
     private var throttle = IssueNotificationThrottle()
+    static let queueID = "mochi.finder.queue"
+    private var notifiedQueueAccount: String?
+
+    func updateQueue(_ queue: FinderQueueHealth, account: String) {
+        guard let center else { return }
+        if queue.complete || (notifiedQueueAccount != nil && notifiedQueueAccount != account) {
+            center.removePendingNotificationRequests(withIdentifiers: [Self.queueID])
+            center.removeDeliveredNotifications(withIdentifiers: [Self.queueID])
+            notifiedQueueAccount = nil
+        }
+        guard queue.canNotify, notifiedQueueAccount != account,
+              throttle.admits(Self.queueID, now: Date()) else { return }
+        notifiedQueueAccount = account
+        let content = UNMutableNotificationContent()
+        content.title = queue.title
+        content.body = tr("打开 MochiMount 的「同步问题」查看原因和处理进度。")
+        content.userInfo = ["account": account, "issue": Self.queueID]
+        center.add(UNNotificationRequest(identifier: Self.queueID, content: content, trigger: nil)) { _ in }
+    }
 
     func install(openIssue: @escaping (String, String) -> Void) {
         self.openIssue = openIssue
@@ -16,8 +35,8 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func settingsText(enabled: Bool, requestPermission: Bool = false) async -> String {
-        guard enabled else { return "已关闭" }
-        guard let center else { return "请在完整应用中启用系统通知。" }
+        guard enabled else { return tr("已关闭") }
+        guard let center else { return tr("请在完整应用中启用系统通知。") }
         do {
             var settings = await center.notificationSettings()
             if requestPermission, settings.authorizationStatus == .notDetermined {
@@ -27,14 +46,14 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
             switch settings.authorizationStatus {
             case .authorized, .provisional, .ephemeral:
                 if settings.alertSetting == .disabled && settings.notificationCenterSetting == .disabled {
-                    return "请在 macOS 通知设置中允许提醒或通知中心。"
+                    return tr("请在 macOS 通知设置中允许提醒或通知中心。")
                 }
-                return "已允许系统通知"
-            case .denied: return "macOS 已关闭 MochiMount 通知，可在系统设置中开启。"
-            case .notDetermined: return "开启此项时，macOS 会询问是否允许通知。"
-            @unknown default: return "请在 macOS 通知设置中查看授权。"
+                return tr("已允许系统通知")
+            case .denied: return tr("macOS 已关闭 MochiMount 通知，可在系统设置中开启。")
+            case .notDetermined: return tr("开启此项时，macOS 会询问是否允许通知。")
+            @unknown default: return tr("请在 macOS 通知设置中查看授权。")
             }
-        } catch { return "无法获取通知授权。请检查 macOS 通知设置。" }
+        } catch { return tr("无法获取通知授权。请检查 macOS 通知设置。") }
     }
 
     private var pending: [String: SyncIssue] = [:]
@@ -84,15 +103,16 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard let issue = fresh.first(where: { $0.isAuthorization }) ??
                 fresh.max(by: { $0.date < $1.date }) else { return }
         let content = UNMutableNotificationContent()
-        content.title = fresh.count > 1 ? "MochiMount 有 \(fresh.count) 项同步问题" :
-            (issue.isAuthorization ? "123 云盘授权需要处理" :
-            (issue.canOpenConflict ? "MochiMount 已保留冲突副本" : "MochiMount 传输遇到问题"))
-        content.body = "打开同步问题查看详情。"
+        content.title = fresh.count > 1 ? tr("MochiMount 有 \(fresh.count) 项同步问题") :
+            (issue.isAuthorization ? tr("123 云盘授权需要处理") :
+            (issue.canOpenConflict ? tr("MochiMount 已保留冲突副本") : tr("MochiMount 传输遇到问题")))
+        content.body = tr("打开同步问题查看详情。")
         content.userInfo = ["account": account, "issue": issue.id]
         center.add(UNNotificationRequest(identifier: "mochi.sync.issues", content: content, trigger: nil)) { _ in }
     }
 
     func clear() {
+        notifiedQueueAccount = nil
         cancelDelivery()
         throttle.reset()
         center?.removeAllPendingNotificationRequests()
@@ -106,6 +126,7 @@ final class SyncIssueNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func clearIssues() {
+        notifiedQueueAccount = nil
         cancelDelivery()
         throttle.reset()
         guard let center else { return }

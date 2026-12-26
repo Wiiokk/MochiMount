@@ -12,6 +12,20 @@ struct SyncIssue: Identifiable, Equatable {
     var canOpenConflict = false
     var isAuthorization = false
     var isHistorical = false
+    // Never group by filename alone, or treat a refused request as a receipt.
+    struct FolderAttempt: Hashable {
+        let parent: String
+        let source: String
+
+        func includesEarlierRetry(_ other: Self, name: String, otherName: String,
+                                  date: Date, otherDate: Date) -> Bool {
+            // An inode can be reused. Limit to a short burst, the identical
+            // spelling, and events already present at the time of the clear.
+            self == other && name.utf8.elementsEqual(otherName.utf8)
+                && (0...300).contains(date.timeIntervalSince(otherDate))
+        }
+    }
+    var folderAttempt: FolderAttempt?
     let eventKey: String
     let notificationGroup: String
     let jobID: UUID?
@@ -46,9 +60,9 @@ struct FinderHistoryCandidate: Hashable {
 
     var explanation: String {
         switch operation {
-        case "createFolder": "当时已有同名项目。请核对文件夹内容，仅凭名称无法确认整包上传。"
-        case "rename": "当时未能确认改名结果。请在访达中核对当前名称。"
-        default: "当时未能确认文件信息更新。请在访达中核对标签和其他属性。"
+        case "createFolder": tr("当时已有同名项目。请核对文件夹内容，仅凭名称无法确认整包上传。")
+        case "rename": tr("当时未能确认改名结果。请在访达中核对当前名称。")
+        default: tr("当时未能确认文件信息更新。请在访达中核对标签和其他属性。")
         }
     }
 }

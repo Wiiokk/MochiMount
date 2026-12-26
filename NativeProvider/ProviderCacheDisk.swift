@@ -78,11 +78,11 @@ enum ProviderCacheDisk {
                     group = .protected
                 } else { group = .reclaimable }
                 let reason: String
-                if excluded { reason = "已排除自动清理" }
-                else if hardLink { reason = "文件有多个硬链接" }
-                else if incompletePending || !expected { reason = "访达尚未确认同步状态" }
-                else if unresolved || (item.uploadingError ?? nil) != nil { reason = "上传异常，保留本地文件" }
-                else { reason = "上传中或有待同步更改" }
+                if excluded { reason = tr("已排除自动清理") }
+                else if hardLink { reason = tr("文件有多个硬链接") }
+                else if incompletePending || !expected { reason = tr("访达尚未确认同步状态") }
+                else if unresolved || (item.uploadingError ?? nil) != nil { reason = tr("上传异常，保留本地文件") }
+                else { reason = tr("上传中或有待同步更改") }
                 allocation.add(info, as: group, reason: group == .protected ? reason : nil)
                 let candidate = store.pressureFile(item.itemIdentifier, info: info)
                 let bytes = max(0, Int64(info.st_blocks)) * 512

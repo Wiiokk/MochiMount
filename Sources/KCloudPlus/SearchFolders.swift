@@ -14,9 +14,9 @@ import SwiftUI
     func select(_ cloud: CloudModel) {
         guard worker == nil, let root = cloud.mountedPath, let key = cloud.savedConnectionID else { return }
         let picker = NSOpenPanel()
-        picker.title = "选择要索引的目录"
-        picker.message = "请选择当前 123云盘 内的文件夹。只读取文件名、修改时间、大小和版本信息。"
-        picker.prompt = "选择目录"
+        picker.title = tr("选择要索引的目录")
+        picker.message = tr("请选择当前 123云盘 内的文件夹。只读取文件名、修改时间、大小和版本信息。")
+        picker.prompt = tr("选择目录")
         picker.directoryURL = URL(fileURLWithPath: root)
         picker.canChooseDirectories = true
         picker.canChooseFiles = false
@@ -27,7 +27,7 @@ import SwiftUI
         let components = selected.standardizedFileURL.pathComponents
         guard components.starts(with: base) else {
             account = key
-            progress = "请选择 123云盘 位置内的目录。"
+            progress = tr("请选择 123云盘 位置内的目录。")
             return
         }
         start(Array(components.dropFirst(base.count)), in: cloud)
@@ -42,14 +42,14 @@ import SwiftUI
         guard worker == nil, let key = cloud.savedConnectionID else { return }
         let hit = IndexHit(parts: root, directory: true, size: nil, modified: nil)
         account = key
-        guard root.isEmpty || hit.visible else { progress = "无法索引该位置。"; return }
+        guard root.isEmpty || hit.visible else { progress = tr("无法索引该位置。"); return }
         let confirm = NSAlert()
-        confirm.messageText = "递归索引「\(root.last ?? "123云盘")」？"
-        confirm.informativeText = "分批读取目录元数据，不下载文件。仅在应用运行期间进行，关闭搜索窗口后可以继续。每次至多 25,000 项，低流量和低电量模式下会等待。"
-        confirm.addButton(withTitle: "取消")
-        confirm.addButton(withTitle: "开始索引")
+        confirm.messageText = tr("递归索引「\(root.last ?? tr("123云盘"))」？")
+        confirm.informativeText = tr("分批读取目录元数据，不下载文件。仅在应用运行期间进行，关闭搜索窗口后可以继续。每次至多 25,000 项，低流量和低电量模式下会等待。")
+        confirm.addButton(withTitle: tr("取消"))
+        confirm.addButton(withTitle: tr("开始索引"))
         guard confirm.runModal() == .alertSecondButtonReturn, cloud.savedConnectionID == key, worker == nil else { return }
-        progress = "正在准备…"
+        progress = tr("正在准备…")
         worker = Task {
             defer { worker = nil }
             do {
@@ -69,13 +69,13 @@ import SwiftUI
                         throw FileCacheError.remoteChanged
                     }
                     if NetworkPolicy.shared.deferBackground {
-                        progress = "等待网络或传输策略允许 · \(items.count) 项"
+                        progress = tr("等待网络或传输策略允许 · \(items.count) 项")
                         try await Task.sleep(for: .seconds(2))
                         continue
                     }
                     let folder = queue[cursor]
                     cursor += 1
-                    progress = "已读取 \(cursor - 1) 个目录 · \(items.count) 项"
+                    progress = tr("已读取 \(cursor - 1) 个目录 · \(items.count) 项")
                     do {
                         let live = try cloud.accessCredentials()
                         guard live.connectionID == key && live.endpoint == c.endpoint else { throw FileCacheError.remoteChanged }
@@ -106,11 +106,11 @@ import SwiftUI
                 let partial = limited || errors > 0
                 let result = await SearchIndex.shared.merge(items, account: key, truncated: partial, scope: .tree(root))
                 guard !Task.isCancelled else { return }
-                progress = "已扫描 \(cursor) 个目录 · \(items.count) 项" +
-                    (errors > 0 ? " · \(errors) 个目录未读完" : "") + (result.partial ? " · 仅部分索引" : "")
+                progress = tr("已扫描 \(cursor) 个目录 · \(items.count) 项") +
+                    (errors > 0 ? tr(" · \(errors) 个目录未读完") : "") + (result.partial ? tr(" · 仅部分索引") : "")
                 revision += 1
-            } catch is CancellationError { progress = "本轮索引已停止。" }
-            catch { progress = "索引未完成。\(error.localizedDescription)" }
+            } catch is CancellationError { progress = tr("本轮索引已停止。") }
+            catch { progress = tr("索引未完成。\(error.localizedDescription)") }
         }
     }
 }

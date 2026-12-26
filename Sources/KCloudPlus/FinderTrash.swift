@@ -35,7 +35,7 @@ struct FinderSafetyHold: Codable, Identifiable, Sendable {
     let event: Event
     let path: [String]
     let count: Int
-    var reason: String { event.rawValue }
+    var reason: String { MochiLanguage.label(event.rawValue) }
     var pausesAllWrites: Bool { event != .tree }
     var singleException: Bool { event == .empty || event == .tree }
 }

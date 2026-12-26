@@ -11,10 +11,10 @@ import SQLite3
         let endpoint = URL(string: "https://dav.invalid/allowed")!
         let fixture = "repair-fixture"
         let index = NativeProviderIndex(account: fixture, base: base)
-        let date = Date(timeIntervalSince1970: 1_650_000_000)
+        let date = Date(timeIntervalSince1970: 1_650_000_000.123456)
         func dir(_ root: URL, _ name: String) -> DAVEntry {
             .init(url: root.appendingPathComponent(name), name: name, isDirectory: true,
-                  size: nil, createdAt: date, modifiedAt: date, etag: nil)
+                  size: nil, createdAt: date, modifiedAt: date, etag: name == "00" ? "old" : nil)
         }
         let root = dir(endpoint, "缓存")
         let rootID = try index.remember([root], endpoint: endpoint)[0].0
@@ -40,12 +40,39 @@ import SQLite3
         precondition(healthy == nil)
         let name = SHA256.hash(data: Data(fixture.utf8)).map { String(format:"%02x",$0) }.joined()
         let file = base.appendingPathComponent("ProviderIndex/" + name + "/index.sqlite")
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else { fatalError() }
-        let rc = sqlite3_exec(db, "UPDATE nodes SET entry='' WHERE path>='缓存/00' AND path<='缓存/d1' AND length(path)=5", nil, nil, nil)
-        let count = sqlite3_changes(db)
-        sqlite3_close(db)
-        precondition(rc == SQLITE_OK && count == 210)
+        @discardableResult
+        func fixtureSQL(_ sql: String) -> Int32 {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else { fatalError() }
+            defer { sqlite3_close(db) }
+            precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+            return sqlite3_changes(db)
+        }
+        let undatedRows = rows.map { NativeProviderIndex.PendingFolder(id: $0.id, parent: $0.parent,
+                                                                      name: $0.name, created: nil) }
+        // A legacy tombstone must never be backfilled from the remote name
+        // alone. Opening the old database should not rewrite other rows.
+        fixtureSQL("""
+            DROP TRIGGER capture_directory_proof;
+            DROP TRIGGER invalidate_directory_proof;
+            DROP TRIGGER discard_directory_proof;
+            DROP TABLE directory_proofs;
+            UPDATE nodes SET entry='' WHERE path='缓存/00';
+            """)
+        let upgraded = NativeProviderIndex(account: fixture, base: base)
+        let legacy = try upgraded.folderRepair(undatedRows, endpoint: endpoint)!
+        precondition(legacy.missingCreationEvidenceCount == 1)
+        do {
+            try upgraded.restoreFolders(legacy, listed: entries, endpoint: endpoint)
+            fatalError("legacy tombstone restored by name alone")
+        } catch DAVFileError.stale {}
+        let withTime = try upgraded.folderRepair(rows, endpoint: endpoint)!
+        let repaired = try upgraded.restoreFolders(withTime, listed: entries, endpoint: endpoint)
+        precondition(repaired == 1)
+        fixtureSQL("BEGIN; UPDATE nodes SET entry='' WHERE path='缓存/00'; ROLLBACK")
+        precondition(fixtureSQL("DELETE FROM directory_proofs") == 0)
+        let count = fixtureSQL("UPDATE nodes SET entry='' WHERE path>='缓存/00' AND path<='缓存/d1' AND length(path)=5")
+        precondition(count == 210)
         do {
             _ = try index.remember([leaf], endpoint: endpoint)
             fatalError("orphan refreshed")
@@ -71,13 +98,29 @@ import SQLite3
             try index.restoreFolders(different, listed: entries, endpoint: endpoint)
             fatalError("different directory accepted")
         } catch DAVFileError.stale {}
-        let noTime = NativeProviderIndex.PendingFolder(id: rows[0].id, parent: rows[0].parent,
-                                                      name: rows[0].name, created: nil)
-        let unconfirmed = try index.folderRepair([noTime], endpoint: endpoint)!
-        do {
-            try index.restoreFolders(unconfirmed, listed: entries, endpoint: endpoint)
-            fatalError("directory without original creation proof accepted")
-        } catch DAVFileError.stale {}
+        let restarted = NativeProviderIndex(account: fixture, base: base)
+        let recovered = try restarted.folderRepair(undatedRows, endpoint: endpoint)!
+        precondition(recovered.missingCreationEvidenceCount == 0 && recovered.candidates == rows)
+        precondition(recovered.siblings.first?.created == date)
+        let replaced = DAVEntry(url: first.2.url, name: first.2.name, isDirectory: true, size: nil,
+                                createdAt: date.addingTimeInterval(0.25), modifiedAt: date, etag: first.2.etag)
+        let changed = DAVEntry(url: first.2.url, name: first.2.name, isDirectory: true, size: nil,
+                               createdAt: date, modifiedAt: date, etag: "new")
+        for mismatch in [replaced, changed] {
+            do {
+                try index.restoreFolders(recovered, listed: [mismatch] + Array(entries.dropFirst()), endpoint: endpoint)
+                fatalError("same-name replacement accepted")
+            } catch DAVFileError.stale {}
+        }
+        let other = try restarted.folderRepair(undatedRows, endpoint: URL(string: "https://other.invalid/allowed")!)!
+        precondition(other.missingCreationEvidenceCount == 209)
+        fixtureSQL("UPDATE directory_proofs SET recorded=0 WHERE id='\(first.0.rawValue)'")
+        let expired = try restarted.folderRepair(undatedRows, endpoint: endpoint)!
+        precondition(expired.missingCreationEvidenceCount == 1)
+        fixtureSQL("UPDATE directory_proofs SET recorded=unixepoch(),parent='different' WHERE id='\(first.0.rawValue)'")
+        let wrongParent = try restarted.folderRepair(undatedRows, endpoint: endpoint)!
+        precondition(wrongParent.missingCreationEvidenceCount == 1)
+        fixtureSQL("UPDATE directory_proofs SET parent='\(rootID.rawValue)' WHERE id='\(first.0.rawValue)'")
         let undated = DAVEntry(url: first.2.url, name: first.2.name, isDirectory: true, size: nil,
                                createdAt: nil, modifiedAt: date, etag: nil)
         do {
@@ -91,8 +134,9 @@ import SQLite3
             try index.restoreFolders(plan, listed: entries, endpoint: endpoint)
             fatalError("concurrent change missed")
         } catch DAVFileError.stale {}
-        let next = try index.folderRepair(rows, endpoint: endpoint)!
+        let next = try index.folderRepair(undatedRows, endpoint: endpoint)!
         let n = try index.restoreFolders(next, listed: entries, endpoint: endpoint)
+        precondition(fixtureSQL("DELETE FROM directory_proofs") == 1) // One untouched, empty sibling.
         let after = try index.known(endpoint: endpoint)
         let absent = try index.cachedEntry(for: folders[208].0)
         let again = try index.folderRepair(rows, endpoint: endpoint)
@@ -114,6 +158,6 @@ import SQLite3
         let remaining = try index.known(endpoint: endpoint)
         precondition(remaining.contains { $0.1 == first.0 && $0.2 == leaf })
         precondition(!remaining.contains { $0.0 == sibling.0 || $0.1 == sibling.0 })
-        print("208 pending folders restored by ID, no unrelated rows changed; ambiguous, missing and stale items rejected")
+        print("208 undated pending folders restored by ID with prior evidence. Legacy, expired, changed and unrelated items protected.")
     }
 }

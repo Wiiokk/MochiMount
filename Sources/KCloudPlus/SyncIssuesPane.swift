@@ -1,35 +1,42 @@
 import SwiftUI
 
-@MainActor private final class IssueViewState: ObservableObject {
-    @Published var query = ""
-    @Published var selection = Set<String>()
-    @Published var showingCleared = false
-    @Published var resolved = false
-    @Published var historySelection: String?
-    @Published var comparison: SyncIssue?
+private struct IssueViewState {
+    var query = ""
+    var selection = Set<String>()
+    var showingCleared = false
+    var historySelection: String?
+    var comparison: SyncIssue?
 }
 
 @MainActor struct SyncIssuesPane: View {
     @ObservedObject var workspace: WorkspaceModel
     let isConfigured: Bool
     let openConnection: () -> Void
-    @StateObject private var local = IssueViewState()
+    let openProtection: () -> Void
+    @ViewState private var local = IssueViewState()
 
     private var filtered: [SyncIssue] {
         workspace.syncIssues.filter { matches([$0.name, $0.reason, $0.sourceTitle, $0.operationTitle]) }
     }
 
+    private struct GroupKey: Hashable {
+        let reason: String
+        let folder: SyncIssue.FolderAttempt?
+        init(_ issue: SyncIssue) { reason = issue.reason; folder = issue.folderAttempt }
+    }
+
     private struct IssueGroup: Identifiable {
-        let id: String
+        let id: GroupKey
         let items: [SyncIssue]
     }
 
     private var groups: [IssueGroup] {
-        let grouped = Dictionary(grouping: filtered, by: \.reason)
-        var seen = Set<String>()
+        let grouped = Dictionary(grouping: filtered, by: GroupKey.init)
+        var seen = Set<GroupKey>()
         return filtered.compactMap { issue in
-            guard seen.insert(issue.reason).inserted, let items = grouped[issue.reason] else { return nil }
-            return IssueGroup(id: issue.reason, items: items)
+            let key = GroupKey(issue)
+            guard seen.insert(key).inserted, let items = grouped[key] else { return nil }
+            return IssueGroup(id: key, items: items)
         }
     }
 
@@ -49,6 +56,10 @@ import SwiftUI
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if isConfigured && !local.showingCleared {
+                FinderQueueSummary(workspace: workspace, openConnection: openConnection, openProtection: openProtection)
+                Divider().mochiTrayEdge()
+            }
             if local.showingCleared || !workspace.syncIssues.isEmpty || !local.query.isEmpty {
                 header
                 Divider().mochiTrayEdge()
@@ -65,9 +76,6 @@ import SwiftUI
         .mochiCollectionTray()
         .sheet(item: $local.comparison) { ConflictComparisonSheet(issue: $0, workspace: workspace) }
         .task(id: isConfigured) { if isConfigured { workspace.refreshFinderActivity(ifStale: true) } }
-        .onChange(of: workspace.syncIssues.isEmpty) { before, after in
-            local.resolved = !before && after && !local.showingCleared
-        }
         .onChange(of: filtered.map(\.id), initial: true) { _, ids in
             local.selection.formIntersection(ids)
             if let focus = workspace.selectedIssueID, local.selection.isEmpty, ids.contains(focus) { local.selection = [focus] }
@@ -89,41 +97,41 @@ import SwiftUI
     private var header: some View {
         HStack(spacing: 8) {
             if local.showingCleared {
-                Button { toggleHistory() } label: { Label("返回", systemImage: "chevron.left") }
-                    .mochiSecondaryControl().help("返回待处理问题")
-                Text("已清除").font(.callout.weight(.semibold))
+                Button { toggleHistory() } label: { Label(tr("返回"), systemImage: "chevron.left") }
+                    .mochiSecondaryControl().help(tr("返回待处理问题"))
+                Text(tr("已清除")).font(.callout.weight(.semibold))
             } else {
                 let current = workspace.activeIssueCount
                 let past = workspace.syncIssues.count - current
-                Text("\(current) 项待处理").font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
+                Text(tr("\(current) 项待核对")).font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
                 if past > 0 {
-                    Label("\(past) 条历史", systemImage: "clock").font(Workbench.note.monospacedDigit())
+                    Label(tr("\(past) 条历史"), systemImage: "clock").font(Workbench.note.monospacedDigit())
                         .foregroundStyle(Workbench.stone).fixedSize()
-                        .help("核对时访达没有对应的待同步操作。旧记录仍可查看，未据此认定上传成功。")
+                        .help(tr("核对时访达没有对应的待同步操作。旧记录仍可查看，未据此认定上传成功。"))
                 }
             }
             Spacer(minLength: 3)
-            CollectionSearchField(title: "筛选问题", accessibilityTitle: "按名称、来源或原因筛选同步问题", text: $local.query)
+            CollectionSearchField(title: tr("筛选问题"), accessibilityTitle: tr("按名称、来源或原因筛选同步问题"), text: $local.query)
                 .frame(minWidth: 95, maxWidth: 160)
 
             if !local.showingCleared {
                 MochiGlassControls {
                     HStack(spacing: 7) {
-                        Button("全选") { local.selection = Set(filtered.map(\.id)) }
-                            .mochiSecondaryControl().disabled(filtered.isEmpty).help("选择当前筛选结果")
-                        Button(local.selection.count > 1 ? "清除 \(local.selection.count) 项" : "清除") { clear(local.selection) }
-                            .disabled(local.selection.isEmpty).help("从待处理列表清除所选记录")
+                        Button(tr("全选")) { local.selection = Set(filtered.map(\.id)) }
+                            .mochiSecondaryControl().disabled(filtered.isEmpty).help(tr("选择当前筛选结果"))
+                        Button(local.selection.count > 1 ? tr("清除 \(local.selection.count) 项") : tr("清除")) { clear(local.selection) }
+                            .disabled(local.selection.isEmpty).help(tr("仅归档提示，不取消同步，也不会更改文件。"))
                         Menu {
-                            Button("查看已清除记录", systemImage: "clock.arrow.circlepath") { toggleHistory() }
+                            Button(tr("查看已清除记录"), systemImage: "clock.arrow.circlepath") { toggleHistory() }
                             Divider()
-                            Button("刷新同步问题", systemImage: "arrow.clockwise") { workspace.refreshFinderActivity() }
+                            Button(tr("刷新同步问题"), systemImage: "arrow.clockwise") { workspace.recheckFinderQueue() }
                                 .disabled(!isConfigured)
                         } label: {
                             Image(systemName: "ellipsis").frame(width: 23, height: 24)
                                 .mochiGlassSurface(interactive: true)
                         }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .help("同步问题操作").accessibilityLabel("同步问题操作")
+                        .help(tr("同步问题操作")).accessibilityLabel(tr("同步问题操作"))
                     }
                 }
             }
@@ -143,7 +151,7 @@ import SwiftUI
                 inspector(selected).id(selected.id)
             } else if local.selection.count > 1 {
                 Divider().mochiTrayEdge()
-                Text("已选中 \(local.selection.count) 项").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(tr("已选中 \(local.selection.count) 项")).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 11)
             }
         }
@@ -158,9 +166,11 @@ import SwiftUI
                         ForEach(group) { issue in activeIssue(issue) }
                     } header: {
                         HStack {
-                            Text(first.reason).lineLimit(1).help(first.reason)
+                            Text(first.folderAttempt == nil ? first.reason :
+                                tr("同一来源的 \(group.count) 个名称 · 写入受保护，未确认创建"))
+                                .lineLimit(1).help(first.reason)
                             Spacer()
-                            Button("选择同类 \(group.count) 项") { local.selection = Set(group.map(\.id)) }
+                            Button(tr("选择同类 \(group.count) 项")) { local.selection = Set(group.map(\.id)) }
                                 .buttonStyle(.plain).foregroundStyle(Workbench.accent)
                         }.font(Workbench.note)
                     }
@@ -174,27 +184,27 @@ import SwiftUI
                     Divider()
                 }
                 if !ids.isEmpty {
-                    Button(ids.count == 1 ? "清除" : "清除 \(ids.count) 项") { clear(ids) }
+                    Button(ids.count == 1 ? tr("清除") : tr("清除 \(ids.count) 项")) { clear(ids) }
                 }
             }
             .onDeleteCommand { clear(local.selection) }
     }
 
     private func activeIssue(_ issue: SyncIssue) -> some View {
-        let subtitle = issue.sourceTitle + " · " + issue.operationTitle + (issue.isHistorical ? " · 历史记录" : (issue.canRetry ? " · 可重试" : ""))
+        let subtitle = issue.sourceTitle + tr(" · ") + issue.operationTitle + (issue.isHistorical ? tr(" · 历史记录") : (issue.canRetry ? tr(" · 可重试") : ""))
         return issueRow(title: issue.name, subtitle: subtitle, date: issue.date, icon: icon(issue)).tag(issue.id)
     }
 
     @ViewBuilder private var clearedList: some View {
         if history.isEmpty {
             WorkspacePlaceholder(symbol: "clock.arrow.circlepath",
-                                 title: local.query.isEmpty ? "暂无已清除的记录" : "没有匹配的记录",
+                                 title: local.query.isEmpty ? tr("暂无已清除的记录") : tr("没有匹配的记录"),
                                  detail: "") { EmptyView() }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             GeometryReader { _ in
                 List(history, selection: $local.historySelection) { issue in
-                    issueRow(title: issue.name, subtitle: issue.sourceTitle + " · " + issue.operationTitle,
+                    issueRow(title: issue.name, subtitle: issue.sourceTitle + tr(" · ") + issue.operationTitle,
                              date: issue.clearedAt ?? issue.date, icon: "clock")
                         .tag(issue.id)
                 }.listStyle(.inset)
@@ -232,17 +242,22 @@ import SwiftUI
 
     @ViewBuilder private var emptyState: some View {
         if !local.query.isEmpty && !workspace.syncIssues.isEmpty {
-            WorkspacePlaceholder(symbol: "magnifyingglass", title: "没有匹配的问题", detail: "") {
-                Button("清除筛选") { local.query = "" }.controlSize(.small)
+            WorkspacePlaceholder(symbol: "magnifyingglass", title: tr("没有匹配的问题"), detail: "") {
+                Button(tr("清除筛选")) { local.query = "" }.controlSize(.small)
+            }
+        } else if isConfigured && !workspace.queueClear {
+            WorkspacePlaceholder(symbol: "tray", title: tr("没有其他文件问题"),
+                                 detail: tr("后台状态见上方。清除记录不会取消待同步项目。")) {
+                Button(tr("查看已清除记录")) { toggleHistory() }.mochiSecondaryControl()
             }
         } else if isConfigured {
-            WorkspacePlaceholder(symbol: "checkmark.circle", title: "暂无待处理的同步问题", detail: "",
-                                 isSuccess: true, animateSuccess: local.resolved) {
-                Button("查看已清除记录") { toggleHistory() }.mochiSecondaryControl()
+            WorkspacePlaceholder(symbol: "checkmark.circle", title: tr("暂无待处理的同步问题"), detail: "",
+                                 isSuccess: true, animateSuccess: workspace.finderQueue.recoveredAt != nil) {
+                Button(tr("查看已清除记录")) { toggleHistory() }.mochiSecondaryControl()
             }
         } else {
-            WorkspacePlaceholder(symbol: "link", title: "尚未连接云盘", detail: "连接云盘后，可以在这里查看同步失败原因和冲突副本。") {
-                Button("连接管理", action: openConnection)
+            WorkspacePlaceholder(symbol: "link", title: tr("尚未连接云盘"), detail: tr("连接云盘后，可以在这里查看同步失败原因和冲突副本。")) {
+                Button(tr("连接管理"), action: openConnection)
             }
         }
     }
@@ -264,7 +279,7 @@ import SwiftUI
             reasonText(issue.reason)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { commands(issue) }.fixedSize(horizontal: true, vertical: false)
-                Menu("处理问题") { commands(issue) }.fixedSize()
+                Menu(tr("处理问题")) { commands(issue) }.fixedSize()
             }.controlSize(.small).padding(.top, 3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -273,13 +288,13 @@ import SwiftUI
 
     @ViewBuilder private func commands(_ issue: SyncIssue) -> some View {
         if issue.canOpenConflict {
-            Button("比较版本", systemImage: "rectangle.split.2x1") { local.comparison = issue }
-            Button("在访达显示冲突副本") { workspace.openConflict(issue) }
+            Button(tr("比较版本"), systemImage: "rectangle.split.2x1") { local.comparison = issue }
+            Button(tr("在访达显示冲突副本")) { workspace.openConflict(issue) }
         }
-        if issue.canRetry { Button("重试") { workspace.retryIssue(issue) } }
-        if issue.isAuthorization { Button("管理连接", action: openConnection) }
-        if issue.canReveal { Button("在访达中显示") { workspace.revealIssue(issue) } }
-        Button("复制诊断") { workspace.copyIssueDiagnostic(issue) }.help("复制已脱敏的问题摘要")
+        if issue.canRetry { Button(tr("重试")) { workspace.retryIssue(issue) } }
+        if issue.isAuthorization { Button(tr("管理连接"), action: openConnection) }
+        if issue.canReveal { Button(tr("在访达中显示")) { workspace.revealIssue(issue) } }
+        Button(tr("复制诊断")) { workspace.copyIssueDiagnostic(issue) }.help(tr("复制已脱敏的问题摘要"))
     }
 
     private func clear(_ ids: Set<String>) {
@@ -291,7 +306,6 @@ import SwiftUI
     private func toggleHistory() {
         local.query = ""
         workspace.clearIssueActionMessage()
-        local.resolved = false
         local.showingCleared.toggle()
     }
 

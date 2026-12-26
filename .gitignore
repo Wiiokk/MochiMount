@@ -2,3 +2,19 @@
 .swiftpm/
 .DS_Store
 dist/
+DerivedData/
+xcuserdata/
+__pycache__/
+*.pyc
+
+# Local configuration, diagnostics and signing material
+.env
+.env.*
+!.env.example
+*.log
+*.xcresult/
+*.p12
+*.p8
+*.keychain-db
+*.provisionprofile
+*.mobileprovision

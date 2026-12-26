@@ -23,15 +23,15 @@ struct UploadBatch: Identifiable, Codable, Equatable {
         var inProgress: Bool { self == .waiting || self == .uploading }
         var title: String {
             switch self {
-            case .waiting: "等待中"
-            case .uploading: "进行中"
-            case .verified: "有上传回执"
-            case .unknown: "状态待核实"
-            case .completed: "已处理"
-            case .failed: "待处理"
-            case .review: "待核对"
-            case .cancelled: "已取消"
-            case .archived: "已清除"
+            case .waiting: tr("等待中")
+            case .uploading: tr("进行中")
+            case .verified: tr("有上传回执")
+            case .unknown: tr("状态待核实")
+            case .completed: tr("已处理")
+            case .failed: tr("待处理")
+            case .review: tr("待核对")
+            case .cancelled: tr("已取消")
+            case .archived: tr("已清除")
             }
         }
     }
@@ -75,10 +75,10 @@ struct UploadBatch: Identifiable, Codable, Equatable {
         var parts = order.compactMap { result -> String? in
             let count = (counts[result] ?? 0) - (result == .completed ? folders : 0)
             guard count > 0 else { return nil }
-            return "\(count) " + (result == .verified ? "个文件" : "项") + result.title
+            return "\(count) " + (result == .verified ? tr("个文件") : tr("项")) + result.title
         }
-        if folders > 0 { parts.append("\(folders) 个文件夹已处理") }
-        return parts.joined(separator: " · ")
+        if folders > 0 { parts.append(tr("\(folders) 个文件夹已处理")) }
+        return parts.joined(separator: tr(" · "))
     }
 
     static func merging(_ observations: [Observation], into saved: [Self], at now: Date = Date(),
@@ -137,7 +137,7 @@ struct UploadBatch: Identifiable, Codable, Equatable {
                     batches[index].items[slot].missingSince = missing
                     if now.timeIntervalSince(missing) >= 45 || now.timeIntervalSince(batches[index].updated) > 300 {
                         batches[index].items[slot].result = .unknown
-                        batches[index].items[slot].detail = "访达未再返回这项任务。请检查云端副本，再决定是否重传。"
+                        batches[index].items[slot].detail = tr("访达未再返回这项任务。请检查云端副本，再决定是否重传。")
                     }
                 }
             }

@@ -7,7 +7,7 @@ struct BackupPlanStore {
     let directory: URL
     var primary: URL { directory.appendingPathComponent("plans.json") }
     var mirror: URL { directory.appendingPathComponent("plans.recovery") }
-    static let review = "计划已暂停，请核对原件和备份位置后再运行或开启自动备份。"
+    static let review = tr("计划已暂停，请核对原件和备份位置后再运行或开启自动备份。")
 
     private struct Snapshot: Codable {
         let payload: Data
@@ -68,14 +68,14 @@ struct BackupPlanStore {
                 return other.account == plan.account && other.target == plan.target
                     && other.bookmark == plan.bookmark && other.identity == plan.identity
             }
-            notice = "两份记录不一致，已保留双方授权一致的 \(rules.count) 项计划并暂停自动备份。"
+            notice = tr("两份记录不一致，已保留双方授权一致的 \(rules.count) 项计划并暂停自动备份。")
         } else {
             guard let verified else { throw DAVFileError.invalidPath }
             rules = try decode(verified)
             if let original {
                 try write(original, to: primary.appendingPathExtension("damaged-" + UUID().uuidString))
             }
-            notice = "已从本机副本恢复 \(rules.count) 项备份计划。"
+            notice = tr("已从本机副本恢复 \(rules.count) 项备份计划。")
         }
         for i in rules.indices {
             rules[i].enabled = false

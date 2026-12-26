@@ -8,17 +8,17 @@ enum UploadSourceMode: String, CaseIterable {
 enum QueuePlanning {
     static func ready(bytes: Int64?, used: Int64, cap: Int, night: Bool, now: Date, calendar: Calendar = .current) -> String? {
         let hour = calendar.component(.hour, from: now)
-        if night, (bytes ?? .max) >= 1_000_000_000, (7..<23).contains(hour) { return "大文件等待 23:00" }
-        if cap > 0, used / 1_000_000_000 >= Int64(cap) { return "已达到今日流量提醒值" }
+        if night, (bytes ?? .max) >= 1_000_000_000, (7..<23).contains(hour) { return tr("大文件等待 23:00") }
+        if cap > 0, used / 1_000_000_000 >= Int64(cap) { return tr("已达到今日流量提醒值") }
         return nil
     }
     static func estimate(_ bytes: Int64, speed: Double?) -> String? {
         guard bytes > 0, let speed, speed.isFinite, speed > 0 else { return nil }
         let seconds = Double(bytes) / speed
         guard seconds < 365 * 86400 else { return nil }
-        if seconds < 60 { return "\(max(1, Int(ceil(seconds)))) 秒" }
-        if seconds < 3600 { return "\(Int(ceil(seconds / 60))) 分钟" }
-        return "\(Int(seconds / 3600)) 小时 \(Int(seconds / 60) % 60) 分"
+        if seconds < 60 { return tr("\(max(1, Int(ceil(seconds)))) 秒") }
+        if seconds < 3600 { return tr("\(Int(ceil(seconds / 60))) 分钟") }
+        return tr("\(Int(seconds / 3600)) 小时 \(Int(seconds / 60) % 60) 分")
     }
 }
 
@@ -56,10 +56,10 @@ struct QueueMessage: View {
         let message = critical ? workspace.persistenceProblem : workspace.recoveryNotice
         if message.isEmpty && showFinderWarning && workspace.finderStatusStale {
             HStack(spacing: 10) {
-                Label("暂时无法更新访达进度。保留上次记录，正在自动重试。", systemImage: "clock.arrow.circlepath")
+                Label(tr("暂时无法更新访达进度。保留上次记录，正在自动重试。"), systemImage: "clock.arrow.circlepath")
                     .font(Workbench.note).fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("刷新") { workspace.refreshFinderActivity() }.mochiSecondaryControl()
+                Button(tr("刷新")) { workspace.refreshFinderActivity() }.mochiSecondaryControl()
             }.foregroundStyle(Workbench.warning).padding(12).background(Workbench.warning.opacity(0.08))
         } else if !message.isEmpty {
             HStack(alignment: .center, spacing: 10) {
@@ -67,9 +67,9 @@ struct QueueMessage: View {
                 Text(message).font(Workbench.note).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if !critical {
-                    Button("知道了") { workspace.acknowledgeQueueRepair() }.mochiSecondaryControl()
+                    Button(tr("知道了")) { workspace.acknowledgeQueueRepair() }.mochiSecondaryControl()
                 } else if !workspace.ledgerLocked {
-                    Button("重试保存") { workspace.attemptSave() }.mochiSecondaryControl()
+                    Button(tr("重试保存")) { workspace.attemptSave() }.mochiSecondaryControl()
                 }
             }.foregroundStyle(Workbench.warning).padding(12).background(Workbench.warning.opacity(0.08))
         }
@@ -88,7 +88,7 @@ struct QueueDrag: ViewModifier {
                           let id = UUID(uuidString: String(item.dropFirst("mochimount-order/".count))) else { return false }
                     workspace.prioritize(id, before: job.id)
                     return true
-                }.help("拖到另一项之前以调整应用上传顺序")
+                }.help(tr("拖到另一项之前以调整应用上传顺序"))
         } else { content }
     }
 }

@@ -101,13 +101,13 @@ struct MountRelay {
 
     func localProbeToken(for state: Registration, username: String, password: String) throws -> String {
         guard state.usernameDigest == Self.digest(username) else {
-            throw CloudFailure("此卷属于另一条授权连接，请核对当前挂载。")
+            throw CloudFailure(tr("此卷属于另一条授权连接，请核对当前挂载。"))
         }
         let readyURL = instanceDirectory(state.instance).appendingPathComponent("ready.json")
         guard state.process.isRunning, registration() == state,
               let data = try? Data(contentsOf: readyURL),
               (try? JSONDecoder().decode(Ready.self, from: data))?.port == state.port else {
-            throw CloudFailure("无法确认本地传输助手的进程及原挂载端口，请重新运行检查。")
+            throw CloudFailure(tr("无法确认本地传输助手的进程及原挂载端口，请重新运行检查。"))
         }
         return Self.token(for: state.instance, password: password)
     }
@@ -124,20 +124,20 @@ struct MountRelay {
         var statInfo = stat()
         guard lstat(container.path, &statInfo) == 0, (statInfo.st_mode & S_IFMT) == S_IFDIR,
               statInfo.st_uid == getuid(), (statInfo.st_mode & 0o077) == 0 else {
-            throw CloudFailure("无法使用传输助手的私有目录。请检查本地应用数据的权限。")
+            throw CloudFailure(tr("无法使用传输助手的私有目录。请检查本地应用数据的权限。"))
         }
         let fd = Darwin.open(container.appendingPathComponent("lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw CloudFailure("无法打开传输助手的状态锁。") }
+        guard fd >= 0 else { throw CloudFailure(tr("无法打开传输助手的状态锁。")) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             Darwin.close(fd)
-            throw CloudFailure("另一个 MochiMount 实例正在处理此挂载，请稍后重试。")
+            throw CloudFailure(tr("另一个 MochiMount 实例正在处理此挂载，请稍后重试。"))
         }
         return fd
     }
 
     func start(executable: URL, username: String, password: String, account: String? = nil, restoring existing: Registration? = nil) throws -> Started {
         if let existing, existing.usernameDigest != Self.digest(username) {
-            throw CloudFailure("此卷属于另一条授权连接，请先从访达推出原卷。")
+            throw CloudFailure(tr("此卷属于另一条授权连接，请先从访达推出原卷。"))
         }
         let id = existing?.instance ?? UUID()
         let directory = instanceDirectory(id)
@@ -149,7 +149,7 @@ struct MountRelay {
                           mountPath: MountService.kernelPath(for: point), directory: directory.path, port: existing?.port ?? 0)
         var bytes = try JSONEncoder().encode(input)
         bytes.append(10)
-        guard bytes.count <= 65536 else { throw CloudFailure("连接参数过长，无法启动本地传输助手。") }
+        guard bytes.count <= 65536 else { throw CloudFailure(tr("连接参数过长，无法启动本地传输助手。")) }
 
         let pipe = Pipe()
         let process = Process()
@@ -174,7 +174,7 @@ struct MountRelay {
                 }
                 Thread.sleep(forTimeInterval: 0.04)
             }
-            throw CloudFailure("本地传输助手未能监听回环端口。请检查是否有其他程序占用了该端口。")
+            throw CloudFailure(tr("本地传输助手未能监听回环端口。请检查是否有其他程序占用了该端口。"))
         } catch {
             if process.isRunning { process.terminate() }
             if existing == nil { removeInstance(directory) }

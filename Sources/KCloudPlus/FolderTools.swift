@@ -110,7 +110,7 @@ struct CloudFolderWatch: Codable, Identifiable {
     var error: String?
     var changes: [Change] = []
     var notificationKinds: Set<String>?
-    static let kinds = ["新增", "修改", "移出"]
+    static let kinds = [tr("新增"), tr("修改"), tr("移出")]
 
     @discardableResult
     mutating func accept(_ entries: [DAVEntry], at now: Date) -> [String: Int] {
@@ -122,10 +122,10 @@ struct CloudFolderWatch: Codable, Identifiable {
         if let old = snapshot {
             var additions: [Change] = []
             for (url, stamp) in next where old[url]?.sameMetadata(as: stamp) != true {
-                additions.append(.init(id: UUID(), url: url, kind: old[url] == nil ? "新增" : "修改", date: now))
+                additions.append(.init(id: UUID(), url: url, kind: old[url] == nil ? tr("新增") : tr("修改"), date: now))
             }
             for url in old.keys where next[url] == nil {
-                additions.append(.init(id: UUID(), url: url, kind: "移出", date: now))
+                additions.append(.init(id: UUID(), url: url, kind: tr("移出"), date: now))
             }
             changes = Array((additions.sorted { $0.url.path < $1.url.path } + changes).prefix(100))
             for addition in additions where notificationKinds?.contains(addition.kind) == true {
@@ -202,13 +202,13 @@ final class FolderTools: ObservableObject {
     }
     func chooseWatchFolder() {
         guard cloud.nativeFinderEnabled, let path = cloud.mountedPath, let account = cloud.savedConnectionID else {
-            watchMessage = "请先启用访达位置。"
+            watchMessage = tr("请先启用访达位置。")
             return
         }
         let panel = NSOpenPanel()
-        panel.title = "关注云端子目录"
-        panel.prompt = "关注"
-        panel.message = "单独关注这个目录中的直接子项，不会递归扫描其他目录。"
+        panel.title = tr("关注云端子目录")
+        panel.prompt = tr("关注")
+        panel.message = tr("单独关注这个目录中的直接子项，不会递归扫描其他目录。")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = false
@@ -224,7 +224,7 @@ final class FolderTools: ObservableObject {
                       state.root?.standardizedFileURL.path == path else { throw DAVFileError.stale }
                 let parts = try DropDestinations.components(of: url, in: root)
                 guard !parts.isEmpty, !BrowserSafety.possibleVault(parts) else {
-                    throw CloudFailure("请选择云盘内的普通子目录。")
+                    throw CloudFailure(tr("请选择云盘内的普通子目录。"))
                 }
                 let endpoint = try cloud.accessCredentials().endpoint
                 let remote = try parts.reduce(endpoint) { try DAVFiles.safeChildURL(endpoint: endpoint, directory: $0, name: $1) }
@@ -245,7 +245,7 @@ final class FolderTools: ObservableObject {
             let center = UNUserNotificationCenter.current()
             let allowed = try? await center.requestAuthorization(options: [.alert])
             if account == cloud.savedConnectionID, allowed != true {
-                watchMessage = "请在系统设置中允许 MochiMount 发送通知。"
+                watchMessage = tr("请在系统设置中允许 MochiMount 发送通知。")
             }
         }
     }
@@ -289,8 +289,8 @@ final class FolderTools: ObservableObject {
             save()
             if !counts.isEmpty && Bundle.main.bundleURL.pathExtension == "app" {
                 let note = UNMutableNotificationContent()
-                note.title = "关注的云端目录有变化"
-                note.body = CloudFolderWatch.kinds.compactMap { kind in counts[kind].map { "\(kind) \($0) 项" } }.joined(separator: " · ")
+                note.title = tr("关注的云端目录有变化")
+                note.body = CloudFolderWatch.kinds.compactMap { kind in counts[kind].map { tr("\(kind) \($0) 项") } }.joined(separator: tr(" · "))
                 // No folder names or paths on the lock screen.
                 let request = UNNotificationRequest(identifier: "MochiMount.folder.changes", content: note, trigger: nil)
                 try await UNUserNotificationCenter.current().add(request)
@@ -318,17 +318,17 @@ final class FolderTools: ObservableObject {
                 guard c.connectionID == cloud.savedConnectionID, generation == token else { return }
                 scan = final
                 scanFinished = true
-                scanMessage = final.exceedsRange ? "部分统计 · 累计容量超过可显示范围" : final.unreadable + final.unknownSizes > 0 ? "部分统计 · 有目录或大小暂不可读" : "统计完成"
+                scanMessage = final.exceedsRange ? tr("部分统计 · 累计容量超过可显示范围") : final.unreadable + final.unknownSizes > 0 ? tr("部分统计 · 有目录或大小暂不可读") : tr("统计完成")
             } catch {
                 guard generation == token else { return }
                 if let base { scan = base; scanFinished = true }
-                scanMessage = Task.isCancelled ? "已停止 · 保留已统计的结果" : error.localizedDescription
+                scanMessage = Task.isCancelled ? tr("已停止 · 保留已统计的结果") : error.localizedDescription
             }
         }
     }
     func reveal(_ remote: URL) {
         guard let root = cloud.mountedPath, let endpoint = cloud.savedProfile?.endpoint else {
-            showError(CloudFailure("请先启用访达位置，再定位云端项目。")); return
+            showError(CloudFailure(tr("请先启用访达位置，再定位云端项目。"))); return
         }
         do {
             try DAVFiles.validateTarget(remote, under: endpoint)

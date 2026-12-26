@@ -4,7 +4,7 @@ import Foundation
 enum ConflictSide: Int, CaseIterable, Identifiable {
     case original, copy
     var id: Self { self }
-    var title: String { self == .original ? "云端原件" : "本机更改的冲突副本" }
+    var title: String { self == .original ? tr("云端原件") : tr("本机更改的冲突副本") }
     var symbol: String { self == .original ? "cloud" : "doc.on.doc" }
     func url(in locations: ConflictLocations) -> URL? { self == .original ? locations.original : locations.copy }
 }
@@ -14,10 +14,10 @@ struct ConflictFileInfo {
     let message: String?
 
     static func inspect(_ url: URL?, using credentials: DAVAccessCredentials) async -> Self {
-        guard let url else { return Self(entry: nil, message: "访达记录中的文件已移走或不可用。") }
+        guard let url else { return Self(entry: nil, message: tr("访达记录中的文件已移走或不可用。")) }
         do {
             guard let file = try await DAVFiles.metadata(at: url, credentials: credentials, timeout: 18), !file.isDirectory else {
-                return Self(entry: nil, message: "云端已找不到这份文件。")
+                return Self(entry: nil, message: tr("云端已找不到这份文件。"))
             }
             return Self(entry: file, message: nil)
         } catch { return Self(entry: nil, message: error.localizedDescription) }
@@ -34,7 +34,7 @@ final class ConflictSnapshot {
         // Use our own basename; the extension is useful to Quick Look.
         let ext = (name as NSString).pathExtension
         let safeExtension = ext.utf8.count <= 32 && ext.unicodeScalars.allSatisfy(CharacterSet.alphanumerics.contains)
-        let filename = safeExtension && !ext.isEmpty ? "版本预览." + ext : "版本预览"
+        let filename = safeExtension && !ext.isEmpty ? tr("版本预览.") + ext : tr("版本预览")
         file = directory.appendingPathComponent(filename)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     }
@@ -75,7 +75,7 @@ final class ConflictSnapshot {
         try Task.checkCancellation()
         guard renamex_np(copy.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
             let error = errno
-            if error == EEXIST { throw CloudFailure("该位置已有同名文件，请另选一个新名称。") }
+            if error == EEXIST { throw CloudFailure(tr("该位置已有同名文件，请另选一个新名称。")) }
             throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
         }
     }

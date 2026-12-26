@@ -163,7 +163,7 @@ actor SearchIndex {
         if enabled {
             let result = RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | optionKey | shiftKey),
                 EventHotKeyID(signature: 0x4D4F4348, id: 9), GetApplicationEventTarget(), 0, &key)
-            if result != noErr || handler == nil { policy.shortcutIssue = "快捷键注册失败，请检查是否与其他应用冲突。" }
+            if result != noErr || handler == nil { policy.shortcutIssue = tr("快捷键注册失败，请检查是否与其他应用冲突。") }
         }
     }
     func stop() {
@@ -179,7 +179,7 @@ actor SearchIndex {
         let window = panel ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 630, height: 485),
                                       styleMask: [.closable,.titled,.resizable], backing: .buffered, defer: false)
         if panel == nil {
-            window.title = "搜索云盘"
+            window.title = tr("搜索云盘")
             window.minSize = NSSize(width: 550, height: 340)
             window.isReleasedWhenClosed = false
             window.center()
@@ -217,32 +217,32 @@ actor SearchIndex {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").font(.title2).foregroundStyle(Workbench.accent)
-                TextField("搜索文件名、路径、拼音或 type:pdf size:>5MB", text: $query).textFieldStyle(.plain).font(.system(size: 16))
+                TextField(tr("搜索文件名、路径、拼音或 type:pdf size:>5MB"), text: $query).textFieldStyle(.plain).font(.system(size: 16))
                     .focused($typing).onSubmit { reveal() }
                     .onKeyPress(.downArrow) { move(1); return .handled }
                     .onKeyPress(.upArrow) { move(-1); return .handled }
-                if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("清除搜索") }
+                if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help(tr("清除搜索")) }
                 bookmarks
                 Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-                    .help("读取访达已缓存的目录信息").disabled(refreshing)
+                    .help(tr("读取访达已缓存的目录信息")).disabled(refreshing)
             }.padding(16)
             Divider()
             HStack {
-                Picker("项目", selection: $kind) {
-                    Text("全部项目").tag(0); Text("文件夹").tag(1); Text("文件").tag(2); Text("≥100 MB").tag(3)
+                Picker(tr("项目"), selection: $kind) {
+                    Text(tr("全部项目")).tag(0); Text(tr("文件夹")).tag(1); Text(tr("文件")).tag(2); Text("≥100 MB").tag(3)
                     Divider()
-                    Text("已下载").tag(4); Text("已保留").tag(5); Text("待同步").tag(6)
+                    Text(tr("已下载")).tag(4); Text(tr("已保留")).tag(5); Text(tr("待同步")).tag(6)
                 }.labelsHidden().frame(width: 116)
-                Menu("索引目录") {
-                    Button("选择访达目录…") { crawl.select(cloud) }.disabled(!cloud.nativeFinderEnabled || crawl.worker != nil)
-                    Button("整个授权目录…") { crawl.start([], in: cloud) }.disabled(crawl.worker != nil || cloud.savedConnectionID == nil)
+                Menu(tr("索引目录")) {
+                    Button(tr("选择访达目录…")) { crawl.select(cloud) }.disabled(!cloud.nativeFinderEnabled || crawl.worker != nil)
+                    Button(tr("整个授权目录…")) { crawl.start([], in: cloud) }.disabled(crawl.worker != nil || cloud.savedConnectionID == nil)
                     if let selected, selected.directory {
-                        Button("索引所选目录…") { crawl.start(selected.parts, in: cloud) }.disabled(crawl.worker != nil)
+                        Button(tr("索引所选目录…")) { crawl.start(selected.parts, in: cloud) }.disabled(crawl.worker != nil)
                     }
                 }.fixedSize()
                 Spacer()
                 if refreshing { ProgressView().controlSize(.small) }
-                Picker("排序", selection: $order) { Text("默认顺序").tag(0); Text("最近修改").tag(1); Text("最大在前").tag(2) }
+                Picker(tr("排序"), selection: $order) { Text(tr("默认顺序")).tag(0); Text(tr("最近修改")).tag(1); Text(tr("最大在前")).tag(2) }
                     .labelsHidden().frame(width: 116)
             }.padding(.horizontal, 16).padding(.vertical, 9)
             if crawl.account == cloud.savedConnectionID && !crawl.progress.isEmpty {
@@ -251,7 +251,7 @@ actor SearchIndex {
                     Text(crawl.progress).font(Workbench.note).lineLimit(2)
                     Spacer()
                     if let account = cloud.savedConnectionID, crawl.worker != nil {
-                        Button("停止") { crawl.stop(account) }.mochiSecondaryControl().controlSize(.small)
+                        Button(tr("停止")) { crawl.stop(account) }.mochiSecondaryControl().controlSize(.small)
                     }
                 }.foregroundStyle(Workbench.stone).padding(.horizontal, 16).padding(.bottom, 8)
             }
@@ -261,22 +261,22 @@ actor SearchIndex {
                         FileGlyph(name: entry.name, directory: entry.directory, side: 26)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.name).font(Workbench.label).lineLimit(1).truncationMode(.middle)
-                            Text(entry.parts.dropLast().joined(separator: " / ").isEmpty ? "123云盘" : entry.parts.dropLast().joined(separator: " / "))
+                            Text(entry.parts.dropLast().joined(separator: " / ").isEmpty ? tr("123云盘") : entry.parts.dropLast().joined(separator: " / "))
                                 .font(Workbench.meta).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer()
-                        if entry.pending == true { Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Workbench.warning).help("待同步") }
-                        if entry.held == true { Image(systemName: "pin.fill").foregroundStyle(Workbench.accent).help("已保留") }
-                        if entry.downloaded == true { Image(systemName: "checkmark.circle").foregroundStyle(Workbench.verified).help("已下载") }
+                        if entry.pending == true { Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Workbench.warning).help(tr("待同步")) }
+                        if entry.held == true { Image(systemName: "pin.fill").foregroundStyle(Workbench.accent).help(tr("已保留")) }
+                        if entry.downloaded == true { Image(systemName: "checkmark.circle").foregroundStyle(Workbench.verified).help(tr("已下载")) }
                         VStack(alignment: .trailing, spacing: 1) {
                             Text(entry.size.map(WorkspaceFormat.bytes) ?? "—")
                             if let date = entry.modified { Text(date.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary) }
                         }.font(Workbench.meta.monospacedDigit())
                     }.contentShape(Rectangle()).padding(.vertical, 3).tag(entry.id)
                      .contextMenu {
-                        Button("复制相对路径") { Self.copy(entry) }
+                        Button(tr("复制相对路径")) { Self.copy(entry) }
                         if entry.directory {
-                            Button("索引此目录…") { crawl.start(entry.parts, in: cloud) }.disabled(crawl.worker != nil)
+                            Button(tr("索引此目录…")) { crawl.start(entry.parts, in: cloud) }.disabled(crawl.worker != nil)
                         }
                      }
                 }.listStyle(.inset).scrollContentBackground(.hidden)
@@ -284,7 +284,7 @@ actor SearchIndex {
                  .onKeyPress(.space) { startPreview(); return .handled }
                  .onKeyPress(.return) { reveal(); return .handled }
                  .overlay { if hits.isEmpty && !refreshing {
-                    Text(cache.rows.isEmpty ? "在访达或应用中浏览云盘后，点刷新读取本机索引。" : "本机索引中没有匹配的项目").foregroundStyle(.secondary)
+                    Text(cache.rows.isEmpty ? tr("在访达或应用中浏览云盘后，点刷新读取本机索引。") : tr("本机索引中没有匹配的项目")).foregroundStyle(.secondary)
                  } }
             }
             Divider()
@@ -315,7 +315,7 @@ actor SearchIndex {
     private var bookmarks: some View {
         let choice = SearchFavorite(text: query.trimmingCharacters(in: .whitespacesAndNewlines), kind: kind, order: order)
         return Menu {
-            Button("收藏当前搜索") {
+            Button(tr("收藏当前搜索")) {
                 guard let account = cloud.savedConnectionID else { return }
                 favorites.insert(choice, at: 0)
                 SearchFavorite.store(favorites, account: account)
@@ -326,7 +326,7 @@ actor SearchIndex {
                     Button(saved.label) { query = saved.text; kind = saved.kind; order = saved.order }
                 }
                 Divider()
-                Menu("移除收藏") {
+                Menu(tr("移除收藏")) {
                     ForEach(favorites) { saved in
                         Button(saved.label) {
                             guard let account = cloud.savedConnectionID else { return }
@@ -337,26 +337,26 @@ actor SearchIndex {
                 }
             }
             Divider()
-            Button("查找大型视频") { query = "type:mp4,mov,mkv size:>500MB"; kind = 0; order = 2 }
-            Button("最近 7 天的文档") { query = "type:doc,docx,pdf,xls,xlsx,ppt,pptx 最近7天"; kind = 0; order = 1 }
+            Button(tr("查找大型视频")) { query = "type:mp4,mov,mkv size:>500MB"; kind = 0; order = 2 }
+            Button(tr("最近 7 天的文档")) { query = tr("type:doc,docx,pdf,xls,xlsx,ppt,pptx 最近7天"); kind = 0; order = 1 }
         } label: {
             Image(systemName: favorites.contains { $0.label == choice.label } ? "star.fill" : "star")
-        }.menuStyle(.borderlessButton).fixedSize().help("收藏搜索和常用条件")
+        }.menuStyle(.borderlessButton).fixedSize().help(tr("收藏搜索和常用条件"))
     }
 
     private var footer: some View {
         HStack {
             VStack(alignment: .leading, spacing: 3) {
-                Text(warning.isEmpty ? "匹配 \(hits.count) 项\(hits.count > 300 ? " · 显示前 300 项" : "")" : warning)
+                Text(warning.isEmpty ? tr("匹配 \(hits.count) 项\(hits.count > 300 ? tr(" · 显示前 300 项") : "")") : warning)
                     .foregroundStyle(warning.isEmpty ? Workbench.ink : Workbench.warning).lineLimit(2)
                 if cache.captured != .distantPast {
-                    Text("本机\(cache.partial ? "部分" : "")索引 · \(cache.captured.formatted()) · 路径可能已变动")
+                    Text(tr("本机\(cache.partial ? tr("部分") : "")索引 · \(cache.captured.formatted()) · 路径可能已变动"))
                         .foregroundStyle(.secondary).lineLimit(1)
                 }
             }.font(Workbench.meta)
             Spacer()
-            Button("预览") { startPreview() }.disabled(selected?.directory != false).help("选中列表后按空格预览，会下载内容")
-            Button("在访达定位") { reveal() }.buttonStyle(MochiButtonStyle()).disabled(selected == nil || !cloud.nativeFinderEnabled)
+            Button(tr("预览")) { startPreview() }.disabled(selected?.directory != false).help(tr("选中列表后按空格预览，会下载内容"))
+            Button(tr("在访达定位")) { reveal() }.buttonStyle(MochiButtonStyle()).disabled(selected == nil || !cloud.nativeFinderEnabled)
         }.padding(14)
     }
     private func move(_ step: Int) {
@@ -368,7 +368,7 @@ actor SearchIndex {
         refreshing = true
         defer { refreshing = false }
         favorites = []; warning = ""; id = nil; hits = []; cache = .init(); preview = nil; snapshot = nil; previewTask?.cancel()
-        guard let account = cloud.savedConnectionID else { warning = "请先设置连接"; return }
+        guard let account = cloud.savedConnectionID else { warning = tr("请先设置连接"); return }
         favorites = SearchFavorite.read(account)
         let saved = await SearchIndex.shared.cached(account)
         guard cloud.savedConnectionID == account, !Task.isCancelled else { return }
@@ -379,7 +379,7 @@ actor SearchIndex {
                 guard cloud.savedConnectionID == account, !Task.isCancelled else { return }
                 let updated = await SearchIndex.shared.merge(reply.rows, account: account, truncated: reply.truncated, scope: .finder)
                 if cloud.savedConnectionID == account && !Task.isCancelled { cache = updated }
-            } catch { warning = "访达暂不可用，显示上次索引" }
+            } catch { warning = tr("访达暂不可用，显示上次索引") }
         }
     }
     static func copy(_ hit: IndexHit) {
@@ -393,7 +393,7 @@ actor SearchIndex {
         previewTask?.cancel()
         previewTask = Task {
             do {
-                warning = "正在确认位置…"
+                warning = tr("正在确认位置…")
                 let c = try cloud.accessCredentials()
                 guard c.connectionID == account else { throw FileCacheError.remoteChanged }
                 let remote = try hit.parts.reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: $0, name: $1) }
@@ -401,10 +401,10 @@ actor SearchIndex {
                 guard account == cloud.savedConnectionID, !Task.isCancelled else { return }
                 guard let live else {
                     let updated = await SearchIndex.shared.merge([], account: account, scope: .remove(hit.parts))
-                    if account == cloud.savedConnectionID { cache = updated; warning = "云端已找不到此位置，已移除旧索引。" }
+                    if account == cloud.savedConnectionID { cache = updated; warning = tr("云端已找不到此位置，已移除旧索引。") }
                     return
                 }
-                guard hit.accepts(live) else { throw CloudFailure("此路径的内容已变化，请先更新目录索引。") }
+                guard hit.accepts(live) else { throw CloudFailure(tr("此路径的内容已变化，请先更新目录索引。")) }
                 let rules = try await NativeProviderHost.protectedTrash(account: account, .init(action: .rules))
                 guard account == cloud.savedConnectionID, cloud.mountedPath == root, !Task.isCancelled else { return }
                 let target = try BrowserSafety.finderSelection(hit.parts, in: URL(fileURLWithPath: root), rules: rules)
@@ -417,9 +417,9 @@ actor SearchIndex {
         guard let hit = selected, !hit.directory, hit.visible, let key = cloud.savedConnectionID else { return }
         if NetworkPolicy.shared.deferBackground || (hit.size ?? .max) > 50_000_000 {
             let alert = NSAlert()
-            alert.messageText = "下载临时副本进行预览？"
-            alert.informativeText = hit.size.map(WorkspaceFormat.bytes) ?? "文件大小未知"
-            alert.addButton(withTitle: "取消"); alert.addButton(withTitle: "下载并预览")
+            alert.messageText = tr("下载临时副本进行预览？")
+            alert.informativeText = hit.size.map(WorkspaceFormat.bytes) ?? tr("文件大小未知")
+            alert.addButton(withTitle: tr("取消")); alert.addButton(withTitle: tr("下载并预览"))
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         previewTask?.cancel()
@@ -430,7 +430,7 @@ actor SearchIndex {
                 let url = try hit.parts.reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint: c.endpoint, directory: $0, name: $1) }
                 guard let live = try await DAVFiles.metadata(at: url, credentials: c), !live.isDirectory,
                       hit.accepts(live) else { throw FileCacheError.remoteChanged }
-                warning = "正在读取预览…"
+                warning = tr("正在读取预览…")
                 let result = try await ConflictSnapshot.read(live, using: c)
                 guard !Task.isCancelled, cloud.savedConnectionID == key else { return }
                 warning = ""; snapshot = result; preview = result.file

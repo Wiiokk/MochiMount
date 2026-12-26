@@ -7,16 +7,16 @@ enum ProviderWriteError: LocalizedError {
     case cleanup(String)
     var errorDescription: String? {
         switch self {
-        case .versionChanged: return "云端项目已有更新，本地更改已保留。请核对最新版本后重试。"
-        case .missingValidation: return "云端未提供可用于安全替换的版本信息，本地更改已保留。"
-        case .readOnly: return "此连接当前为只读。"
-        case .directoryNotEmpty: return "文件夹内仍有项目。"
-        case .incompleteDirectory: return "无法完整读取文件夹内容，已停止操作。请检查子项权限并刷新目录后再试。"
-        case .contentMismatch: return "云端内容未通过 SHA-256 校验。本机原件已保留，请核对云端文件。"
-        case .missingContents: return "当前没有可上传的文件内容。"
-        case .fileType: return "此云盘支持普通文件和文件夹。"
-        case .recovery(let name, let detail): return "未能确认操作完成。原件可能保存在同目录的“\(name)”，请核对后恢复。\(detail)"
-        case .cleanup(let name): return "新版已提交，旧版本备份“\(name)”仍在原目录。"
+        case .versionChanged: return tr("云端项目已有更新，本地更改已保留。请核对最新版本后重试。")
+        case .missingValidation: return tr("云端未提供可用于安全替换的版本信息，本地更改已保留。")
+        case .readOnly: return tr("此连接当前为只读。")
+        case .directoryNotEmpty: return tr("文件夹内仍有项目。")
+        case .incompleteDirectory: return tr("无法完整读取文件夹内容，已停止操作。请检查子项权限并刷新目录后再试。")
+        case .contentMismatch: return tr("云端内容未通过 SHA-256 校验。本机原件已保留，请核对云端文件。")
+        case .missingContents: return tr("当前没有可上传的文件内容。")
+        case .fileType: return tr("此云盘支持普通文件和文件夹。")
+        case .recovery(let name, let detail): return tr("未能确认操作完成。原件可能保存在同目录的“\(name)”，请核对后恢复。\(detail)")
+        case .cleanup(let name): return tr("新版已提交，旧版本备份“\(name)”仍在原目录。")
         }
     }
 }
@@ -194,7 +194,7 @@ enum ProviderDAVWrites {
             committed = try await Task.detached {
                 let journal = try ProviderRecovery(original.url, backup: slot, to: destination, deleting: false, credentials: c, backupSHA256: baseline)
                 defer { withExtendedLifetime(journal) {} }
-                recovery("若同步中断，原目录内的“" + slot.lastPathComponent + "”是本次操作的备份名。")
+                recovery(tr("若同步中断，原目录内的“") + slot.lastPathComponent + tr("”是本次操作的备份名。"))
                 // A replacement can discard the only intact cloud copy. Always verify both
                 // sides, even for a folder that does not request hashes for new uploads.
                 let parked = try await park(original, at: slot, baseline: baseline, verifyParkedBytes: true, c)
@@ -204,7 +204,7 @@ enum ProviderDAVWrites {
                 do { new = try await require(destination, c) }
                 catch { throw ProviderWriteError.recovery(parked.name, error.localizedDescription) }
                 guard !new.isDirectory, new.size == staged.size else {
-                    throw ProviderWriteError.recovery(parked.name, "云端未确认新文件字节数。")
+                    throw ProviderWriteError.recovery(parked.name, tr("云端未确认新文件字节数。"))
                 }
                 do {
                     let digest = try await fingerprint(new, c)
@@ -213,7 +213,7 @@ enum ProviderDAVWrites {
                         throw ProviderWriteError.versionChanged
                     }
                     new = after
-                } catch { throw ProviderWriteError.recovery(parked.name, "新版内容未通过核对，已保留备份。") }
+                } catch { throw ProviderWriteError.recovery(parked.name, tr("新版内容未通过核对，已保留备份。")) }
                 // Do not turn a successful edit into an automatic retry if old-version cleanup fails.
                 do {
                     // The callback only claims an older version after the replacement is durable.
@@ -221,7 +221,7 @@ enum ProviderDAVWrites {
                     if try await !archivePrevious(parked, baseline) { try await removeUnchanged(parked, c) }
                     journal.resolved()
                 } catch {
-                    await warning("新版已提交，旧版归档未确认。请核对最近删除或原目录的“" + parked.name + "”。" + error.localizedDescription)
+                    await warning(tr("新版已提交，旧版归档未确认。请核对最近删除或原目录的“") + parked.name + tr("”。") + error.localizedDescription)
                 }
                 return new
             }.value
@@ -270,7 +270,7 @@ enum ProviderDAVWrites {
         try await Task.detached {
             let journal = try ProviderRecovery(original.url, backup: slot, to: nil, deleting: true, credentials: c, backupSHA256: baseline)
             defer { withExtendedLifetime(journal) {} }
-            recovery("若删除中断，请在原目录检查“" + slot.lastPathComponent + "”。")
+            recovery(tr("若删除中断，请在原目录检查“") + slot.lastPathComponent + tr("”。"))
             let parked = try await park(original, at: slot, baseline: baseline, c)
             do {
                 try await validateParked(parked)

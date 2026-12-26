@@ -6,7 +6,7 @@ import Foundation
 
     private static func send(_ request: NativeBrokerRequest) async throws -> NativeBrokerReply {
         guard let bundle = Bundle(url: broker), let executable = bundle.executableURL else {
-            throw CloudFailure("当前构建未包含原生访达组件，请打开完整的 MochiMount 应用。")
+            throw CloudFailure(tr("当前构建未包含原生访达组件，请打开完整的 MochiMount 应用。"))
         }
         try Task.checkCancellation()
         if request.canReuseStatusPipe, BrokerStatusIO.supported(by: bundle.infoDictionary,
@@ -25,7 +25,7 @@ import Foundation
             task.standardOutput = output
             task.standardError = FileHandle.nullDevice
             let payload = try JSONEncoder().encode(request)
-            guard payload.count <= 1_048_576 else { throw CloudFailure("访达配置请求过长。") }
+            guard payload.count <= 1_048_576 else { throw CloudFailure(tr("访达配置请求过长。")) }
             try execution.start(task)
             let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
             // Preserving locally modified documents during removal can take longer than a status query.
@@ -47,10 +47,10 @@ import Foundation
             var data = Data()
             while let part = try output.fileHandleForReading.read(upToCount: 65_536), !part.isEmpty {
                 data.append(part)
-                guard data.count <= 8 * 1024 * 1024 else { throw CloudFailure("访达组件返回的信息过长。") }
+                guard data.count <= 8 * 1024 * 1024 else { throw CloudFailure(tr("访达组件返回的信息过长。")) }
             }
             task.waitUntilExit()
-            guard task.terminationStatus == 0, !data.isEmpty else { throw CloudFailure("访达组件未能完成请求，请重新打开 MochiMount。") }
+            guard task.terminationStatus == 0, !data.isEmpty else { throw CloudFailure(tr("访达组件未能完成请求，请重新打开 MochiMount。")) }
             let reply = try JSONDecoder().decode(NativeBrokerReply.self, from: data)
             if let error = reply.error { throw CloudFailure(error) }
             return reply
@@ -74,13 +74,13 @@ import Foundation
     }
     static func protectedTrash(account: String, _ request: FinderTrashRequest) async throws -> FinderTrashSnapshot {
         guard let result = try await send(.init(operation: .protectedTrash, account: account, trashRequest: request)).trashSnapshot else {
-            throw CloudFailure("访达尚未返回最近删除记录。")
+            throw CloudFailure(tr("访达尚未返回最近删除记录。"))
         }
         return result
     }
     static func archiveVersion(account: String, original: URL, parked: URL, proof: Data) async throws -> Bool {
         let result = try await protectedTrash(account: account, .init(action: .archiveVersion, original: original, parked: parked, proof: proof))
-        guard let archived = result.archivedVersion else { throw CloudFailure("未收到历史版本保存凭据，请保留恢复副本。") }
+        guard let archived = result.archivedVersion else { throw CloudFailure(tr("未收到历史版本保存凭据，请保留恢复副本。")) }
         return archived
     }
     static func enhancedVerification(account: String, endpoint: URL, remote: URL) async throws -> Bool {
@@ -88,7 +88,7 @@ import Foundation
         let path = Array(remote.pathComponents.dropFirst(endpoint.pathComponents.count))
         let rules = try await protectedTrash(account: account, .init(action: .rules))
         if let vault = rules.reservedDirectory, path.first == vault {
-            throw CloudFailure("无法写入 MochiMount 恢复目录。请选用其他位置。")
+            throw CloudFailure(tr("无法写入 MochiMount 恢复目录。请选用其他位置。"))
         }
         return rules.requiresVerification(path)
     }
@@ -97,7 +97,7 @@ import Foundation
     }
     static func enable(account: String, endpoint: URL) async throws -> URL {
         guard let root = try await send(.init(operation: .enable, account: account, endpoint: endpoint)).root else {
-            throw CloudFailure("系统未能创建访达位置。")
+            throw CloudFailure(tr("系统未能创建访达位置。"))
         }
         return root
     }
@@ -106,7 +106,7 @@ import Foundation
     }
     static func configured(account: String) async throws -> Bool { try await send(.init(operation: .configured, account: account)).flag }
     static func disable(account: String) async throws {
-        guard Bundle(url: broker) != nil else { throw CloudFailure("访达组件缺失，无法确认位置状态。请使用完整的 MochiMount.app。") }
+        guard Bundle(url: broker) != nil else { throw CloudFailure(tr("访达组件缺失，无法确认位置状态。请使用完整的 MochiMount.app。")) }
         _ = try await send(.init(operation: .disable, account: account))
     }
     static func refresh(account: String) async throws { _ = try await send(.init(operation: .refresh, account: account)) }
@@ -115,13 +115,13 @@ import Foundation
     }
     static func cacheTool(account: String, _ input: CacheToolRequest) async throws -> CacheToolResult {
         guard let report = try await send(.init(operation: .cacheTool, account: account, cacheTool: input)).cacheResult else {
-            throw CloudFailure("访达未返回缓存处理结果。")
+            throw CloudFailure(tr("访达未返回缓存处理结果。"))
         }
         return report
     }
     static func offlineReadiness(account: String, refresh: Bool, localOnly: Bool = false) async throws -> FinderOfflineSnapshot {
         guard let snapshot = try await send(.init(operation: localOnly ? .offlineLocal : .offlineReadiness, account: account, refreshReadiness: refresh)).offlineReadiness else {
-            throw CloudFailure("访达尚未返回文件夹离线状态。")
+            throw CloudFailure(tr("访达尚未返回文件夹离线状态。"))
         }
         return snapshot
     }
@@ -134,14 +134,14 @@ import Foundation
     }
     static func library(account: String, includeIndex: Bool) async throws -> LibrarySnapshot {
         guard let result = try await send(.init(operation: .librarySnapshot, account: account, refreshReadiness: includeIndex)).librarySnapshot
-        else { throw CloudFailure("请检查访达扩展是否已更新。") }
+        else { throw CloudFailure(tr("请检查访达扩展是否已更新。")) }
         return result
     }
     static func activity(account: String) async throws -> Data? { try await send(.init(operation: .activity, account: account)).activity }
     static func reviewPriorChanges(account: String, ids: Set<UUID>) async throws -> PendingReview {
         guard let report = try await send(.init(operation: .reviewPriorChanges, account: account,
                                                 transferIDs: Array(ids))).pendingReview,
-              report.valid(for: ids) else { throw CloudFailure("访达未能核对这些记录。") }
+              report.valid(for: ids) else { throw CloudFailure(tr("访达未能核对这些记录。")) }
         return report
     }
     static func cancelDownload(account: String, id: UUID) async throws {
@@ -156,13 +156,13 @@ import Foundation
     }
     static func conflictLocations(account: String, id: UUID) async throws -> ConflictLocations {
         guard let pair = try await send(.init(operation: .conflictLocations, account: account, transferID: id)).conflictLocations else {
-            throw CloudFailure("访达没有返回文件位置。")
+            throw CloudFailure(tr("访达没有返回文件位置。"))
         }
         return pair
     }
     static func pinSelection(account: String, ticket: UUID) async throws -> FinderPinSelection {
         guard let selection = try await send(.init(operation: .pinSelection, account: account, transferID: ticket)).pinSelection else {
-            throw CloudFailure("访达未返回选中的项目。")
+            throw CloudFailure(tr("访达未返回选中的项目。"))
         }
         return selection
     }
@@ -173,14 +173,14 @@ import Foundation
 
     static func verificationTarget(account: String, ticket: UUID) async throws -> FinderVerificationTarget {
         guard let target = try await send(.init(operation: .verificationTarget, account: account, transferID: ticket)).verificationTarget else {
-            throw CloudFailure("访达未返回选中的文件。")
+            throw CloudFailure(tr("访达未返回选中的文件。"))
         }
         return target
     }
 
     static func checkUpload(account: String, id: UUID) async throws -> UploadCloudCheck {
         guard let result = try await send(.init(operation: .verifyUpload, account: account, transferID: id)).uploadCheck else {
-            throw CloudFailure("访达未返回核对结果。")
+            throw CloudFailure(tr("访达未返回核对结果。"))
         }
         return result
     }

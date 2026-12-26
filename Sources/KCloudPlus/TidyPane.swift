@@ -22,13 +22,13 @@ import SwiftUI
     func load(_ key: String?) {
         connection = key
         do { history = try key.map(TidyLog.load) ?? [] }
-        catch { note = "无法读取历史。为避免覆盖原记录，暂停整理。" }
+        catch { note = tr("无法读取历史。为避免覆盖原记录，暂停整理。") }
     }
     func cancel() { running?.cancel() }
     func scan(_ cloud: CloudModel, _ root: URL) {
         let panel = NSOpenPanel()
         panel.directoryURL = root; panel.canChooseDirectories = true; panel.canChooseFiles = false
-        panel.prompt = "检查此目录"; panel.message = "只读取所选云盘目录的名称、大小和时间，不下载文件内容。"
+        panel.prompt = tr("检查此目录"); panel.message = tr("只读取所选云盘目录的名称、大小和时间，不下载文件内容。")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let current = try DropDestinations.components(of:url,in:root)
@@ -36,7 +36,7 @@ import SwiftUI
             let c = try cloud.accessCredentials()
             guard c.connectionID == connection else { throw DAVFileError.stale }
             files = []; selected.removeAll(); path = current; busy = true; filter = .all
-            status = "正在读取目录…"; note = ""
+            status = tr("正在读取目录…"); note = ""
             running = Task {
                 defer { busy = false }
                 do {
@@ -44,8 +44,8 @@ import SwiftUI
                     try Task.checkCancellation()
                     guard connection == cloud.savedConnectionID else { throw DAVFileError.stale }
                     files = results
-                    status = "\(results.count) 项" + (missing == 0 ? " · 检查完成" : " · 有未检查的项目或目录")
-                } catch { status = ""; note = Task.isCancelled ? "已停止检查" : error.localizedDescription }
+                    status = tr("\(results.count) 项") + (missing == 0 ? tr(" · 检查完成") : tr(" · 有未检查的项目或目录"))
+                } catch { status = ""; note = Task.isCancelled ? tr("已停止检查") : error.localizedDescription }
             }
         } catch { note = error.localizedDescription }
     }
@@ -53,8 +53,8 @@ import SwiftUI
         let destinations = DropDestinations()
         if let folder = destinations.openGrant(in:root,account:key) { return folder }
         let p = NSOpenPanel()
-        p.directoryURL = root; p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = "允许整理"
-        p.message = "选择「123云盘」根目录，仅移动稍后预览并确认的项目。"
+        p.directoryURL = root; p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = tr("允许整理")
+        p.message = tr("选择「123云盘」根目录，仅移动稍后预览并确认的项目。")
         guard p.runModal() == .OK, let url = p.url else { throw CancellationError() }
         guard url.standardizedFileURL == root.standardizedFileURL || url.standardizedFileURL.path == root.standardizedFileURL.path,
               url.startAccessingSecurityScopedResource() else { throw FileCacheError.unsafe }
@@ -73,7 +73,7 @@ import SwiftUI
             var used = Set<String>()
             let chosen = visible.filter { selected.contains($0.id) && !$0.remote.isDirectory }
             for (i,item) in chosen.enumerated() {
-                guard let name = naming.output(item.remote,ordinal:i+1) else { throw CloudFailure("名称无效或无法读取修改时间。请调整命名规则。") }
+                guard let name = naming.output(item.remote,ordinal:i+1) else { throw CloudFailure(tr("名称无效或无法读取修改时间。请调整命名规则。")) }
                 let to = Array(item.path.dropLast()) + name
                 try TidyChange.validate(item.path); try TidyChange.validate(to)
                 if to == item.path { continue }
@@ -82,11 +82,11 @@ import SwiftUI
                 let stamp = try TidyStamp.read(source)
                 guard item.remote.size == stamp.bytes, !FileManager.default.fileExists(atPath:dest.path),
                       used.insert(UploadPreflight.nameKey(to.joined(separator:"/"))).inserted else {
-                    throw CloudFailure("存在同名目标、版本不明或本机变化。请刷新目录或调整名称。")
+                    throw CloudFailure(tr("存在同名目标、版本不明或本机变化。请刷新目录或调整名称。"))
                 }
                 plans.append(.init(before:item.path,after:to,version:stamp))
             }
-            guard !plans.isEmpty else { throw CloudFailure("没有可应用的变化。请选择文件并修改命名规则。") }
+            guard !plans.isEmpty else { throw CloudFailure(tr("没有可应用的变化。请选择文件并修改命名规则。")) }
             preview = plans; confirm = true
         } catch is CancellationError {} catch { note = error.localizedDescription }
     }
@@ -104,13 +104,13 @@ import SwiftUI
                 let c = try workspace.dropCredentials(account:key)
                 for change in batch {
                     try Task.checkCancellation()
-                    status = "复核并提交 \(done+1) / \(batch.count)"
+                    status = tr("复核并提交 \(done+1) / \(batch.count)")
                     try await workspace.validateDropDomain(account:key,root:root)
                     let rules = try await NativeProviderHost.protectedTrash(account:key,.init(action:.rules))
                     let src = reversing ? change.after : change.before
                     let dst = reversing ? change.before : change.after
                     guard rules.globalWriteHold == nil, src.first != rules.reservedDirectory, dst.first != rules.reservedDirectory,
-                          !cloud.savedReadOnly, workspace.unsettled.isEmpty else { throw CloudFailure("请先完成传输并确认目录允许写入。") }
+                          !cloud.savedReadOnly, workspace.unsettled.isEmpty else { throw CloudFailure(tr("请先完成传输并确认目录允许写入。")) }
                     let remote = try src.reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint:c.endpoint,directory:$0,name:$1) }
                     let target = try dst.reduce(c.endpoint) { try DAVFiles.safeChildURL(endpoint:c.endpoint,directory:$0,name:$1) }
                     let live = try await ProviderDAVWrites.require(remote,c)
@@ -140,10 +140,10 @@ import SwiftUI
                     try TidyLog.save(log,key)
                     history = log
                 }
-                status = "已交给访达 \(done) 项，请在传输队列核对同步状态。"
+                status = tr("已交给访达 \(done) 项，请在传输队列核对同步状态。")
             } catch {
-                status = "已提交 \(done) 项"
-                note = Task.isCancelled ? "已停止，已提交的项目保留。" : "操作已停止。" + error.localizedDescription
+                status = tr("已提交 \(done) 项")
+                note = Task.isCancelled ? tr("已停止，已提交的项目保留。") : tr("操作已停止。") + error.localizedDescription
             }
             if done > 0 { selected.removeAll(); files = []; mode = 1; workspace.refreshFinderActivity() }
         }
@@ -157,16 +157,16 @@ import SwiftUI
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
-                Picker("视图",selection:$desk.mode) {
-                    Text("整理助手").tag(0);Text("操作历史").tag(1)
-                }.labelsHidden().pickerStyle(.segmented).frame(width:193)
+                Picker(tr("视图"),selection:$desk.mode) {
+                    Text(tr("整理助手")).tag(0);Text(tr("操作历史")).tag(1)
+                }.labelsHidden().mochiAdaptivePicker()
                 Spacer()
                 if desk.busy {
                     ProgressView().controlSize(.small)
-                    Button("停止") { desk.cancel() }.mochiSecondaryControl()
+                    Button(tr("停止")) { desk.cancel() }.mochiSecondaryControl()
                 } else if desk.mode == 0 {
-                    Toggle("含子目录",isOn:$desk.recursive).toggleStyle(.checkbox).font(Workbench.note)
-                    Button("选择云盘目录…") { if let root = cloud.finderRoot { desk.scan(cloud,root) } }.disabled(!cloud.nativeFinderEnabled)
+                    Toggle(tr("含子目录"),isOn:$desk.recursive).toggleStyle(.checkbox).font(Workbench.note)
+                    Button(tr("选择云盘目录…")) { if let root = cloud.finderRoot { desk.scan(cloud,root) } }.disabled(!cloud.nativeFinderEnabled)
                 }
             }
             if !desk.note.isEmpty {
@@ -178,10 +178,10 @@ import SwiftUI
                 Spacer()
                 VStack(spacing:13) {
                     Image(systemName:"folder.badge.gearshape").font(.system(size:38,weight:.light)).foregroundStyle(Workbench.accent)
-                    Text("给文件夹理个顺序").font(Workbench.title)
-                    Text(cloud.nativeFinderEnabled ? "查找相似名称、大文件和空目录，预览批量更名或按月归档。" : "请先启用访达位置。")
+                    Text(tr("给文件夹理个顺序")).font(Workbench.title)
+                    Text(cloud.nativeFinderEnabled ? tr("查找相似名称、大文件和空目录，预览批量更名或按月归档。") : tr("请先启用访达位置。"))
                         .font(Workbench.label).foregroundStyle(Workbench.stone)
-                    Text("每次最多检查 250 个目录、列出 1 万项。不会自动删除文件。").font(Workbench.meta).foregroundStyle(Workbench.stone)
+                    Text(tr("每次最多检查 250 个目录、列出 1 万项。不会自动删除文件。")).font(Workbench.meta).foregroundStyle(Workbench.stone)
                 }.frame(maxWidth:.infinity)
                 Spacer()
             } else { results }
@@ -192,26 +192,26 @@ import SwiftUI
     }
     private var ledger: some View {
         VStack(alignment:.leading,spacing:12) {
-            Text("整理操作按时间记录。撤销会检查原路径、文件身份和修改时间；若有变化将停止。")
+            Text(tr("整理操作按时间记录。撤销会检查原路径、文件身份和修改时间；若有变化将停止。"))
                 .font(Workbench.note).foregroundStyle(Workbench.stone)
             List {
-                Section("更名与移动") {
-                    if desk.history.isEmpty { Text("尚无整理操作").foregroundStyle(.secondary) }
+                Section(tr("更名与移动")) {
+                    if desk.history.isEmpty { Text(tr("尚无整理操作")).foregroundStyle(.secondary) }
                     ForEach(desk.history) { row in
                         HStack {
                             VStack(alignment:.leading,spacing:3) {
                                 Text(row.path).font(Workbench.label).lineLimit(1).truncationMode(.middle)
-                                Text(row.date.formatted() + "  ·  原名 " + row.undoTitle).font(Workbench.meta).foregroundStyle(.secondary).lineLimit(1)
+                                Text(row.date.formatted() + tr("  ·  原名 ") + row.undoTitle).font(Workbench.meta).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            if row.pending { Text("请在访达核实").foregroundStyle(Workbench.warning) }
-                            else if row.undone != nil { Text("已提交撤销").foregroundStyle(.secondary) }
-                            else { Button("撤销…") { desk.review(cloud,undo:row) }.mochiSecondaryControl()
+                            if row.pending { Text(tr("请在访达核实")).foregroundStyle(Workbench.warning) }
+                            else if row.undone != nil { Text(tr("已提交撤销")).foregroundStyle(.secondary) }
+                            else { Button(tr("撤销…")) { desk.review(cloud,undo:row) }.mochiSecondaryControl()
                                     .disabled(desk.busy || cloud.savedReadOnly || !cloud.nativeFinderEnabled) }
                         }.padding(.vertical,4)
                     }
                 }
-                Section("可追溯的传输") {
+                Section(tr("可追溯的传输")) {
                     ForEach(workspace.jobs.prefix(100)) { job in
                         Button {
                             workspace.requestedTransferID = job.id
@@ -228,20 +228,20 @@ import SwiftUI
                     }
                 }
             }.listStyle(.inset).scrollContentBackground(.hidden).mochiPaper()
-            Button("查看最近删除与历史版本") { cloud.pendingPage = "trash" }.mochiSecondaryControl()
+            Button(tr("查看最近删除与历史版本")) { cloud.pendingPage = "trash" }.mochiSecondaryControl()
         }
     }
     private var results: some View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
-                Picker("显示",selection:$desk.filter) {
-                    ForEach(TidyKind.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                Picker(tr("显示"),selection:$desk.filter) {
+                    ForEach(TidyKind.allCases,id:\.self) { Text(MochiLanguage.label($0.rawValue)).tag($0) }
                 }.frame(width:168).onChange(of:desk.filter) { _,_ in desk.selected.removeAll() }
                 Spacer()
-                Text("\(desk.visible.count) 项 · 选中 \(desk.selected.count)").font(Workbench.note)
-                Button("全选") { desk.selected = Set(desk.visible.map(\.id)) }.mochiSecondaryControl()
+                Text(tr("\(desk.visible.count) 项 · 选中 \(desk.selected.count)")).font(Workbench.note)
+                Button(tr("全选")) { desk.selected = Set(desk.visible.map(\.id)) }.mochiSecondaryControl()
             }
-            if desk.filter == .duplicate { Text("同大小只是候选。可在本机存储中对已有下载做内容查重。").font(Workbench.note) }
+            if desk.filter == .duplicate { Text(tr("同大小只是候选。可在本机存储中对已有下载做内容查重。")).font(Workbench.note) }
             List(desk.visible,selection:$desk.selected) { row in
                 HStack {
                     FileGlyph(name:row.remote.name,directory:row.remote.isDirectory,side:22)
@@ -251,26 +251,26 @@ import SwiftUI
                     Button {
                         guard let root = cloud.finderRoot else { return }
                         NSWorkspace.shared.activateFileViewerSelecting([row.path.reduce(root){$0.appendingPathComponent($1)}])
-                    } label: { Image(systemName:"arrow.up.right.square") }.buttonStyle(.plain).help("在访达中定位")
+                    } label: { Image(systemName:"arrow.up.right.square") }.buttonStyle(.plain).help(tr("在访达中定位"))
                 }.tag(row.id)
             }.listStyle(.inset).scrollContentBackground(.hidden).mochiPaper()
             if desk.filter != .empty {
                 HStack {
-                    TextField("前缀或新名称",text:$desk.naming.prefix)
-                    TextField("查找",text:$desk.naming.find)
-                    TextField("替换为",text:$desk.naming.replace)
-                    TextField("后缀",text:$desk.naming.suffix)
+                    TextField(tr("前缀或新名称"),text:$desk.naming.prefix)
+                    TextField(tr("查找"),text:$desk.naming.find)
+                    TextField(tr("替换为"),text:$desk.naming.replace)
+                    TextField(tr("后缀"),text:$desk.naming.suffix)
                 }
                 HStack {
-                    Toggle("替换主名",isOn:$desk.naming.replaceStem)
-                    Toggle("加序号",isOn:$desk.naming.sequence)
-                    Toggle("加日期",isOn:$desk.naming.date)
-                    Toggle("小写扩展名",isOn:$desk.naming.lower)
+                    Toggle(tr("替换主名"),isOn:$desk.naming.replaceStem)
+                    Toggle(tr("加序号"),isOn:$desk.naming.sequence)
+                    Toggle(tr("加日期"),isOn:$desk.naming.date)
+                    Toggle(tr("小写扩展名"),isOn:$desk.naming.lower)
                 }.toggleStyle(.checkbox).font(Workbench.note)
                 HStack {
-                    Toggle("按修改年月分目录",isOn:$desk.naming.group).toggleStyle(.checkbox)
+                    Toggle(tr("按修改年月分目录"),isOn:$desk.naming.group).toggleStyle(.checkbox)
                     Spacer()
-                    Button("预览整理…") { desk.review(cloud) }
+                    Button(tr("预览整理…")) { desk.review(cloud) }
                         .disabled(desk.selected.isEmpty || desk.busy || cloud.savedReadOnly || !cloud.nativeFinderEnabled)
                 }
             }
@@ -278,8 +278,8 @@ import SwiftUI
     }
     private var confirmation: some View {
         VStack(alignment:.leading,spacing:14) {
-            Text(desk.undo ? "确认撤销这次整理？" : "确认整理 \(desk.preview.count) 个文件？").font(Workbench.title)
-            Text("仅提交到访达，不覆盖已有文件。操作可在历史中逐项尝试撤销。").font(Workbench.note)
+            Text(desk.undo ? tr("确认撤销这次整理？") : tr("确认整理 \(desk.preview.count) 个文件？")).font(Workbench.title)
+            Text(tr("仅提交到访达，不覆盖已有文件。操作可在历史中逐项尝试撤销。")).font(Workbench.note)
             List(desk.preview) { change in
                 VStack(alignment:.leading,spacing:3) {
                     Text(desk.undo ? change.path : change.undoTitle).foregroundStyle(.secondary)
@@ -288,8 +288,8 @@ import SwiftUI
             }
             HStack {
                 Spacer()
-                Button("取消") { desk.confirm = false }.keyboardShortcut(.cancelAction)
-                Button("确认提交") { desk.apply(workspace,cloud) }.buttonStyle(MochiButtonStyle())
+                Button(tr("取消")) { desk.confirm = false }.keyboardShortcut(.cancelAction)
+                Button(tr("确认提交")) { desk.apply(workspace,cloud) }.buttonStyle(MochiButtonStyle())
             }
         }.frame(width:500,height:360).padding(20)
     }

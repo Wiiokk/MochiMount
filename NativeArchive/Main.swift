@@ -76,7 +76,7 @@ final class ArchiveLaunch: NSObject, NSXPCListenerDelegate, BandizipLauncher {
         let workspace = NSWorkspace.shared
         guard let application = BandizipInstallation.application() else {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError,
-                          userInfo: [NSLocalizedDescriptionKey: "请将签名有效的 Bandizip.app 或 Bandizip365.app 安装到系统或个人的「应用程序」目录。"])
+                          userInfo: [NSLocalizedDescriptionKey: tr("请将签名有效的 Bandizip.app 或 Bandizip365.app 安装到系统或个人的「应用程序」目录。")])
         }
         // Prevent a known space shortfall before Bandizip materializes placeholders.
         // The expanded size of an encrypted archive is unknown until Bandizip reads it.
@@ -99,7 +99,7 @@ final class ArchiveLaunch: NSObject, NSXPCListenerDelegate, BandizipLauncher {
         }
         if let free, free <= incoming {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError,
-                          userInfo: [NSLocalizedDescriptionKey: "本机空间不足以下载源文件。请先在「本机存储」释放空间。"])
+                          userInfo: [NSLocalizedDescriptionKey: tr("本机空间不足以下载源文件。请先在「本机存储」释放空间。")])
         }
         // Launch Services discards arguments from a sandboxed caller. This private
         // service can only run the two vendor commands on files chosen in Finder.

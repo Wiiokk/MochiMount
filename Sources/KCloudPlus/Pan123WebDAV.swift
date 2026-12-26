@@ -20,9 +20,9 @@ enum Pan123WebDAV {
 
         var errorDescription: String? {
             switch self {
-            case .forbidden(let symbol): return "123 云盘的名称不能包含「\(symbol)」。请换成连字符或下划线。"
-            case .tooLong: return "名称超过 255 个字符。请缩短名称，保留需要的文件扩展名。"
-            case .allSpaces: return "123 云盘的名称不能全部为空格。请输入至少一个可见字符。"
+            case .forbidden(let symbol): return tr("123 云盘的名称不能包含「\(symbol)」。请换成连字符或下划线。")
+            case .tooLong: return tr("名称超过 255 个字符。请缩短名称，保留需要的文件扩展名。")
+            case .allSpaces: return tr("123 云盘的名称不能全部为空格。请输入至少一个可见字符。")
             }
         }
     }

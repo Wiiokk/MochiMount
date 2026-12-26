@@ -77,25 +77,25 @@ enum TransferLedger {
             let primary = try readIfPresent(file)
             if let primary {
                 if let jobs = decoded(primary) {
-                    return interrupted ? paused(jobs, reason: "上次队列保存中断，记录可能已过期。") : Read(items: jobs)
+                    return interrupted ? paused(jobs, reason: tr("上次队列保存中断，记录可能已过期。")) : Read(items: jobs)
                 }
                 try quarantine(primary, at: file)
                 let jobs = salvage(primary)
-                if !jobs.isEmpty { return paused(jobs, reason: "已隔离损坏记录，找回 \(jobs.count) 项。") }
+                if !jobs.isEmpty { return paused(jobs, reason: tr("已隔离损坏记录，找回 \(jobs.count) 项。")) }
             }
-            let reason = primary == nil ? "队列文件缺失。" : "已隔离损坏的队列。"
+            let reason = primary == nil ? tr("队列文件缺失。") : tr("已隔离损坏的队列。")
             let previous = checkpoint(file)
             if let backup = try readIfPresent(previous) {
-                if let jobs = decoded(backup) { return paused(jobs, reason: reason + "已读取上次快照。") }
+                if let jobs = decoded(backup) { return paused(jobs, reason: reason + tr("已读取上次快照。")) }
                 try quarantine(backup, at: previous)
                 let jobs = salvage(backup)
-                if !jobs.isEmpty { return paused(jobs, reason: reason + "已从受损快照找回 \(jobs.count) 项。") }
+                if !jobs.isEmpty { return paused(jobs, reason: reason + tr("已从受损快照找回 \(jobs.count) 项。")) }
             } else if primary == nil, !interrupted {
                 return Read(items: [])
             }
-            return Read(items: [], notice: reason + "没有可恢复的快照。请检查本机原件。")
+            return Read(items: [], notice: reason + tr("没有可恢复的快照。请检查本机原件。"))
         } catch {
-            return Read(items: [], notice: "无法读取或隔离队列及快照，已阻止覆盖。请检查磁盘与文件权限后重启。", blocked: true)
+            return Read(items: [], notice: tr("无法读取或隔离队列及快照，已阻止覆盖。请检查磁盘与文件权限后重启。"), blocked: true)
         }
     }
 
@@ -104,11 +104,11 @@ enum TransferLedger {
             var item = job
             if item.state == .queued || item.state == .running {
                 item.state = .paused
-                item.message = "从队列中恢复，请确认目标后继续。"
+                item.message = tr("从队列中恢复，请确认目标后继续。")
             }
             return item
         }
-        return Read(items: rows, notice: reason + "请核对恢复的任务后再继续。")
+        return Read(items: rows, notice: reason + tr("请核对恢复的任务后再继续。"))
     }
 
     static func write(_ items: [CloudTransferItem], to file: URL) throws {
