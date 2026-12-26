@@ -1,8 +1,60 @@
+import CFNetwork
 import Foundation
+import Security
 import Testing
 @testable import KCloudPlus
 
 struct ConnectionHealthTests {
+    private var closedStream: [String: Any] {
+        ["_kCFStreamErrorDomainKey": Int(kCFStreamErrorDomainSSL),
+         "_kCFStreamErrorCodeKey": Int(errSSLClosedNoNotify)]
+    }
+
+    @Test func interruptedSecureProbeUsesTheExistingConnectionBackoff() {
+        let cause = NSError(domain: kCFErrorDomainCFNetwork as String,
+                            code: NSURLErrorSecureConnectionFailed, userInfo: closedStream)
+        for details in [closedStream, [NSUnderlyingErrorKey: cause],
+                        closedStream.merging([NSUnderlyingErrorKey: cause]) { _, v in v }] {
+            let failure = DAVProbeError.connectionFailure(URLError(.secureConnectionFailed, userInfo: details))
+            #expect(failure == .secureConnectionInterrupted)
+            #expect(ConnectionRecoveryPolicy.isTransient(failure))
+            #expect(!ConnectionRecoveryPolicy.needsAuthorization(failure))
+        }
+    }
+
+    @Test func unknownOrContradictoryTLSDiagnosticsStayBlocked() {
+        let certificateError = NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)
+        let conflictingCode = NSError(domain: kCFErrorDomainCFNetwork as String,
+                                      code: NSURLErrorSecureConnectionFailed,
+                                      userInfo: ["_kCFNetworkCFStreamSSLErrorOriginalValue": Int(errSSLBadCert)])
+        let overrides: [[String: Any]] = [
+            ["_kCFStreamErrorDomainKey": 1],
+            ["_kCFStreamErrorCodeKey": Int(errSSLXCertChainInvalid)],
+            [NSURLErrorFailingURLPeerTrustErrorKey: NSNull()],
+            [NSUnderlyingErrorKey: certificateError],
+            [NSUnderlyingErrorKey: conflictingCode],
+            [NSUnderlyingErrorKey: NSError(domain: "NotCFNetwork", code: NSURLErrorSecureConnectionFailed)]
+        ]
+        let incomplete: [[String: Any]] = [[:], ["_kCFStreamErrorCodeKey": Int(errSSLClosedNoNotify)]]
+        for details in incomplete + overrides.map({ closedStream.merging($0) { _, v in v } }) {
+            let failure = DAVProbeError.connectionFailure(URLError(.secureConnectionFailed, userInfo: details))
+            #expect(failure == .network(NSURLErrorSecureConnectionFailed))
+            #expect(!ConnectionRecoveryPolicy.isTransient(failure))
+        }
+    }
+
+    @Test func directTrustAndClientCertificateErrorsNeverTriggerAnAutomaticRetry() {
+        let codes: [URLError.Code] = [.serverCertificateHasBadDate, .serverCertificateUntrusted,
+                                      .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                                      .clientCertificateRejected, .clientCertificateRequired,
+                                      .appTransportSecurityRequiresSecureConnection]
+        for code in codes {
+            let failure = DAVProbeError.connectionFailure(URLError(code, userInfo: closedStream))
+            #expect(failure == .network(code.rawValue))
+            #expect(!ConnectionRecoveryPolicy.isTransient(failure))
+        }
+    }
+
     @Test func startupRegistrationRetriesPreserveExplicitIntent() {
         typealias Retry = ConnectionRecoveryPolicy.FinderRecovery
         #expect(Retry(record: .paused, mounted: false, onLaunch: true, reconnect: true, starting: true) == .stop)

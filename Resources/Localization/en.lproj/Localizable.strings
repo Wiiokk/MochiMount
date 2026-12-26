@@ -673,6 +673,7 @@
 "存储空间" = "Storage";
 "存在同名目标、版本不明或本机变化。请刷新目录或调整名称。" = "Name conflict, unknown version or local change. Refresh the folder or adjust the name.";
 "存在待同步操作或无法确认同步状态，已保留副本。" = "Sync pending or unknown. Copy kept.";
+"安全连接意外中断。请检查网络或代理设置。" = "The secure connection closed unexpectedly. Check your network or proxy settings.";
 "完成" = "Done";
 "完成传输、关闭占用的应用后刷新。尚未确定同步状态的文件会留在本机。" = "Finish transfers and close apps using the files, then refresh. Copies with unknown sync status stay local.";
 "完成后自动退出" = "Quit When Done";

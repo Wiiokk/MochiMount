@@ -90,7 +90,7 @@ struct ConnectionRecoveryPolicy {
 
     static func isTransient(_ error: Error) -> Bool {
         switch error as? DAVProbeError {
-        case .http(408), .http(425), .http(429), .http(500...599): return true
+        case .secureConnectionInterrupted, .http(408), .http(425), .http(429), .http(500...599): return true
         case .network(let code):
             return [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
                     NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet,

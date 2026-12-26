@@ -57,7 +57,9 @@ En cas de coupure, gardez le fichier source. L’app peut reprendre un télécha
 
 ## Nouveautés de la version 1.0
 
-Dans le **build 41**, **Problèmes de synchro** distingue le travail en cours du Finder, les éléments à vérifier et l’historique. Toute vérification incomplète reste en attente d’un nouveau contrôle automatique. Les liens vers les anciens dossiers sont réparés uniquement si les identifiants concordent. Après vérification de la source et de la destination, **Effacer** archive le problème sélectionné et les tentatives précédentes correspondantes. Une écriture refusée reste identifiée comme telle.
+Si « À propos de MochiMount » indique encore le build 41, installez la version du ZIP actuel. Lorsque le serveur a interrompu la connexion sécurisée sans préavis, l’app renouvelle la vérification en lecture seule après un délai. Les problèmes de certificat et les erreurs TLS inexpliquées demandent toujours votre attention.
+
+Dans le **build 42**, **Problèmes de synchro** distingue le travail en cours du Finder, les éléments à vérifier et l’historique. Toute vérification incomplète reste en attente d’un nouveau contrôle automatique. Les liens vers les anciens dossiers sont réparés uniquement si les identifiants concordent. Après vérification de la source et de la destination, **Effacer** archive le problème sélectionné et les tentatives précédentes correspondantes. Une écriture refusée reste identifiée comme telle.
 
 L’app, la barre des menus, les actions du Finder et les messages suivent les langues préférées de macOS. Les neuf options ci-dessus incluent le chinois simplifié et le chinois traditionnel. L’anglais sert de langue de secours. L’emplacement du Finder conserve le nom **123云盘**.
 

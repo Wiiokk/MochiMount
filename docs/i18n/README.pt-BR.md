@@ -57,7 +57,9 @@ Se a conexão cair, guarde o original. O app pode retomar downloads quando o ser
 
 ## Novidades da versão 1.0
 
-Na **compilação 41**, **Pendências** mostra separadamente a fila atual do Finder, os itens que exigem atenção e o histórico. Uma consulta incompleta mantém o estado indefinido e é repetida automaticamente. Vínculos antigos de pastas só são reparados quando os identificadores coincidem. Depois de conferir a origem e o destino, use **Limpar** para arquivar o problema selecionado e as tentativas anteriores correspondentes. Uma gravação recusada continua registrada como tal.
+Se “Sobre o MochiMount” ainda indicar a compilação 41, instale o ZIP atual. Ao confirmar que o outro lado encerrou a conexão segura sem aviso, o app repete a verificação somente de leitura após uma pausa. Problemas de certificado e falhas de TLS sem causa conhecida ainda exigem revisão.
+
+Na **compilação 42**, **Pendências** mostra separadamente a fila atual do Finder, os itens que exigem atenção e o histórico. Uma consulta incompleta mantém o estado indefinido e é repetida automaticamente. Vínculos antigos de pastas só são reparados quando os identificadores coincidem. Depois de conferir a origem e o destino, use **Limpar** para arquivar o problema selecionado e as tentativas anteriores correspondentes. Uma gravação recusada continua registrada como tal.
 
 O app, a barra de menus, as ações do Finder e os avisos seguem os idiomas preferidos do macOS. As nove opções acima incluem chinês simplificado e tradicional. Se nenhuma corresponder às preferências, o app usa inglês. O local no Finder mantém o nome **123云盘**.
 

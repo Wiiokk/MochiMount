@@ -1,14 +1,14 @@
 # Version history
 
-**[v1.0 · Build 41](https://github.com/Wiiokk/MochiMount/releases/tag/v1.0)** is the first public release. It adds clearer Finder status, safer recovery for local records, precise handling of repeated refused folder operations and a system-language interface. [Read the release notes](docs/v1.0.md).
+**[v1.0 · Build 42](https://github.com/Wiiokk/MochiMount/releases/tag/v1.0)** adds automatic recovery from an interrupted secure connection check, clearer Finder status, safer recovery for local records, precise handling of repeated refused folder operations and a system-language interface. [Read the release notes](docs/v1.0.md).
 
 ## Numbering
 
-Build numbers identify the sequence even when a label was reused before the project was public. The current labels run from v0.1 to v1.0. The original v1.0 was build 29, now v0.9. The original v1.1 was build 38, now v0.9.5. Build 41 is the newest. Gaps in build and patch numbers include development builds that were never published as releases.
+Build numbers identify the sequence even when a label was reused before the project was public. The current labels run from v0.1 to v1.0. The original v1.0 was build 29, now v0.9. The original v1.1 was build 38, now v0.9.5. Build 41 was the first public package. Build 42 is the current v1.0 package. Gaps in build and patch numbers include development builds that were never published as releases.
 
 | Current release | Build | First published (UTC) | Original source tag | Highlights |
 | --- | ---: | --- | --- | --- |
-| [v1.0](https://github.com/Wiiokk/MochiMount/releases/tag/v1.0) | 41 | 2026-12-26 | First public release | Finder health, safe issue clearing and nine locales |
+| [v1.0](https://github.com/Wiiokk/MochiMount/releases/tag/v1.0) | 42 | 2026-12-26 | [Build 41](https://github.com/Wiiokk/MochiMount/tree/archive/20261226/v1.0-build41) | Finder health, recovery after a dropped secure connection and nine locales |
 | [v0.9.5](https://github.com/Wiiokk/MochiMount/releases/tag/v0.9.5) | 38 | 2026-12-26 | [v1.1](https://github.com/Wiiokk/MochiMount/tree/archive/20261226/v1.1) | Finder links and menu bar mode |
 | [v0.9.4](https://github.com/Wiiokk/MochiMount/releases/tag/v0.9.4) | 35 | 2026-12-26 | [v1.0.4](https://github.com/Wiiokk/MochiMount/tree/archive/20261226/v1.0.4) | Smaller workspace and safer writes |
 | [v0.9](https://github.com/Wiiokk/MochiMount/releases/tag/v0.9) | 29 | 2026-12-12 | [v1.0](https://github.com/Wiiokk/MochiMount/tree/archive/20261226/v1.0) | Home and transfer recovery |
@@ -29,4 +29,4 @@ Build numbers identify the sequence even when a label was reused before the proj
 
 Each historical release links to a repackaged source snapshot based on the original commit. Changes are limited to version metadata, packaging, license and introductory documentation. Original source tags remain under `archive/20261226/`. Their documentation describes the original numbering. Some old screenshots and test notes predate the public names.
 
-The rebuilt packages have new checksums. Match a ZIP against the `SHA256SUMS.txt` from the same release. The full multilingual interface and current safeguards are features of build 41. Older versions are for reference and may be unable to read newer state.
+The rebuilt packages have new checksums. Match a ZIP against the `SHA256SUMS.txt` from the same release. The multilingual interface was introduced in build 41. Build 42 adds automatic retries for secure connections that closed without warning. Older versions are for reference and may be unable to read newer state.

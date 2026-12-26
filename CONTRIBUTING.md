@@ -39,6 +39,7 @@ Run the Swift and localization tests above. For changes to Finder, the status se
 ```sh
 python3 Tests/NativeProvider/test_status_broker.py
 python3 Tests/NativeProvider/test_upload_origin.py
+python3 Tests/NativeProvider/test_tls_probes.py
 python3 Tests/NativeProvider/test_writes.py
 bash Scripts/test-working-set.sh
 ```

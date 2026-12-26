@@ -57,7 +57,9 @@ If the network drops, keep the source file. App downloads can resume when the se
 
 ## What changed in 1.0
 
-**Build 41** separates current Finder work, items that need attention and past events in **Sync Issues**. An incomplete check stays unknown and will be tried again. Old folder links are repaired only when the available identities agree. After checking the source and destination, **Clear** archives a reviewed issue and matching earlier retries. It never turns a refused write into a successful upload.
+If About MochiMount still shows build 41, install the current ZIP. When a network peer closes a secure connection without warning, the app now retries the read-only connection check after a delay. Certificate failures and uncertain TLS errors still require review.
+
+**Build 42** separates current Finder work, items that need attention and past events in **Sync Issues**. An incomplete check stays unknown and will be tried again. Old folder links are repaired only when the available identities agree. After checking the source and destination, **Clear** archives a reviewed issue and matching earlier retries. It never turns a refused write into a successful upload.
 
 The app, menu bar, Finder actions and prompts follow the preferred languages in macOS. The nine language options above include both Chinese scripts. English is the fallback. The sidebar location keeps the name **123云盘** across languages.
 

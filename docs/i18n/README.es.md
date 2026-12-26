@@ -57,7 +57,9 @@ Si se interrumpe la conexión, conserva el archivo de origen. La app permite rea
 
 ## Novedades de la versión 1.0
 
-En la **compilación 41**, **Problemas de sinc.** distingue entre la cola actual del Finder, los elementos que requieren revisión y el historial. Si la comprobación queda incompleta, el estado sigue pendiente y se revisa de nuevo automáticamente. Los vínculos de carpetas antiguas solo se reparan cuando coinciden sus identificadores. Tras comprobar origen y destino, **Limpiar** archiva el problema seleccionado y los reintentos anteriores que correspondan. Una escritura rechazada sigue constando como tal.
+Si «Acerca de MochiMount» aún indica la compilación 41, instala el ZIP actual. Si se confirma que el otro extremo cerró la conexión segura sin avisar, la app repite la comprobación de solo lectura tras una pausa. Los problemas de certificado y los fallos TLS de origen desconocido aún requieren revisión.
+
+En la **compilación 42**, **Problemas de sinc.** distingue entre la cola actual del Finder, los elementos que requieren revisión y el historial. Si la comprobación queda incompleta, el estado sigue pendiente y se revisa de nuevo automáticamente. Los vínculos de carpetas antiguas solo se reparan cuando coinciden sus identificadores. Tras comprobar origen y destino, **Limpiar** archiva el problema seleccionado y los reintentos anteriores que correspondan. Una escritura rechazada sigue constando como tal.
 
 La app, la barra de menús, las acciones del Finder y los avisos siguen las preferencias de idioma de macOS. Las nueve opciones anteriores incluyen chino simplificado y tradicional. El inglés es el idioma de reserva. La ubicación del Finder siempre se llama **123云盘**.
 

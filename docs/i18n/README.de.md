@@ -57,7 +57,9 @@ Behalte bei einem Verbindungsabbruch das Original. Downloads in der App können 
 
 ## Neu in 1.0
 
-**Build 41** zeigt unter **Sync-Probleme** die aktuellen Finder-Aufgaben, offene Prüffälle und frühere Ereignisse getrennt an. Unvollständige Prüfungen bleiben als ungeklärt markiert und werden wiederholt. Alte Ordnerzuordnungen werden nur bei übereinstimmenden Kennungen repariert. Prüfe Quelle und Ziel, bevor du mit **Ausblenden** einen Eintrag und seine passenden früheren Wiederholungen archivierst. Ein abgelehnter Schreibvorgang bleibt als solcher erkennbar.
+Zeigt „Über MochiMount“ noch Build 41 an, installiere die aktuelle ZIP-Datei. Wenn die Gegenstelle die sichere Verbindung nachweislich ohne Vorwarnung beendet, prüft die App die Verbindung nach einer Pause erneut. Dabei liest sie nur Verzeichnisinformationen. Zertifikatsprobleme und unklare TLS-Fehler erfordern weiterhin eine Prüfung.
+
+**Build 42** zeigt unter **Sync-Probleme** die aktuellen Finder-Aufgaben, offene Prüffälle und frühere Ereignisse getrennt an. Unvollständige Prüfungen bleiben als ungeklärt markiert und werden wiederholt. Alte Ordnerzuordnungen werden nur bei übereinstimmenden Kennungen repariert. Prüfe Quelle und Ziel, bevor du mit **Ausblenden** einen Eintrag und seine passenden früheren Wiederholungen archivierst. Ein abgelehnter Schreibvorgang bleibt als solcher erkennbar.
 
 App, Menüleiste, Finder-Aktionen und Hinweise folgen den bevorzugten Sprachen von macOS. Die neun Optionen oben enthalten beide chinesischen Schriftvarianten. Ohne passende Sprache verwendet die App Englisch. Der Ort im Finder heißt in allen Sprachen **123云盘**.
 

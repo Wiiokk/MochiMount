@@ -1,4 +1,6 @@
+import CFNetwork
 import Foundation
+import Security
 
 struct DAVProbeResult: Sendable {
     let statusCode: Int
@@ -14,8 +16,42 @@ enum DAVProbeError: LocalizedError, Equatable {
     case unexpectedResponse
     case notDirectory
     case responseTooLarge
+    case secureConnectionInterrupted
     case http(Int)
     case network(Int)
+
+    /// CFNetwork can wrap a peer closing the stream without a TLS close
+    /// notification in a generic secure-connection failure. Only this read-only
+    /// probe examines the diagnostics. URLSession still evaluates trust.
+    static func connectionFailure(_ error: URLError) -> Self {
+        let fallback = Self.network(error.errorCode)
+        guard error.code == .secureConnectionFailed else { return fallback }
+        var current = error as NSError
+        var observedClose = false
+        // The optional stream diagnostics vary by OS release. Keep the security
+        // warning when the chain is incomplete, unfamiliar or contradictory.
+        for _ in 0..<4 {
+            let info = current.userInfo
+            guard info[NSURLErrorFailingURLPeerTrustErrorKey] == nil,
+                  current.code == NSURLErrorSecureConnectionFailed,
+                  current.domain == NSURLErrorDomain || current.domain == kCFErrorDomainCFNetwork as String
+            else { return fallback }
+            if info["_kCFStreamErrorDomainKey"] != nil || info["_kCFStreamErrorCodeKey"] != nil {
+                guard info["_kCFStreamErrorDomainKey"] as? Int == Int(kCFStreamErrorDomainSSL),
+                      info["_kCFStreamErrorCodeKey"] as? Int == Int(errSSLClosedNoNotify)
+                else { return fallback }
+                observedClose = true
+            }
+            if let original = info["_kCFNetworkCFStreamSSLErrorOriginalValue"],
+               original as? Int != Int(errSSLClosedNoNotify) { return fallback }
+            guard let next = info[NSUnderlyingErrorKey] else {
+                return observedClose ? .secureConnectionInterrupted : fallback
+            }
+            guard let cause = next as? NSError else { return fallback }
+            current = cause
+        }
+        return fallback
+    }
 
     var errorDescription: String? {
         switch self {
@@ -35,6 +71,8 @@ enum DAVProbeError: LocalizedError, Equatable {
             return tr("此地址指向文件。请选择已授权的文件夹。")
         case .responseTooLarge:
             return tr("目录探测响应异常大。请检查地址指向的是否为 WebDAV 服务。")
+        case .secureConnectionInterrupted:
+            return tr("安全连接意外中断。请检查网络或代理设置。")
         case .http(401):
             return tr("认证失败（HTTP 401）。请核对授权页显示的账号和为 MochiMount 生成的应用密码。")
         case .http(403):
@@ -164,7 +202,7 @@ enum DAVProbe {
             throw DAVProbeError.tooManyRedirects
         } catch let error as URLError {
             if Task.isCancelled { throw CancellationError() }
-            throw DAVProbeError.network(error.errorCode)
+            throw DAVProbeError.connectionFailure(error)
         }
     }
 

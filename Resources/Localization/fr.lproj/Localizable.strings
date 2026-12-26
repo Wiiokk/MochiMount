@@ -673,6 +673,7 @@
 "存储空间" = "Stockage";
 "存在同名目标、版本不明或本机变化。请刷新目录或调整名称。" = "Nom en conflit, version inconnue ou changement local. Actualisez le dossier ou renommez.";
 "存在待同步操作或无法确认同步状态，已保留副本。" = "Synchronisation en attente ou incertaine. Copie conservée.";
+"安全连接意外中断。请检查网络或代理设置。" = "La connexion sécurisée a été interrompue. Vérifiez les réglages du réseau ou du proxy.";
 "完成" = "Terminé";
 "完成传输、关闭占用的应用后刷新。尚未确定同步状态的文件会留在本机。" = "Terminez les transferts et fermez les apps utilisant les fichiers puis actualisez. En cas de doute sur la synchronisation, les copies restent locales.";
 "完成后自动退出" = "Quitter à la fin";
