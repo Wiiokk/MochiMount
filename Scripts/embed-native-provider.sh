@@ -32,6 +32,7 @@ info['CFBundleIcons']={'CFBundlePrimaryIcon':{'CFBundleSymbolName':'externaldriv
 archive_info = {
     'CFBundleIdentifier': info['CFBundleIdentifier'] + '.bandizip',
     'CFBundleExecutable': 'ArchiveLaunch', 'CFBundleName': 'MochiMount Bandizip',
+    'CFBundleShortVersionString': host['CFBundleShortVersionString'],
     'CFBundleVersion': host['CFBundleVersion'], 'CFBundlePackageType': 'XPC!',
     'LSMinimumSystemVersion': '14.0', 'XPCService': {'ServiceType': 'Application'},
 }
