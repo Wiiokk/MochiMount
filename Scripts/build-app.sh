@@ -18,7 +18,8 @@ sdk_path="$(xcrun --show-sdk-path)"
 sdk_version="$(xcrun --show-sdk-version)"
 # Swift Build with the Command Line Tools can record the deployment target
 # as the SDK version, which makes macOS use the legacy window appearance.
-swift_build=(xcrun swift build --build-system native --sdk "$sdk_path" -c release --arch arm64)
+swift_build=(xcrun swift build --build-system native --sdk "$sdk_path" -c release --arch arm64
+    -Xswiftc -file-prefix-map -Xswiftc "$PWD=/MochiMount")
 "${swift_build[@]}" --product "$name"
 binary_dir="$("${swift_build[@]}" --show-bin-path)"
 linked_sdk="$(xcrun vtool -show-build "$binary_dir/$name" | awk '$1 == "sdk" { print $2 }')"
@@ -33,6 +34,7 @@ trap 'rm -rf "$stage_dir"' EXIT
 app="$stage_dir/$name.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_dir/$name" "$app/Contents/MacOS/$name"
+xcrun strip -S "$app/Contents/MacOS/$name"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/{AppIcon.icns,MochiMark.png,MochiMenuTemplate.pdf,VolumeFolder.png,container-migration.plist} "$app/Contents/Resources/"
 bash Scripts/embed-native-provider.sh "$app"
