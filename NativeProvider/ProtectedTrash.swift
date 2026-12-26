@@ -112,6 +112,10 @@ struct ProtectedTrash {
         var events: [Count] = []
     }
     private var safetyFile: URL { directory.appendingPathComponent("safety.json") }
+    /// Status polling must not reconcile the trash, take its writer lock,
+    /// or update any folder protection rules as a side effect.
+    func currentHold() throws -> FinderSafetyHold? { try riskState().hold }
+
     private func riskState() throws -> SafetyState {
         do { return try JSONDecoder().decode(SafetyState.self, from: Data(contentsOf: safetyFile)) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return SafetyState() }

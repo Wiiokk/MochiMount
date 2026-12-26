@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="kcloud-native-dav-") as folder:
                     str(repo / "Tests/NativeProvider/DAVWriteChecks.swift"), "-o", str(check)], check=True)
     item_sources = ["DAVSharedTypes", "DAVFiles", "DAVProbe", "Pan123WebDAV", "CacheDiskUsage", "NativeRetentionStore", "UploadEvidence"]
     provider_sources = ["ProviderItem", "ProviderLocalMetadata", "NativeProviderIndex", "ProviderPages", "ProviderLastUse", "SystemSetPage", "ProviderCacheDisk"]
-    for name in ["ItemChecks", "EnumerationChecks", "CacheEnumerationChecks"]:
+    for name in ["ItemChecks", "EnumerationChecks", "DirectoryRepairChecks", "CacheEnumerationChecks"]:
         executable = root / name
         subprocess.run(["swiftc", "-parse-as-library",
                         *(str(repo / "Sources/KCloudPlus" / (value + ".swift")) for value in item_sources),

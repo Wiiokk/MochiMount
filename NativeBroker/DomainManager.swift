@@ -123,7 +123,7 @@ enum DomainManager {
 
 private final class BootstrapReply: @unchecked Sendable {
     private let lock = NSLock()
-    private let connection: NSXPCConnection
+    private var connection: NSXPCConnection?
     private var continuation: CheckedContinuation<Void, Error>?
     init(_ connection: NSXPCConnection, _ continuation: CheckedContinuation<Void, Error>) {
         self.connection = connection
@@ -133,9 +133,13 @@ private final class BootstrapReply: @unchecked Sendable {
         lock.lock()
         let pending = continuation
         continuation = nil
+        // Release the XPC connection on the first completion, even if its
+        // timeout closure is still pending in this long-lived status helper.
+        let completedConnection = connection
+        connection = nil
         lock.unlock()
         guard let pending else { return }
-        connection.invalidate()
+        completedConnection?.invalidate()
         if let error { pending.resume(throwing: error) } else { pending.resume() }
     }
 }

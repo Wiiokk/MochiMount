@@ -331,14 +331,38 @@ struct FinderActivityPollSchedule {
     private var next = Date.distantPast
     private var nextNotification = Date.distantPast
     private var lastPoll = Date.distantPast
+    private static let retryDelays: [TimeInterval] = [3, 8, 15, 30, 60]
+    private(set) var failures = 0
+    private var retryAt: TimeInterval = 0
+    private var explicitRefresh = false
 
-    mutating func requestRefresh() { next = .distantPast }
+    mutating func requestRefresh(explicit: Bool = true) {
+        next = .distantPast
+        // Coalesce requests that arrive while another read is running. A
+        // view appearing cannot bypass a failure delay or consume a manual retry.
+        if explicit { explicitRefresh = true }
+    }
 
-    mutating func begin(at now: Date, notified: Bool, inFlight: Bool, uploading: Bool) -> Bool {
+    mutating func failed(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        failures = min(failures + 1, Self.retryDelays.count)
+        retryAt = uptime + Self.retryDelays[failures - 1]
+    }
+
+    mutating func succeeded() {
+        failures = 0
+        retryAt = 0
+    }
+
+    mutating func begin(at now: Date, notified: Bool, inFlight: Bool, uploading: Bool,
+                        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         // A short upload can finish during an idle poll. Keep its wake-up for the next timer tick.
         if now < lastPoll { next = .distantPast }
         if notified { next = min(next, nextNotification) }
-        guard !inFlight, now >= next else { return false }
+        // The last valid report may show a task as running indefinitely.
+        // Back off from the end of each failed read, independent of that
+        // stale task, the wall clock and distributed progress notifications.
+        guard !inFlight, explicitRefresh || (failures > 0 ? uptime >= retryAt : now >= next) else { return false }
+        explicitRefresh = false
         lastPoll = now
         nextNotification = now.addingTimeInterval(0.8)
         next = now.addingTimeInterval(uploading ? 1 : 15)
@@ -473,7 +497,7 @@ final class WorkspaceModel: ObservableObject {
             var traffic = TrafficMeter.read(key).last.flatMap { Calendar.current.isDateInToday($0.date) ? $0 : nil }
                 ?? TrafficDay(date: Calendar.current.startOfDay(for: Date()))
             if enabled {
-                let rules = try? await NativeProviderHost.protectedTrash(account: key, .init(action: .rules))
+                let rules = try? await NativeProviderHost.protectedTrash(account: key, .init(action: .checkHold))
                 guard !Task.isCancelled, key == self.account, self.cloud.nativeFinderEnabled else { return }
                 if self.safetyChecked != (rules != nil) { self.safetyChecked = rules != nil }
                 if let rules, self.safetyReason != rules.globalWriteHold?.reason {
@@ -643,7 +667,7 @@ final class WorkspaceModel: ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
     private var activityPoll: Task<Void, Never>?
     private var lastFinderContact = Date.distantPast
-    private var finderReadFailures = 0
+    private var finderReadFailures: Int { activitySchedule.failures }
     @Published private(set) var finderStatusStale = false
     private var lastActivity = Data()
     private var pendingFinderStops: Set<UUID> = []
@@ -797,13 +821,13 @@ final class WorkspaceModel: ObservableObject {
         entries = []; finder = []; listingMessage = ""; openCapacitySummary = ""; openCapacityBusy = false
         usedBytes = nil; availableBytes = nil; lastQuota = nil
         activityPoll?.cancel()
+        activityPoll = nil
+        activitySchedule = FinderActivityPollSchedule()
         lastActivity = Data()
         lastFinderContact = .distantPast
-        finderReadFailures = 0
         finderStatusStale = false
         pendingFinderStops.removeAll()
         readInitialFinderSnapshot = false
-        activitySchedule.requestRefresh()
         if new != nil, let url = URL(string: cloud.savedEndpoint) {
             breadcrumbs = [CloudBreadcrumb(url: url, name: "授权目录")]
         } else { breadcrumbs = [] }
@@ -1529,21 +1553,24 @@ final class WorkspaceModel: ObservableObject {
             let age = Date().timeIntervalSince(lastFinderContact)
             if activityPoll != nil || (age >= 0 && age < 3) { return }
         }
-        activitySchedule.requestRefresh()
+        activitySchedule.requestRefresh(explicit: !ifStale)
         readFinderActivity()
     }
 
     private func readFinderActivity(onNotification: Bool = false) {
         guard let key = account, cloud.isMounted, cloud.nativeFinderEnabled else {
             if finderStatusStale { finderStatusStale = false }
-            finderReadFailures = 0
             return
         }
         guard activitySchedule.begin(at: Date(), notified: onNotification, inFlight: activityPoll != nil,
                                      uploading: finder.contains { $0.state == .running }) else { return }
+        let session = checkSession
         activityPoll = Task {
-            defer { activityPoll = nil }
+            // A cancelled poll from a replaced account can outlive the next
+            // account's first read. Never clear its task slot or backoff.
+            defer { if checkSession == session { activityPoll = nil } }
             do {
+                try Task.checkCancellation()
                 guard let bytes = try await NativeProviderHost.activity(account: key) else {
                     throw CloudFailure("访达未返回传输记录。")
                 }
@@ -1556,7 +1583,7 @@ final class WorkspaceModel: ObservableObject {
                 }.value
                 guard !Task.isCancelled, key == account, cloud.nativeFinderEnabled else { return }
                 lastFinderContact = Date()
-                finderReadFailures = 0
+                activitySchedule.succeeded()
                 if finderStatusStale { finderStatusStale = false }
                 if let rows {
                     lastActivity = bytes
@@ -1564,9 +1591,15 @@ final class WorkspaceModel: ObservableObject {
                 } else if uploadBatches.contains(where: { $0.items.contains { $0.missingSince != nil && $0.result.inProgress } }) {
                     observeUploadBatches(finderSnapshot: true)
                 }
+                // File Provider can finish a directory reconciliation without
+                // changing the transfer history. Refresh this count separately.
+                if unchanged, (lastPendingReview?.pending ?? 0) > 0, pendingIssueProbe == nil,
+                   ProcessInfo.processInfo.systemUptime >= nextIssueProbe {
+                    rebuildIssues(silent: true)
+                }
             } catch {
                 guard !Task.isCancelled, key == account, cloud.nativeFinderEnabled else { return }
-                finderReadFailures = min(2, finderReadFailures + 1)
+                activitySchedule.failed()
                 if finderReadFailures >= 2 && !finderStatusStale {
                     finderStatusStale = true
                     publishJobs(telemetryOnly: true)
@@ -1652,7 +1685,10 @@ extension WorkspaceModel {
     /// Keep the result tied to this profile, operation and exact event time.
     private func reviewPastIssues(_ candidates: Set<FinderHistoryCandidate>, account key: String) {
         pastFinderFailures.formIntersection(candidates)
-        let unchecked = candidates.subtracting(pastFinderFailures)
+        // A nonempty system count may clear after File Provider processes a
+        // directory repair. Recheck the same IDs on a later activity tick.
+        let checkingPending = (lastPendingReview?.pending ?? 0) > 0
+        let unchecked = checkingPending ? candidates : candidates.subtracting(pastFinderFailures)
         let uptime = ProcessInfo.processInfo.systemUptime
         guard !unchecked.isEmpty, pendingIssueProbe == nil, uptime >= nextIssueProbe,
               cloud.connectionHealth == .healthy, cloud.nativeFinderEnabled, !finderStatusStale,
@@ -1666,6 +1702,7 @@ extension WorkspaceModel {
             guard let report, self.cloud.connectionHealth == .healthy, self.cloud.nativeFinderEnabled,
                   !self.finderStatusStale, self.unsettled.isEmpty else { return }
             self.lastPendingReview = report
+            self.pastFinderFailures.subtract(unchecked)
             self.pastFinderFailures.formUnion(unchecked.filter { report.inactive.contains($0.id) })
             self.rebuildIssues(silent: true)
         }

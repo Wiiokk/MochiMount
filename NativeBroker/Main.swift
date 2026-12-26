@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import Security
 
 struct CloudFailure: LocalizedError {
     let errorDescription: String?
@@ -8,27 +7,6 @@ struct CloudFailure: LocalizedError {
 }
 
 @main enum NativeBroker {
-    // The broker is an implementation detail. Even another app run by this user
-    // cannot configure, remove, or inspect a domain by spawning this executable.
-    static func authorizedParent() -> Bool {
-        var outer = Bundle.main.bundleURL
-        for _ in 0..<4 { outer.deleteLastPathComponent() }
-        var expected: SecStaticCode?
-        var requirement: SecRequirement?
-        var client: SecCode?
-        var clientStatic: SecStaticCode?
-        var path: CFURL?
-        let attributes = [kSecGuestAttributePid as String: NSNumber(value: getppid())]
-        guard outer.pathExtension == "app",
-              SecStaticCodeCreateWithPath(outer as CFURL, [], &expected) == errSecSuccess, let expected,
-              SecCodeCopyDesignatedRequirement(expected, [], &requirement) == errSecSuccess, let requirement,
-              SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &client) == errSecSuccess, let client,
-              SecCodeCheckValidity(client, [], requirement) == errSecSuccess,
-              SecCodeCopyStaticCode(client, [], &clientStatic) == errSecSuccess, let clientStatic,
-              SecCodeCopyPath(clientStatic, [], &path) == errSecSuccess, let path else { return false }
-        return (path as URL).resolvingSymlinksInPath().path == outer.resolvingSymlinksInPath().path
-    }
-
     @MainActor static func execute(_ request: NativeBrokerRequest) async throws -> NativeBrokerReply {
         var response = NativeBrokerReply()
         let account = request.account
@@ -63,7 +41,7 @@ struct CloudFailure: LocalizedError {
         case .protectedTrash:
             guard let input = request.trashRequest else { throw CloudFailure("缺少删除保护请求。") }
             let bytes = try JSONEncoder().encode(input)
-            let timeout: TimeInterval = input.readsContents ? 7 * 24 * 3600 : 165
+            let timeout: TimeInterval = input.action == .checkHold ? 23 : (input.readsContents ? 7 * 24 * 3600 : 165)
             response.trashSnapshot = try await DomainManager.providerResponse(account: account, timeout: timeout) { proxy, reply in
                 proxy.protectedTrash(request: bytes, reply: reply)
             }
@@ -129,7 +107,15 @@ struct CloudFailure: LocalizedError {
     }
 
     static func main() async {
+        let parent = getppid()
         guard authorizedParent() else { exit(77) }
+        if CommandLine.arguments.dropFirst().first == BrokerStatusIO.argument {
+            do { try await serveStatus(parent: parent) }
+            catch BrokerStatusIO.Failure.timeout { return }
+            catch BrokerStatusIO.Failure.lost { return }
+            catch { exit(65) }
+            return
+        }
         let response: NativeBrokerReply
         do {
             let input = try FileHandle.standardInput.readToEnd() ?? Data()

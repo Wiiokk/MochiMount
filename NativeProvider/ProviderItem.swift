@@ -59,17 +59,36 @@ final class ProviderItem: NSObject, NSFileProviderItem {
          "kcloudFolder": entry.isDirectory, "kcloudBandizipWritable": itemIdentifier != .rootContainer && !readOnly]
     }
     static func contentVersion(for entry: DAVEntry) -> Data {
-        let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
         // A directory has its own child enumerator. Changes to the children must not invalidate
-        // the directory's content version during a rename or empty-directory removal.
+        // a rename or empty-directory removal. Only a new lifetime at the same
+        // path changes this stamp. Keep the legacy value until then.
+        if entry.isDirectory {
+            let stamp = entry.directoryGeneration.map { "directory/" + $0.uuidString } ?? "directory"
+            return Data(SHA256.hash(data: Data(stamp.utf8)))
+        }
+        let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""
         var tag = entry.etag ?? ""
         if entry.size != nil, entry.modifiedAt != nil, tag.hasPrefix("W/\"") {
             // Some DAV servers promote the same tag from weak to strong after the first second.
             // This representation is for Finder only. HTTP preconditions still use the original tag.
             tag = String(tag.dropFirst(2))
         }
-        let contentStamp = entry.isDirectory ? "directory" : [tag, ts, entry.size.map(String.init) ?? ""].joined(separator: "|")
+        let contentStamp = [tag, ts, entry.size.map(String.init) ?? ""].joined(separator: "|")
         return Data(SHA256.hash(data: Data(contentStamp.utf8)))
+    }
+
+    /// A write racing the deletion can only vouch for its own lifetime.
+    /// A new write on a revived folder cannot authorize an older Finder delete.
+    static func isRetiredFolderVersion(_ version: Data, for entry: DAVEntry) -> Bool {
+        entry.isDirectory && entry.directoryGeneration != nil && version != contentVersion(for: entry)
+    }
+
+    func acceptsDeletion(base: Data, creationReceipt: Data?, matchingWrite: (Data) -> Bool) -> Bool {
+        let current = Self.contentVersion(for: entry)
+        if let creationReceipt { return creationReceipt == current }
+        if base == current { return true }
+        if Self.isRetiredFolderVersion(base, for: entry) { return false }
+        return matchingWrite(current)
     }
     var itemVersion: NSFileProviderItemVersion {
         let ts = entry.modifiedAt.map { String($0.timeIntervalSince1970) } ?? ""

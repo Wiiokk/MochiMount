@@ -62,8 +62,10 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                             return
                         }
                         try Task.checkCancellation()
+                        let absent = try await self.verifyOmissions(ticket, directory: directory, returned: entries, using: c)
                         let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
-                        _ = try provider.index.remember(visible, endpoint: c.endpoint, completeDirectory: directory, expecting: ticket)
+                        _ = try self.commit(visible, from: entries, ticket: ticket, directory: directory,
+                                            endpoint: c.endpoint, absent: absent)
                     } catch DAVProbeError.http(401) { throw NSFileProviderError(.notAuthenticated) }
                     catch is CancellationError { throw CancellationError() }
                     catch {
@@ -73,6 +75,32 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
             }
             try await group.waitForAll()
         }
+    }
+
+    private func verifyOmissions(_ ticket: NativeProviderIndex.DirectoryRead, directory: URL,
+                                 returned: [DAVEntry], using c: DAVAccessCredentials) async throws -> [URL] {
+        let missing = try provider.index.omittedPopulatedFolders(ticket, returned: returned, endpoint: c.endpoint)
+        guard !missing.isEmpty else { return [] }
+        // One incomplete HTTP 207 must not prune whole folders. For large
+        // changes check the complete listing again instead of issuing an
+        // unbounded number of depth-zero requests in a File Provider callback.
+        if missing.count > 3 {
+            let next = try await DAVFiles.list(endpoint: c.endpoint, username: c.username,
+                                              password: c.password, directory: directory,
+                                              timeout: 12, requireComplete: true)
+            guard Set(returned.map { Data($0.name.utf8) }) == Set(next.map { Data($0.name.utf8) })
+            else { throw DAVFileError.stale }
+        }
+        // A repeated, identically truncated 207 is still not proof. Commit only
+        // individually confirmed paths. The next visit checks the next batch.
+        let probes = Array(missing.prefix(3))
+        for target in probes {
+            try Task.checkCancellation()
+            guard try await DAVFiles.metadata(at: target, credentials: c, timeout: 8) == nil else {
+                throw DAVFileError.stale
+            }
+        }
+        return probes
     }
 
     private func fetch() async throws -> [ProviderItem] {
@@ -108,8 +136,23 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
         let entries = try await DAVFiles.list(endpoint: c.endpoint, username: c.username, password: c.password,
                                               directory: directory, requireComplete: true)
         try Task.checkCancellation()
+        let absent = try await verifyOmissions(ticket, directory: directory, returned: entries, using: c)
         let visible = try await ProtectedTrash(c).visible(entries, url: { $0.url })
-        return try provider.index.remember(visible, endpoint: c.endpoint, completeDirectory: directory, expecting: ticket)
+        return try commit(visible, from: entries, ticket: ticket, directory: directory,
+                          endpoint: c.endpoint, absent: absent)
+    }
+
+    private func commit(_ visible: [DAVEntry], from entries: [DAVEntry], ticket: NativeProviderIndex.DirectoryRead,
+                        directory: URL, endpoint: URL, absent: [URL]) throws -> [NativeProviderIndex.Node] {
+        // An explicitly verified private trash vault must stay out of Finder even
+        // if it used to be cached before its ownership marker was recovered.
+        var excluded = absent
+        if visible.count != entries.count {
+            let included = Set(visible.map(\.url))
+            excluded += entries.lazy.map(\.url).filter { !included.contains($0) }
+        }
+        return try provider.index.remember(visible, endpoint: endpoint, completeDirectory: directory,
+                                           expecting: ticket, confirmedRemovals: excluded)
     }
 
     private func materialize(_ nodes: [NativeProviderIndex.Node], readOnly: Bool, includeRoot: Bool) throws -> [ProviderItem] {

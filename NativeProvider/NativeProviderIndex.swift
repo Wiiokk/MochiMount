@@ -98,6 +98,15 @@ final class NativeProviderIndex: @unchecked Sendable {
         }
         return .init(value)
     }
+    /// A tombstone keeps its path for stable identity, but is not an active
+    /// directory. Do not let a late child-only refresh repopulate its subtree.
+    private func activeParent(_ db: OpaquePointer, path: String) throws -> NSFileProviderItemIdentifier {
+        if path.isEmpty { return .rootContainer }
+        guard let row = try rows(db, "SELECT id,entry FROM nodes WHERE path=? AND entry<>''", [path]).first,
+              try JSONDecoder().decode(DAVEntry.self, from: Data(row[1].utf8)).isDirectory
+        else { throw DAVFileError.stale }
+        return .init(row[0])
+    }
     private func path(_ db: OpaquePointer, id: NSFileProviderItemIdentifier) throws -> String {
         if id == .rootContainer { return "" }
         guard let value = try rows(db, "SELECT path FROM nodes WHERE id=?", [id.rawValue]).first?.first else {
@@ -141,15 +150,21 @@ final class NativeProviderIndex: @unchecked Sendable {
     }
 
     func remember(_ entries: [DAVEntry], endpoint: URL, completeDirectory: URL? = nil,
-                  expecting listing: DirectoryRead? = nil) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
+                  expecting listing: DirectoryRead? = nil,
+                  confirmedRemovals: [URL] = []) throws -> [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] {
         // Validate/encode outside the writer lock. A successful 207 can still
         // contain errors, siblings, or a duplicate path. Never publish a subset.
         let directoryPath = try completeDirectory.map { try key($0, endpoint: endpoint) }
+        let absent = try Set(confirmedRemovals.map { Data(try key($0, endpoint: endpoint).utf8) })
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var seen = Set<String>()
-        let prepared = try entries.compactMap { entry -> (String, String, DAVEntry)? in
+        let prepared = try entries.compactMap { incoming -> (String, String, DAVEntry)? in
             try Task.checkCancellation()
+            // A listing, cached page or receipt cannot choose the generation.
+            // Its only authority is the previous row in this index transaction.
+            var entry = incoming
+            entry.directoryGeneration = nil
             let p = try key(entry.url, endpoint: endpoint)
             if let directoryPath {
                 guard !p.isEmpty, seen.insert(p).inserted,
@@ -167,27 +182,39 @@ final class NativeProviderIndex: @unchecked Sendable {
             var result: [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier, DAVEntry)] = []
             var parents: [String: NSFileProviderItemIdentifier] = ["": .rootContainer]
             let decoder = JSONDecoder()
-            for (p, json, entry) in prepared {
+            for (p, json, incoming) in prepared {
                 try Task.checkCancellation()
+                var entry = incoming
                 let value: String
                 if let old = try rows(db, "SELECT id,entry FROM nodes WHERE path=?", [p]).first {
                     value = old[0]
                     // Older builds wrote JSON without sorted keys. Don't mark the
                     // entire disk dirty on the first few polls after upgrading.
-                    if old[1] != json && (try? decoder.decode(DAVEntry.self, from: Data(old[1].utf8))) != entry {
-                        _ = try rows(db, "UPDATE nodes SET entry=? WHERE id=?", [json, value])
+                    if old[1] != json {
+                        let prior = old[1].isEmpty ? nil : try? decoder.decode(DAVEntry.self, from: Data(old[1].utf8))
+                        if !entry.isDirectory, prior?.isDirectory != false,
+                           try hasLiveDescendant(db, p) { throw DAVFileError.stale }
+                        if entry.isDirectory {
+                            // Never carry a directory's old deletion authority through
+                            // a tombstone, an unreadable record or a file-to-folder swap.
+                            entry.directoryGeneration = prior?.isDirectory == true ? prior?.directoryGeneration : UUID()
+                        }
+                        if prior != entry {
+                            let stored = entry.directoryGeneration == nil ? json : String(decoding: try encoder.encode(entry), as: UTF8.self)
+                            _ = try rows(db, "UPDATE nodes SET entry=? WHERE id=?", [stored, value])
+                        }
                     }
                 } else {
                     value = UUID().uuidString
                     _ = try rows(db, "INSERT INTO nodes(id,path,entry) VALUES(?,?,?)", [value, p, json])
                 }
                 let parent = p.split(separator: "/").dropLast().joined(separator: "/")
-                let parentID = try parents[parent] ?? id(db, path: parent)
+                let parentID = try parents[parent] ?? activeParent(db, path: parent)
                 parents[parent] = parentID
                 result.append((.init(value), parentID, entry))
             }
             if let parent = directoryPath {
-                let directoryID = try id(db, path: parent).rawValue
+                let directoryID = try activeParent(db, path: parent).rawValue
                 _ = try rows(db, "INSERT INTO visited(id,checked) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked",
                              [directoryID, String(Date().timeIntervalSince1970)])
                 let prefix = parent.isEmpty ? "" : parent + "/"
@@ -195,12 +222,25 @@ final class NativeProviderIndex: @unchecked Sendable {
                 let exact = Set(seen.map { Data($0.utf8) })
                 for child in children.map({ $0[0] }) where !exact.contains(Data(child.utf8)) {
                     try Task.checkCancellation()
+                    if listing != nil, !absent.contains(Data(child.utf8)), try hasLiveDescendant(db, child) {
+                        // Keep unprobed folders in BOTH the index and Finder's response.
+                        guard let row = try rows(db, "SELECT id,entry FROM nodes WHERE path=?", [child]).first,
+                              let entry = try? decoder.decode(DAVEntry.self, from: Data(row[1].utf8)),
+                              entry.isDirectory else { throw DAVFileError.stale }
+                        result.append((.init(row[0]), .init(directoryID), entry))
+                        continue
+                    }
                     // Keep stable IDs through transient, eventually consistent omissions.
                     _ = try rows(db, "UPDATE nodes SET entry='' WHERE entry<>'' AND (path=? OR (path>=? AND path<?))", [child,child+"/",child+"0"])
                 }
             }
             return result
         }
+    }
+
+    private func hasLiveDescendant(_ db: OpaquePointer, _ path: String) throws -> Bool {
+        try !rows(db, "SELECT 1 FROM nodes WHERE path>=? AND path<? AND entry<>'' LIMIT 1",
+                  [path + "/", path + "0"]).isEmpty
     }
 
     /// Refresh a small rotating set of previously viewed directories when Finder polls the working set.
@@ -296,7 +336,8 @@ final class NativeProviderIndex: @unchecked Sendable {
             let p = row[1].split(separator:"/")
             guard let last = p.last else { return nil }
             let entry = DAVEntry(url: try remote(row[1],endpoint:endpoint), name:String(last), isDirectory:stored.isDirectory,
-                                 size:stored.size, createdAt:stored.createdAt, modifiedAt:stored.modifiedAt, etag:stored.etag)
+                                 size:stored.size, createdAt:stored.createdAt, modifiedAt:stored.modifiedAt, etag:stored.etag,
+                                 directoryGeneration: stored.directoryGeneration)
             let parent = p.dropLast().joined(separator: "/")
             guard let parentID = parent.isEmpty ? .rootContainer : ids[Data(parent.utf8)] else { return nil }
             return (.init(row[0]), parentID, entry)
@@ -574,12 +615,166 @@ extension NativeProviderIndex {
         fileprivate let revision: Int64
     }
 
+    /// A pending folder can be a *downstream* removal reported by an earlier
+    /// working set. Its mere presence in the pending set never permits a write.
+    struct PendingFolder: Hashable, Sendable {
+        let id: String
+        let parent: String
+        let name: String
+        let created: Date?
+    }
+    struct FolderRepair {
+        let listing: DirectoryRead
+        let url: URL
+        let candidates: [PendingFolder]
+        let siblings: [PendingFolder]
+    }
+
+    /// Only a visited folder whose record disappeared while descendants are
+    /// still indexed can trigger repair. Some siblings have never been
+    /// materialized by Finder and cannot appear in the pending set.
+    func folderRepair(_ pending: [PendingFolder], endpoint: URL) throws -> FolderRepair? {
+        guard !pending.isEmpty, pending.count <= 4096, Set(pending.map(\.id)).count == pending.count else { return nil }
+        return try database(writing: false) { db in
+            let groups = Dictionary(grouping: pending, by: \.parent)
+            for parent in groups.keys.sorted() {
+                try Task.checkCancellation()
+                guard let group = groups[parent], let root = try rows(db,
+                      "SELECT path,entry FROM nodes WHERE id=? AND entry<>''", [parent]).first,
+                      !root[0].isEmpty, try JSONDecoder().decode(DAVEntry.self, from: Data(root[1].utf8)).isDirectory
+                else { continue }
+                let parentPath = root[0]
+                var chain = parentPath.split(separator: "/")
+                var valid = true
+                while chain.count > 1 {
+                    chain.removeLast()
+                    guard let json = try rows(db, "SELECT entry FROM nodes WHERE path=? AND entry<>''",
+                                              [chain.joined(separator: "/")]).first?.first,
+                          try JSONDecoder().decode(DAVEntry.self, from: Data(json.utf8)).isDirectory else { valid = false; break }
+                }
+                guard valid else { continue }
+                var broken = false
+                var candidates = [PendingFolder]()
+                for folder in group {
+                    try Task.checkCancellation()
+                    guard !folder.name.isEmpty, ![".", ".."].contains(folder.name),
+                          !folder.name.contains("/"), !folder.name.contains("\0"),
+                          let old = try rows(db, """
+                              SELECT n.path FROM nodes n JOIN visited v ON n.id=v.id
+                              WHERE n.id=? AND n.entry=''
+                              """, [folder.id]).first?.first,
+                          old.utf8.elementsEqual((parentPath + "/" + folder.name).utf8) else { continue }
+                    candidates.append(folder)
+                    if !broken {
+                        broken = try !rows(db, "SELECT 1 FROM nodes WHERE path>=? AND path<? AND entry<>'' LIMIT 1",
+                                           [old+"/", old+"0"]).isEmpty
+                    }
+                }
+                if broken {
+                    // A valid pending group also lets us check *direct* sibling
+                    // links with live children. Require the same previous visit,
+                    // exact path and positive remote confirmation as above.
+                    // Empty unrelated tombstones must stay untouched.
+                    let prefix = parentPath + "/"
+                    let pendingIDs = Set(pending.map(\.id))
+                    let siblings = try rows(db, """
+                        SELECT n.id,n.path FROM nodes n JOIN visited v ON n.id=v.id
+                        WHERE n.entry='' AND n.path>=? AND n.path<?
+                          AND instr(substr(n.path,length(?)+1),'/')=0
+                          AND EXISTS (SELECT 1 FROM nodes d WHERE d.path>=n.path||'/'
+                              AND d.path<n.path||'0' AND d.entry<>'')
+                        LIMIT 4097
+                        """, [prefix, parentPath+"0", prefix])
+                    guard siblings.count <= 4096 else { continue }
+                    var unlinked = [PendingFolder]()
+                    for row in siblings where !pendingIDs.contains(row[0]) {
+                        let name = String(row[1].dropFirst(prefix.count))
+                        guard !name.isEmpty, ![".", ".."].contains(name), !name.contains("\0"),
+                              row[1].utf8.elementsEqual((prefix + name).utf8) else { continue }
+                        unlinked.append(.init(id: row[0], parent: parent, name: name, created: nil))
+                    }
+                    guard candidates.count + unlinked.count <= 4096 else { continue }
+                    let read = DirectoryRead(id: .init(parent), path: parentPath, revision: try revision(db))
+                    return FolderRepair(listing: read, url: try remote(parentPath, endpoint: endpoint),
+                                        candidates: candidates, siblings: unlinked)
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Positive observations only. Never use the absence of another path in a
+    /// repair listing to remove a node, forget a child or allocate an identity.
+    @discardableResult
+    func restoreFolders(_ plan: FolderRepair, listed: [DAVEntry], endpoint: URL) throws -> Int {
+        let parent = plan.listing.path
+        guard try key(plan.url, endpoint: endpoint).utf8.elementsEqual(parent.utf8) else { throw DAVFileError.stale }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var byName = [Data: DAVEntry]()
+        var seen = Set<String>()
+        for entry in listed {
+            try Task.checkCancellation()
+            let canonical = entry.name.folding(options: [.caseInsensitive,.widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            guard !entry.name.isEmpty, !entry.name.contains("/"), seen.insert(canonical).inserted,
+                  try key(entry.url, endpoint: endpoint).utf8.elementsEqual((parent + "/" + entry.name).utf8)
+            else { throw DAVFileError.malformed }
+            byName[Data(entry.name.utf8)] = entry
+        }
+        guard plan.candidates.allSatisfy({ $0.created != nil }) else { throw DAVFileError.stale }
+        let confirmed = plan.siblings.filter { byName[Data($0.name.utf8)]?.isDirectory == true }
+        let updates = try (plan.candidates + confirmed).map { folder -> [String] in
+            guard folder.parent == plan.listing.id.rawValue,
+                  var entry = byName[Data(folder.name.utf8)], entry.isDirectory else { throw DAVFileError.stale }
+            if let original = folder.created {
+                guard let current = entry.createdAt, abs(original.timeIntervalSince(current)) < 1
+                else { throw DAVFileError.stale }
+            }
+            entry.directoryGeneration = UUID()
+            return [String(decoding: try encoder.encode(entry), as: UTF8.self), folder.id, parent + "/" + folder.name]
+        }
+        return try database { db in
+            guard try stillCurrent(db, plan.listing) else { throw DAVFileError.stale }
+            for params in updates {
+                try Task.checkCancellation()
+                _ = try rows(db, "UPDATE nodes SET entry=? WHERE id=? AND path=? AND entry=''", params)
+                guard sqlite3_changes(db) == 1 else { throw DAVFileError.stale }
+            }
+            try Task.checkCancellation()
+            return updates.count
+        }
+    }
+
     func beginListing(_ id: NSFileProviderItemIdentifier, at url: URL, endpoint: URL) throws -> DirectoryRead {
         let expected = try key(url, endpoint: endpoint)
         return try database(writing: false) { db in
             let current = try path(db, id: id)
-            guard current.utf8.elementsEqual(expected.utf8) else { throw DAVFileError.stale }
+            guard current.utf8.elementsEqual(expected.utf8), try activeParent(db, path: current) == id
+            else { throw DAVFileError.stale }
             return DirectoryRead(id: id, path: current, revision: try revision(db))
+        }
+    }
+
+    /// Before accepting the disappearance of a populated subtree, verify
+    /// independently of its parent's listing. Ordinary listings do not issue
+    /// additional network requests.
+    func omittedPopulatedFolders(_ listing: DirectoryRead, returned: [DAVEntry], endpoint: URL) throws -> [URL] {
+        let paths = try Set(returned.map { Data(try key($0.url, endpoint: endpoint).utf8) })
+        let base = listing.path, prefix = base.isEmpty ? "" : base + "/"
+        return try database(writing: false) { db in
+            guard try stillCurrent(db, listing) else { throw DAVFileError.stale }
+            let children = try rows(db, """
+                SELECT path FROM nodes WHERE entry<>'' AND path>=? AND path<?
+                AND instr(substr(path,length(?)+1),'/')=0
+                """, [prefix, base.isEmpty ? "\u{10ffff}\u{10ffff}" : base + "0", prefix])
+            var result = [URL]()
+            for row in children where !paths.contains(Data(row[0].utf8)) {
+                let p = row[0]
+                if try !rows(db, "SELECT 1 FROM nodes WHERE path>=? AND path<? AND entry<>'' LIMIT 1", [p+"/",p+"0"]).isEmpty {
+                    result.append(try remote(p, endpoint: endpoint))
+                }
+            }
+            return result
         }
     }
 
@@ -684,7 +879,8 @@ extension NativeProviderIndex {
                     return nil
                 }
                 let entry = DAVEntry(url: try remote(path, endpoint: endpoint), name: String(name), isDirectory: stored.isDirectory,
-                                     size: stored.size, createdAt: stored.createdAt, modifiedAt: stored.modifiedAt, etag: stored.etag)
+                                     size: stored.size, createdAt: stored.createdAt, modifiedAt: stored.modifiedAt, etag: stored.etag,
+                                     directoryGeneration: stored.directoryGeneration)
                 result.append((.init(id), parentID, entry))
             }
             return result

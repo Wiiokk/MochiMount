@@ -4,6 +4,7 @@ import OSLog
 
 final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListenerDelegate, NativeProviderBootstrap {
     let domain: NSFileProviderDomain
+    private let directoryReconciliation = DirectoryReconciliation()
     private let listener = NSXPCListener.anonymous()
     // FileProvider exposes this management channel only to processes authorized to manage this domain.
     let isRestricted = true
@@ -24,7 +25,7 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
         }
         reply(data, nil)
     }
-    func invalidate() { listener.invalidate() }
+    func invalidate() { directoryReconciliation.invalidate(); listener.invalidate() }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard connection.effectiveUserIdentifier == geteuid() else { return false }
         connection.exportedInterface = NSXPCInterface(with: NativeProviderBootstrap.self)
@@ -33,7 +34,11 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
         return true
     }
     func checkConfiguration(reply: @escaping (String?) -> Void) {
-        do { _ = try NativeProviderVault.read(domain: domain.identifier.rawValue); reply(nil) }
+        do {
+            _ = try NativeProviderVault.read(domain: domain.identifier.rawValue)
+            reply(nil)
+            directoryReconciliation.schedule(for: domain)
+        }
         catch { reply(error.localizedDescription) }
     }
     func configure(endpoint: String, username: String, password: String, readOnly: Bool, reply: @escaping (String?) -> Void) {
@@ -43,6 +48,7 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
             try NativeProviderVault.write(.init(endpoint:url, username:username, password:password, readOnly:readOnly),
                                           domain:domain.identifier.rawValue)
             reply(nil)
+            directoryReconciliation.schedule(for: domain)
         } catch { reply("无法保存访达位置的钥匙串凭据。\((error as NSError).code)") }
     }
     func pendingChanges(failedUpload: String?, reply: @escaping (Data?, String?) -> Void) {
@@ -90,6 +96,9 @@ final class ProviderService: NSObject, NSFileProviderServiceSource, NSXPCListene
                                            uploadErrors: set.errors, checkedAt: Date())
                 log.notice("System pending \(set.count, privacy: .public), uploading \(set.uploading, privacy: .public), errors \(set.errors, privacy: .public), historical \(inactive.count, privacy: .public)")
                 reply(try JSONEncoder().encode(result), nil)
+                if set.count > 0 && set.uploading == 0 && set.errors == 0 {
+                    self.directoryReconciliation.schedule(for: domain)
+                }
             } catch {
                 log.error("Pending review failed with code \((error as NSError).code, privacy: .public)")
                 reply(nil, "访达未能完成历史核对，保留所有待处理记录。")

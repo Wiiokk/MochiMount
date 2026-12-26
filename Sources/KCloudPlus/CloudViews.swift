@@ -58,24 +58,35 @@ private enum CloudPage: String, Identifiable {
     }
 }
 
-@MainActor private final class CloudViewState: ObservableObject {
-    @Published var page = CloudPage.overview
-    @Published var revealPassword = false
-    @Published var confirmForget = false
-    @Published var confirmDisableFinder = false
-    @Published var disableAccount: String?
-    @Published var showBusyWarning = false
-    @Published var confirmReadOnly = false
-    @Published var justCopied = false
-    @Published var settingsFilter = ""
-    @Published var settingsScope = 1
-    @Published var openVersions = false
+// The AppKit-backed List and segmented Picker can write selection while
+// reconciling a view update. Keep this window's state in SwiftUI's transaction
+// rather than publishing objectWillChange synchronously from those callbacks.
+private struct CloudViewState {
+    var page = CloudPage.overview
+    var revealPassword = false
+    var confirmForget = false
+    var confirmDisableFinder = false
+    var disableAccount: String?
+    var showBusyWarning = false
+    var confirmReadOnly = false
+    var justCopied = false
+    var settingsFilter = ""
+    var settingsScope = 1
+    var openVersions = false
+
+    var sidebarSelection: CloudPage? {
+        get { page }
+        set {
+            // A transient deselection must not reset the open detail page.
+            if let newValue { page = newValue }
+        }
+    }
 }
 
 @MainActor struct CloudRootView: View {
     @ObservedObject var model: CloudModel
     @ObservedObject var workspace: WorkspaceModel
-    @StateObject private var navigation = CloudViewState()
+    @ViewState private var navigation = CloudViewState()
     @ObservedObject private var cache: CacheShelf
     @ObservedObject private var policy = NetworkPolicy.shared
     @AppStorage(LoginWindowPreference.key) private var hideMainWindowAtLogin = LoginWindowPreference.defaultValue
@@ -265,7 +276,7 @@ private enum CloudPage: String, Identifiable {
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.horizontal, 9).padding(.top, 4).padding(.bottom, 8)
-            List(selection: Binding<CloudPage?>(get: { navigation.page }, set: { if let p = $0 { navigation.page = p } })) {
+            List(selection: $navigation.sidebarSelection) {
                 Section {
                     sidebarItem(.overview)
                     sidebarItem(.transfers)
@@ -558,7 +569,7 @@ private enum CloudPage: String, Identifiable {
                       binding: Binding(get: { model.loginItemEnabled }, set: { model.setLoginItemEnabled($0) }),
                       showLoginSettings: true)
             settingRule
-            switchRow("登录时隐藏主窗口", hint: "登录后仅显示菜单栏图标，可从菜单栏或程序坞打开主窗口。", binding: $hideMainWindowAtLogin)
+            switchRow("登录时隐藏主窗口", hint: "登录后只在菜单栏运行。打开窗口时显示程序坞图标，关闭最后一个窗口后收起。", binding: $hideMainWindowAtLogin)
             settingRule
             switchRow("打开 MochiMount 时启用访达位置", hint: "使用已保存的 WebDAV 连接。", binding: preference(\.mountOnLaunch)).disabled(model.isBusy)
             settingRule

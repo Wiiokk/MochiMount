@@ -8,7 +8,27 @@ struct DAVEntry: Identifiable, Hashable, Codable, Sendable {
     let createdAt: Date?
     let modifiedAt: Date?
     let etag: String?
+    /// Local only. The provider keeps its stable identifier when a missing
+    /// directory returns, but old Finder mutations must not follow that ID.
+    /// Missing on legacy entries and never part of the DAV resource identity.
+    var directoryGeneration: UUID? = nil
     var id: URL { url }
+
+    static func == (lhs: DAVEntry, rhs: DAVEntry) -> Bool {
+        lhs.url == rhs.url && lhs.name == rhs.name && lhs.isDirectory == rhs.isDirectory &&
+        lhs.size == rhs.size && lhs.createdAt == rhs.createdAt &&
+        lhs.modifiedAt == rhs.modifiedAt && lhs.etag == rhs.etag
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+        hasher.combine(name)
+        hasher.combine(isDirectory)
+        hasher.combine(size)
+        hasher.combine(createdAt)
+        hasher.combine(modifiedAt)
+        hasher.combine(etag)
+    }
 }
 
 extension UploadConfirmation {

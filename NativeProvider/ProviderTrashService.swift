@@ -72,6 +72,10 @@ extension ProviderService {
                 var response = FinderTrashSnapshot(folders: [], items: [])
                 var destination: [String]?
                 switch input.action {
+                case .checkHold:
+                    response.safetyHold = try trash.currentHold()
+                    reply(try JSONEncoder().encode(response), nil)
+                    return
                 case .progress:
                     response.progress = trash.recentProgress()
                     reply(try JSONEncoder().encode(response), nil)

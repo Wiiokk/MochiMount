@@ -430,6 +430,15 @@ extension NativeProvider {
             var context = ProviderIssueContext(itemID: cached == nil ? nil : identifier.rawValue, parentID: cached?.parent.rawValue, operation: "delete")
             do {
                 guard identifier != .rootContainer else { throw DAVFileError.invalidPath }
+                // An obsolete directory deletion must not cancel a write on the
+                // recovered ID. Return the last committed metadata directly to
+                // Finder, without touching DAV or producing a new failed job.
+                if let cached, ProviderItem.isRetiredFolderVersion(version.contentVersion, for: cached.entry) {
+                    let current = try ProviderItem(id: identifier, parent: cached.parent, entry: cached.entry,
+                                                   domain: domain, readOnly: try isReadOnly())
+                    completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: current))
+                    return
+                }
                 try enforceWritable()
                 let key = ProviderPendingWrites.Key(domain: domain.identifier.rawValue, item: identifier.rawValue)
                 let racedWrites = await ProviderPendingWrites.shared.beginDelete(key)
@@ -469,10 +478,17 @@ extension NativeProvider {
                     signal([old.parentItemIdentifier])
                     return
                 }
-                let actualVersion = old.itemVersion.contentVersion
-                let approved = provisional.map { $0.version == actualVersion } ??
-                    (actualVersion == version.contentVersion || racedWrites.contains { $0.id == stableID.rawValue && $0.version == actualVersion })
+                let approved = old.acceptsDeletion(base: version.contentVersion, creationReceipt: provisional?.version) { current in
+                    racedWrites.contains { $0.id == stableID.rawValue && $0.version == current }
+                }
                 guard old.itemIdentifier == stableID, approved else {
+                    // The fresh metadata lookup itself may have revived a
+                    // tombstone. An old creation receipt is also generation-bound.
+                    if old.itemIdentifier == stableID,
+                       ProviderItem.isRetiredFolderVersion(provisional?.version ?? version.contentVersion, for: old.entry) {
+                        completionHandler(NSError.fileProviderErrorForRejectedDeletion(of: old))
+                        return
+                    }
                     throw NSError.fileProviderErrorForRejectedDeletion(of: old)
                 }
                 // Recovery notes survive a process exit. A normal DELETE is not an upload.

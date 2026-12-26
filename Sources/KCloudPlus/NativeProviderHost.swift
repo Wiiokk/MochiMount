@@ -2,10 +2,18 @@ import Foundation
 
 @MainActor enum NativeProviderHost {
     private static let broker = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LoginItems/123云盘.app")
+    private static let status = BrokerStatusChannel()
 
     private static func send(_ request: NativeBrokerRequest) async throws -> NativeBrokerReply {
-        guard let executable = Bundle(url: broker)?.executableURL else {
+        guard let bundle = Bundle(url: broker), let executable = bundle.executableURL else {
             throw CloudFailure("当前构建未包含原生访达组件，请打开完整的 MochiMount 应用。")
+        }
+        try Task.checkCancellation()
+        if request.canReuseStatusPipe, BrokerStatusIO.supported(by: bundle.infoDictionary,
+            hostBuild: Bundle.main.infoDictionary?["CFBundleVersion"] as? String) {
+            let reply = try await status.query(request, executable: executable)
+            if let error = reply.error { throw CloudFailure(error) }
+            return reply
         }
         // Launch Services discovers the nested application and its extension when MochiMount opens.
         let execution = BrokerExecution()

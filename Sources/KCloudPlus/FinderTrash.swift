@@ -3,7 +3,7 @@ import Foundation
 struct FinderTrashRequest: Codable, Sendable {
     enum Action: String, Codable {
         case pauseWrites, resumeWrites, checkOverwrite, lockVersion, unlockVersion
-        case list, rules, unprotect, restore, enableVerification, disableVerification
+        case list, rules, checkHold, unprotect, restore, enableVerification, disableVerification
         case configureHistory, archiveVersion, extend, exportJournal, importJournal, importRules, progress, summary, preview
     }
     var readsContents: Bool { action == .restore || action == .archiveVersion || action == .importJournal }

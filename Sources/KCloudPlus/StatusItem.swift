@@ -9,6 +9,7 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     lazy var folderTools = FolderTools(cloud)
     lazy var folderWindow = FolderToolsWindow(folderTools)
     private let shortcut = SearchShortcut()
+    private let dock = WindowDockPresence()
     private var launchedFromFolderAction = false
     lazy var status = CloudStatusItem(cloud: cloud, workspace: workspace, folderTools: folderTools, show: { [weak self] page in
         self?.show(page)
@@ -70,14 +71,17 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
 
     private var maintenance: Task<Void, Never>?
     private var openMainWindow: (() -> Void)?
-    private var awaitingMainWindow = false
+    private enum WindowRequest { case user, automatic }
+    private var awaitingMainWindow: WindowRequest?
     private var cancellingForQuit = false
     private var periodic: Task<Void,Never>?
     private var finishRequest: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // AppKit only exposes the initial Apple event during this callback.
-        let quietLogin = LoginLaunchContext.currentIsLoginItem && LoginWindowPreference.isEnabled()
+        let loginItem = LoginLaunchContext.currentIsLoginItem
+        let hideAtLogin = LoginWindowPreference.isEnabled()
+        dock.start()
         workspace.installIssueNotifications(openBatch: { [weak self] in self?.show("transfers") }) { [weak self] in self?.show("issues") }
         maintenance = Task {
             // Let startup, authorization, and any pending Finder writes settle
@@ -122,8 +126,9 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
             }
         }
         // AppKit can deliver the Finder URL before didFinishLaunching. Keep its result window in front.
-        if !quietLogin && !launchedFromFolderAction && verificationWindows.isEmpty && pinWindows.isEmpty {
-            presentMainWindow()
+        let finderAction = launchedFromFolderAction || !verificationWindows.isEmpty || !pinWindows.isEmpty
+        if WindowDockPresence.showWorkspaceAtLaunch(loginItem: loginItem, hideAtLogin: hideAtLogin, finderAction: finderAction) {
+            presentMainWindow(loginItem ? .automatic : .user)
         } else if #unavailable(macOS 15.0) {
             // Sonoma can restore a window saved by an older release before didFinishLaunching.
             for window in NSApp.windows where ["main", KCloudApp.workspaceWindowID].contains(window.identifier?.rawValue ?? "") {
@@ -139,6 +144,11 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let modal = sender.modalWindow {
+            modal.makeKeyAndOrderFront(nil)
+            sender.activate()
+            return false
+        }
         // A status popover is also a visible window. It must not swallow Dock clicks.
         if flag, NSApp.windows.contains(where: {
             ["main", KCloudApp.workspaceWindowID].contains($0.identifier?.rawValue ?? "") && $0.isVisible && !$0.isMiniaturized
@@ -177,15 +187,20 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
                       !BackupCenter.shared.overview(for: key).warning,
                       !expected.isEmpty, expected.isSubset(of: finished),
                       expected.isDisjoint(with: workspace.reviewIDs), workspace.finderReadyToExit else {
-                    show("transfers")
+                    revealTransfersAfterWait()
                     return
                 }
                 exitApproved = true
                 NSApp.terminate(nil)
                 return
             }
-            show("transfers")
+            revealTransfersAfterWait()
         }
+    }
+
+    private func revealTransfersAfterWait() {
+        cloud.pendingPage = "transfers"
+        presentMainWindow(.automatic)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -249,27 +264,44 @@ final class KCloudRuntime: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    func applicationWillTerminate(_ notification: Notification) { periodic?.cancel(); shortcut.stop(); exitWait?.cancel(); maintenance?.cancel(); folderTools.stop(); workspace.batchAlerts.stop(); status.remove() }
+    func applicationWillTerminate(_ notification: Notification) {
+        dock.stop()
+        periodic?.cancel()
+        shortcut.stop()
+        exitWait?.cancel()
+        maintenance?.cancel()
+        folderTools.stop()
+        workspace.batchAlerts.stop()
+        status.remove()
+    }
 
     func setWindowOpener(_ open: @escaping () -> Void) {
         openMainWindow = open
-        if awaitingMainWindow { presentMainWindow() }
+        if let awaitingMainWindow { presentMainWindow(awaitingMainWindow) }
     }
 
-    private func presentMainWindow() {
+    private func presentMainWindow(_ request: WindowRequest) {
         guard let openMainWindow else {
-            awaitingMainWindow = true
+            awaitingMainWindow = request
             return
         }
-        awaitingMainWindow = false
+        awaitingMainWindow = nil
+        let wasAgent = NSApp.activationPolicy() == .accessory
+        dock.prepareForWorkspace()
         openMainWindow()
+        if request == .user && wasAgent && !NSApp.isActive {
+            // Launch Services doesn't transfer focus on an LSUIElement cold start.
+            // Only foreground a deliberate user open, never login or a timer.
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            NSApp.activate()
+        }
     }
 
     func show(_ page: String) {
         if page == "folder-activity" { folderTools.mode = 0; folderWindow.present(); return }
         cloud.pendingPage = page
-        presentMainWindow()
-        NSApp.activate()
+        presentMainWindow(.user)
     }
 }
 

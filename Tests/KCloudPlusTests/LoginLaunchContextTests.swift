@@ -19,6 +19,22 @@ struct LoginLaunchContextTests {
         #expect(LoginLaunchContext.isLoginItem(event(property: keyAELaunchedAsLogInItem)))
     }
 
+    @Test func quietLoginSkipsWorkspaceButExplicitLaunchAndOptOutShowIt() {
+        #expect(!WindowDockPresence.showWorkspaceAtLaunch(loginItem: true, hideAtLogin: true, finderAction: false))
+        #expect(WindowDockPresence.showWorkspaceAtLaunch(loginItem: true, hideAtLogin: false, finderAction: false))
+        #expect(WindowDockPresence.showWorkspaceAtLaunch(loginItem: false, hideAtLogin: true, finderAction: false))
+        #expect(!WindowDockPresence.showWorkspaceAtLaunch(loginItem: false, hideAtLogin: false, finderAction: true))
+    }
+
+    @Test func minimizedAndOrdinaryWindowsKeepDockButPanelsAndOrderedOutWindowsDoNot() {
+        let style: NSWindow.StyleMask = [.closable, .titled, .miniaturizable, .resizable]
+        #expect(WindowDockPresence.keepsDock(style: style, auxiliary: false, visible: true, minimized: false))
+        #expect(WindowDockPresence.keepsDock(style: style, auxiliary: false, visible: false, minimized: true))
+        #expect(!WindowDockPresence.keepsDock(style: style, auxiliary: false, visible: false, minimized: false))
+        #expect(!WindowDockPresence.keepsDock(style: style, auxiliary: true, visible: true, minimized: false))
+        #expect(!WindowDockPresence.keepsDock(style: .borderless, auxiliary: false, visible: true, minimized: false))
+    }
+
     @Test func ordinaryLaunchAndServiceDoNotHideTheWindow() {
         #expect(!LoginLaunchContext.isLoginItem(nil))
         #expect(!LoginLaunchContext.isLoginItem(event()))

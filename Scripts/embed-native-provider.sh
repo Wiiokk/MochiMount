@@ -15,6 +15,7 @@ host=plistlib.loads((app/'Contents/Info.plist').read_bytes())
 broker=pathlib.Path(sys.argv[3])
 broker_identifier=host['CFBundleIdentifier']+'.location'
 broker_info={'CFBundleDevelopmentRegion':'zh-Hans','CFBundleDisplayName':'123云盘','CFBundleName':'123云盘','CFBundleExecutable':'KCloudDomainBroker','CFBundleIdentifier':broker_identifier,'CFBundlePackageType':'APPL','CFBundleVersion':host['CFBundleVersion'],'CFBundleShortVersionString':host['CFBundleShortVersionString'],'CFBundleInfoDictionaryVersion':'6.0','LSMinimumSystemVersion':'14.0','LSUIElement':True}
+broker_info['MochiStatusPipeVersion']=1
 icon=app/'Contents/Resources/AppIcon.icns'
 if icon.is_file():
     resources=broker/'Contents/Resources'
