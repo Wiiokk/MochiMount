@@ -40,15 +40,18 @@ cp Resources/{AppIcon.icns,MochiMark.png,MochiMenuTemplate.pdf,VolumeFolder.png,
 cp -R Resources/Localization/*.lproj "$app/Contents/Resources/"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 bash Scripts/embed-native-provider.sh "$app"
-python3 Scripts/check-localizations.py "$app"
 codesign --force --sign "$signing_identity" --timestamp=none --entitlements Resources/KCloudPlus.entitlements "$app"
+# A private checkout can give copied .lproj directories mode 0700. Normalize
+# only the staged bundle so all accounts on the Mac can read its resources.
+chmod -R a+rX,go-w "$app"
+python3 Scripts/check-localizations.py "$app"
 codesign --verify --deep --strict "$app"
 for executable in "$app/Contents/MacOS/$name" \
                   "$app/Contents/Library/LoginItems/123云盘.app/Contents/MacOS/KCloudDomainBroker" \
                   "$app/Contents/Library/LoginItems/123云盘.app/Contents/PlugIns/KCloudProvider.appex/Contents/MacOS/KCloudProvider"; do
     test "$(lipo -archs "$executable")" = arm64
 done
-ditto -c -k --sequesterRsrc --keepParent "$app" "$stage_dir/$archive"
+ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$stage_dir/$archive"
 unzip -tq "$stage_dir/$archive" >/dev/null
 
 version_app="$version_dir/$name.app"

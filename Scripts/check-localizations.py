@@ -59,6 +59,12 @@ def check_resources():
 
 
 def check_bundle(app):
+    for entry in [app, *app.rglob("*")]:
+        check(not entry.is_symlink(), f"Unexpected symlink in staged app {entry}")
+        mode = entry.stat().st_mode
+        required = 0o555 if entry.is_dir() or entry.parent.name == "MacOS" else 0o444
+        check(mode & required == required and not mode & 0o022,
+              f"Unsafe or unreadable bundle permissions {mode & 0o777:o} on {entry}")
     components = [app] + [p for p in app.rglob("*") if p.suffix in (".app", ".appex", ".xpc")]
     check(len(components) == 4, "Expected app, location helper, File Provider and archive service")
     for component in components:
